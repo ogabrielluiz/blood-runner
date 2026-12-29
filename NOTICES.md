@@ -30,12 +30,16 @@ The readers of the GGUF block formats, among them the sixteen levels of IQ4, the
 
 ## Qwen and Transformers
 
-The sentences around tools in a prompt are those of the files that Qwen publishes with its models, such as [Qwen3.5 0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) and [Qwen4 35B A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B). The size of a picture in tokens and the order of the steps in the picture encoder follow the code of [Transformers](https://github.com/huggingface/transformers). All of these have the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). Copyright 2024-2026 Alibaba Cloud, and 2018- The Hugging Face team.
+The sentences around tools in a prompt are those of the files that Qwen publishes with its models, such as [Qwen3.5 0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) and [Qwen4 35B A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B). The size of a picture in tokens and the order of the steps in the picture encoder follow the code of [Transformers](https://github.com/huggingface/transformers). All of these have the [Apache License 2.0](LICENSES/Apache-2.0.txt). Copyright 2024-2026 Alibaba Cloud, and 2018- The Hugging Face team.
 
 ## Blood
 
-The compiled program contains parts of [Blood](https://github.com/anomalyco/blood). If you pass it on, pass on these three files with it. After `./build.sh` they are in `.tools/blood`.
+The compiled program contains parts of [Blood](https://github.com/anomalyco/blood), which has these three files. After `./build.sh` they are in `.tools/blood`.
 
 - [LICENSE](https://github.com/anomalyco/blood/blob/v0.0.25/LICENSE)
 - [THIRD-PARTY-NOTICES.md](https://github.com/anomalyco/blood/blob/v0.0.25/THIRD-PARTY-NOTICES.md)
 - [UNICODE-LICENSE.txt](https://github.com/anomalyco/blood/blob/v0.0.25/UNICODE-LICENSE.txt)
+
+## If you pass on the compiled program
+
+Pass on Blood's three files with it, and from this folder `LICENSE`, `NOTICES.md` and `LICENSES/Apache-2.0.txt`.

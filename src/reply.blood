@@ -40,7 +40,7 @@ priv fn new_reply(opts: Options, started: u64) -> Reply {
 priv fn begin_reply(opts: Options, mut r: Reply, text: str) fails { Problem } {
     let .Some(s) = opts.schema else { return }
     guide_take(s, mut r.guide, text, true)?
-    if r.guide.open.is_empty() {
+    if guide_stuck(s, mut r.guide) {
         fail Problem { message: "the last message is the start of the reply, but no reply under the schema starts like that. Fields come in the order of the schema" }
     }
     if opts.calls is .Some(rules) {
@@ -48,6 +48,7 @@ priv fn begin_reply(opts: Options, mut r: Reply, text: str) fails { Problem } {
             fail Problem { message: "the last message is the start of a reply under the schema, so this reply cannot be a call of a tool, as tool_choice demands" }
         }
     }
+    // A number could have more digits, so the model has to end it.
     r.done = guide_closed(r.guide)
 }
 

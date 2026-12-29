@@ -258,7 +258,7 @@ priv fn write_arguments(s: Schema, mut c: Call, ended: bool) {
     if c.name.is_empty() { return }
     if tags {
         if c.shape.is_none() { c.shape = shape_left(c.guide, ended) }
-        while read_part(s, mut c) {}
+        if c.shape is .Some(shape) { while read_part(s, mut c, shape) {} }
         return
     }
     // The bytes that end the call are no part of them.
@@ -299,8 +299,7 @@ priv fn call_news(mut c: Call, index: u64, mut news: Vec<Output>) {
 
 // Turn the next tag, or what is certain of a value, into JSON. Whether more can
 // follow at once.
-priv fn read_part(s: Schema, mut c: Call) -> bool {
-    let .Some(shape) = c.shape else { return false }
+priv fn read_part(s: Schema, mut c: Call, arguments: u64) -> bool {
     let said = c.guide.said.view_of()
     let .Some(value) = c.value else {
         let end = std.bytes.find_byte(said, c.read, said.len(), '\n')
@@ -313,7 +312,7 @@ priv fn read_part(s: Schema, mut c: Call) -> bool {
         c.arguments.push_byte('"')
         push_escaped(mut c.arguments, name)
         c.arguments.push_str("\": ")
-        let kind = value_kind(s, shape, name)
+        let kind = value_kind(s, arguments, name)
         if kind is .Text { c.arguments.push_byte('"') }
         c.value = .Some(kind)
         return true

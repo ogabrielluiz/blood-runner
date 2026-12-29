@@ -506,7 +506,10 @@ def check_connections(port):
         with socket.create_connection(place, timeout=10) as polite:
             polite.sendall(head.encode())
             if status == 200:
-                assert polite.recv(100) == b"HTTP/1.1 100 Continue\r\n\r\n"
+                word = polite.makefile("rb")
+                assert word.readline() + word.readline() == (
+                    b"HTTP/1.1 100 Continue\r\n\r\n"
+                )
                 polite.sendall(body)
             code, reply = reply_on(polite)
             assert code == status and (

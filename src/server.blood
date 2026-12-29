@@ -277,8 +277,9 @@ priv linear struct Door {
 }
 
 // How many requests can wait for the model. The doorman hears nobody else until
-// there is room again.
-priv const MOST_GUESTS: u64 = 64
+// there is room again. By default, macOS lets a program have 256 connections and
+// files open.
+priv const MOST_GUESTS: u64 = 200
 
 priv fn mind_door(move door: Door) needs { std.sys.Net, std.sys.Clock, Idle } {
     let Door { listener, models, guests } = move door

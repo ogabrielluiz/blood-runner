@@ -120,9 +120,16 @@ priv fn guide_fits(s: Schema, mut g: Guide, piece: [u8]) -> bool {
     (g.starts[i] ?? false) && guide_tries(s, mut g, piece, true)
 }
 
+/// Whether nothing can follow, not even the white space that a whole value can
+/// have behind it. Every byte is a token as well, so it is enough to try those.
+priv fn guide_stuck(s: Schema, mut g: Guide) -> bool {
+    for b in 0..256 { if guide_fits(s, mut g, [b.to_u8()]) { return false } }
+    true
+}
+
 /// Go on with a token that fits, or with the start of a reply that a request
-/// brought. That can have any white space of JSON. If it does not fit, there is
-/// no way left to read the reply.
+/// brought. That can have any white space of JSON. If it does not fit, the guide
+/// is stuck.
 priv fn guide_take(s: Schema, mut g: Guide, piece: [u8], given: bool = false) fails { Problem } {
     if read_piece(s, mut g, piece, given) is .Crowded {
         fail Problem { message: "the schema leaves more than $MOST_READINGS ways to read the reply" }

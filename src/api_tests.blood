@@ -74,8 +74,16 @@ test "a reply under a schema goes on from its start, if that fits" {
         }
         // A number is over after white space.
         assert start_problem("[1 , 2", r#"{"type":"array","items":{"type":"integer"}}"#) == "" && start_problem("[1 2", r#"{"type":"array","items":{"type":"integer"}}"#) != ""
-        // The rest of a sign can come later.
-        assert start_problem("\"a\\", r#"{"type":"string","pattern":"^a.b$"}"#) == ""
+        // The rest of a sign can come later, if any fits.
+        assert start_problem("\"a\\", r#"{"type":"string","pattern":"^a.b$"}"#) == "" && start_problem("\"a\\", r#"{"type":"string","pattern":"^a[0-9]b$"}"#) != ""
+        assert start_problem("\"ab", r#"{"type":"string","pattern":"^abc$","maxLength":2}"#) != ""
+        // Nobody but the model can say whether a number is over.
+        for case in [("{\"answer\": \"no\"}", schema.clone(), true), ("1", "{\"type\":\"integer\"}", false)] {
+            let opts = Options { schema: .Some(schema_of(case.1)?) }
+            let r = new_reply(opts, 0)
+            begin_reply(opts, mut r, case.0)?
+            assert r.done == case.2
+        }
         // It is too late for a call then.
         let extra = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\"}}],\"tool_choice\":"
         for choice in ["\"required\"", r#"{"type":"function","function":{"name":"a"}}"#] {

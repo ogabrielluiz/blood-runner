@@ -7,23 +7,26 @@ priv struct LineReader {
 
 priv fn next_line(mut reader: LineReader, mut state: Session) -> Option<str> needs { std.sys.Stdio, Idle, Metal } fails { std.sys.IoError, std.Malformed, Problem } {
     let line = std.bytes.Bytes.new()
+    let long = false
     while true {
         if reader.offset == reader.chunk.len() {
             reader.chunk.clear()
             reader.offset = 0
             await_input(0, mut state)
             if std.sys.Stdio.read_in(mut reader.chunk)? == 0 {
-                if line.is_empty() { return .None }
+                if line.is_empty() && !long { return .None }
                 break
             }
         }
         let chunk = reader.chunk.view_of()
         let end = std.bytes.find_byte(chunk, reader.offset, chunk.len(), '\n')
-        if line.len() + end - reader.offset > 1048576 { fail Problem { message: "line exceeds 1 MiB" } }
-        line.push_bytes(chunk[reader.offset..end])
+        // The rest of a line that is too long is not the next one.
+        if line.len() + end - reader.offset > 1048576 { long = true }
+        if !long { line.push_bytes(chunk[reader.offset..end]) }
         reader.offset = end
         if end < chunk.len() { reader.offset += 1; break }
     }
+    if long { fail Problem { message: "line exceeds 1 MiB" } }
     let bytes = line.view_of()
     let n = bytes.len()
     let end = if n > 0 && bytes[n-1] == '\r' { n-1 } else { n }
@@ -41,12 +44,6 @@ priv fn interactive(engine: Engine, tok: Tokenizer, opts: Options, mut chat: Con
         if tty { std.sys.Stdio.write_err_bytes("you › ")? }
         let .Some(line) = next_line(mut reader, mut chat.state)? else { break }
         if line.trim().is_empty() { continue }
-        if opts.batch {
-            restart(mut chat, opts)
-            show_files(mut chat, opts)?
-            turn(engine, tok, opts, mut chat, line, load_ms)?
-            continue
-        }
         if line == "/exit" || line == "/quit" { break }
         if line == "/reset" {
             restart(mut chat, opts)
@@ -71,6 +68,30 @@ priv fn interactive(engine: Engine, tok: Tokenizer, opts: Options, mut chat: Con
             _ => ?
         }
     }
+}
+
+/// Every line is a prompt of its own. One that has no reply does not stop the
+/// others.
+priv fn batch(engine: Engine, tok: Tokenizer, opts: Options, mut chat: Conversation, load_ms: f64) needs { std.sys.Stdio, std.sys.Fs, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError, Problem, blas.Error } {
+    let reader = LineReader { chunk: std.bytes.Bytes.new() }
+    let failed: u64 = 0
+    while true {
+        let reason = try {
+            let .Some(line) = next_line(mut reader, mut chat.state)? else { break }
+            if line.trim().is_empty() { continue }
+            restart(mut chat, opts)
+            show_files(mut chat, opts)?
+            turn(engine, tok, opts, mut chat, line, load_ms)?
+            continue
+        } catch {
+            Problem { message } => message.clone()
+            std.Malformed { .. } => "expected UTF-8 input"
+            _ => ?
+        }
+        std.sys.Stdio.write_out("{\"error\":${std.json.encode(reason)}}\n")?
+        failed += 1
+    }
+    if failed > 0 { fail Problem { message: "$failed ${if failed == 1 { "line has" } else { "lines have" }} no reply. The output says why" } }
 }
 
 @derive(std.Json)
@@ -220,11 +241,9 @@ priv fn execute(engine: Engine, move chat: Conversation, tok: Tokenizer, opts: O
     let ms = (std.perf.now_ns()-started).to_f64() / 1000000.0
     if opts.stats { std.sys.Stdio.eprintln("$backend • ${engine.model.parameters} parameters • ${ms.to_u64()} ms load • ${opts.capacity} context") }
     if opts.port is .Some(port) { return serve(port, engine, tok, opts, mut chat.state)? }
-    if opts.chat || opts.batch {
-        interactive(engine, tok, opts, mut chat, ms)?
-    } else {
-        turn(engine, tok, opts, mut chat, text, ms)?
-    }
+    if opts.batch { return batch(engine, tok, opts, mut chat, ms)? }
+    if opts.chat { return interactive(engine, tok, opts, mut chat, ms)? }
+    turn(engine, tok, opts, mut chat, text, ms)?
 }
 
 pub fn main() -> u8 {

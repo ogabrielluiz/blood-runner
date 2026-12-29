@@ -21,13 +21,14 @@ priv fn send_bytes(fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Clock 
     }
 }
 
-priv fn send_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    send_bytes(fd, "HTTP/1.1 $status\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+// The lines in allow let a page read the answer.
+priv fn send_json(fd: std.os.Fd, allow: str, status: str, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    send_bytes(fd, "HTTP/1.1 $status\r\n${allow}Content-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
 }
 
-priv fn reject(fd: std.os.Fd, status: str, reason: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn reject(fd: std.os.Fd, allow: str, status: str, reason: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let kind = if status.starts_with("5") { "server_error" } else { "invalid_request_error" }
-    send_json(fd, status, "{\"error\":{\"type\":\"$kind\",\"message\":${std.json.encode(reason)}}}")?
+    send_json(fd, allow, status, "{\"error\":{\"type\":\"$kind\",\"message\":${std.json.encode(reason)}}}")?
 }
 
 priv fn chunk(fd: std.os.Fd, meta: str, delta: str, finish: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
@@ -46,15 +47,15 @@ priv fn check_client(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoErro
     if count == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "client" } }
 }
 
-priv fn break_off(fd: std.os.Fd, opts: Options, stream: bool, reason: str)
+priv fn break_off(fd: std.os.Fd, allow: str, opts: Options, stream: bool, reason: str)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     if opts.stats { std.sys.Stdio.eprintln("generation interrupted: $reason") }
     if stream {
         send_bytes(fd, "data: {\"error\":{\"message\":${std.json.encode(reason)}}}\n\ndata: [DONE]\n\n")?
-    } else { reject(fd, "500 Internal Server Error", reason)? }
+    } else { reject(fd, allow, "500 Internal Server Error", reason)? }
 }
 
-priv fn answer(fd: std.os.Fd, body: [u8], engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
+priv fn answer(fd: std.os.Fd, allow: str, body: [u8], engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { std.sys.IoError } {
     let start = std.perf.now_ns()
     let request = try {
@@ -62,27 +63,27 @@ priv fn answer(fd: std.os.Fd, body: [u8], engine: Engine, t: Tokenizer, opts: Op
         open_new(mut asked, s)?
         move asked
     } catch {
-        Problem { message } => { reject(fd, "400 Bad Request", message)?; return }
-        std.json.Bad { at, expected, .. } => { reject(fd, "400 Bad Request", "expected $expected near byte $at")?; return }
+        Problem { message } => { reject(fd, allow, "400 Bad Request", message)?; return }
+        std.json.Bad { at, expected, .. } => { reject(fd, allow, "400 Bad Request", "expected $expected near byte $at")?; return }
     }
     let created = std.sys.Clock.wall().ns / 1000000000
     let meta = "\"id\":\"chatcmpl-$start\",\"created\":$created,\"model\":${std.json.encode(request.model)}"
     let stream = request.stream
     let include_usage = request.include_usage
     if stream {
-        send_bytes(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?
+        send_bytes(fd, "HTTP/1.1 200 OK\r\n${allow}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?
         chunk(fd, meta, r#"{"role":"assistant","content":""}"#, "null")?
     }
     let reply = api_reply(engine, t, request, mut s, start, { news =>
         // Text can wait for a long time until it is clear what it belongs to.
         if !stream || news.is_empty() { check_client(fd)? } else { for part in news { chunk(fd, meta, api_delta(part), "null")? } }
     }) catch {
-        Problem { message } => { break_off(fd, opts, stream, message)?; return }
+        Problem { message } => { break_off(fd, allow, opts, stream, message)?; return }
         std.sys.IoError { .. } => {
             if opts.stats { std.sys.Stdio.eprintln("the client left") }
             return
         }
-        _ => { break_off(fd, opts, stream, "inference failed")?; return }
+        _ => { break_off(fd, allow, opts, stream, "inference failed")?; return }
     }
     let finish = if reply.finish_reason == "context" { "\"length\"" } else { "\"${reply.finish_reason}\"" }
     let usage = api_usage(reply)
@@ -93,7 +94,7 @@ priv fn answer(fd: std.os.Fd, body: [u8], engine: Engine, t: Tokenizer, opts: Op
         send_bytes(fd, "data: [DONE]\n\n")?
     } else {
         let choice = "{\"index\":0,\"message\":${api_message(reply.text, reply.tool_calls)},\"finish_reason\":$finish}"
-        send_json(fd, "200 OK", "{$meta,\"object\":\"chat.completion\",\"choices\":[$choice],\"usage\":$usage}")?
+        send_json(fd, allow, "200 OK", "{$meta,\"object\":\"chat.completion\",\"choices\":[$choice],\"usage\":$usage}")?
     }
 }
 
@@ -101,6 +102,20 @@ priv fn answer(fd: std.os.Fd, body: [u8], engine: Engine, t: Tokenizer, opts: Op
 priv fn is_local(host: str, port: u16) -> bool {
     for name in ["127.0.0.1", "localhost", "host.docker.internal"] {
         if host == name || host == "$name:$port" { return true }
+    }
+    false
+}
+
+// Web sites must not use the model behind the back of the person who visits
+// them. Pages of this Mac may ask, and so may apps that are made like a page.
+// The addresses of those do not start with http.
+priv fn may_ask(origin: str) -> bool {
+    let at = std.text.find(origin, "://") catch { std.NotFound {} => { return false } }
+    if origin[0..at] != "http" && origin[0..at] != "https" { return at > 0 }
+    let place = origin[at+3..origin.len()]
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        if place == name { return true }
+        if place.starts_with("$name:") { return std.text.find_byte_from(place, name.len()+1, { b => !std.text.is_ascii_digit(b) }).is_none() }
     }
     false
 }
@@ -114,6 +129,38 @@ priv fn model_list(names: Vec<str>) -> str {
 priv fn waits_for_word(data: [u8], head: http.RequestHead) -> bool {
     let word = http.header(data, head, "expect") catch { std.NotFound {} => { return false } }
     word.len == 12 && std.bytes.eq_ignore_ascii_case(data, word.off.to_u64(), word.off.to_u64()+12, "100-continue")
+}
+
+priv fn respond(fd: std.os.Fd, data: [u8], req: http.WireRequest, port: u16, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { std.sys.IoError } {
+    if !is_local(std.text.ascii_lower_str(http.request_header(req, data, "host") ?? ""), port) {
+        reject(fd, "", "403 Forbidden", "this server only answers to names of this Mac, such as localhost")?
+        return
+    }
+    let allow = ""
+    if http.request_header(req, data, "origin") is .Some(origin) {
+        if !may_ask(origin) { reject(fd, "", "403 Forbidden", "web pages may only ask if they are on this Mac")?; return }
+        allow = "Access-Control-Allow-Origin: $origin\r\nVary: Origin\r\n"
+    }
+    let path = http.path(data, req.head)
+    match req.head.method {
+        // This is how a browser finds out whether a page may ask.
+        .Options => {
+            let names = http.request_header(req, data, "access-control-request-headers") ?? ""
+            send_bytes(fd, "HTTP/1.1 204 No Content\r\n${allow}Access-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: $names\r\nAccess-Control-Max-Age: 7200\r\nConnection: close\r\n\r\n")?
+        }
+        .Get if path == "/health" => { send_json(fd, allow, "200 OK", r#"{"status":"ok"}"#)? }
+        .Get if path == "/v1/models" => { send_json(fd, allow, "200 OK", model_list(opts.names))? }
+        .Post if path == "/v1/chat/completions" => {
+            let mime = std.text.ascii_lower_str(http.request_header(req, data, "content-type") ?? "")
+            if mime != "application/json" && !mime.starts_with("application/json;") {
+                reject(fd, allow, "415 Unsupported Media Type", "send an application/json request")?
+                return
+            }
+            answer(fd, allow, data[req.body.off..req.body.off+req.body.len], engine, t, opts, mut s)?
+        }
+        _ => { reject(fd, allow, "404 Not Found", "unknown route")? }
+    }
 }
 
 // A request brings all pictures of its conversation.
@@ -133,7 +180,7 @@ priv fn handle_one(fd: std.os.Fd, listener: std.os.Fd, port: u16, engine: Engine
         // may not be silent for longer than two. Some stop for one second
         // between the header and the body.
         if now >= opened + 10000000000 || now >= heard + 2000000000 && is_ready(listener.borrow().raw_fd(), 0) {
-            reject(fd, "408 Request Timeout", "request timed out")?
+            reject(fd, "", "408 Request Timeout", "request timed out")?
             return
         }
         let received = std.sys.Net.recv_upto(fd, mut rx, 1048576) catch {
@@ -154,30 +201,10 @@ priv fn handle_one(fd: std.os.Fd, listener: std.os.Fd, port: u16, engine: Engine
             }
             .Refused { status, .. } => {
                 let reason = if status == 413 { "the request is larger than ${MOST_REQUEST/1048576} MiB" } else { "unsupported or malformed HTTP request" }
-                reject(fd, "$status Request Rejected", reason)?
+                reject(fd, "", "$status Request Rejected", reason)?
                 return
             }
-            .Whole { req } => {
-                let host = std.text.ascii_lower_str(http.request_header(req, data, "host") ?? "")
-                if !is_local(host, port) || http.request_header(req, data, "origin").is_some() {
-                    reject(fd, "403 Forbidden", "only local non-browser clients are supported")?
-                    return
-                }
-                let path = http.path(data, req.head)
-                if req.head.method is .Get && path == "/health" {
-                    send_json(fd, "200 OK", r#"{"status":"ok"}"#)?
-                } else if req.head.method is .Get && path == "/v1/models" {
-                    send_json(fd, "200 OK", model_list(opts.names))?
-                } else if req.head.method is .Post && path == "/v1/chat/completions" {
-                    let mime = std.text.ascii_lower_str(http.request_header(req, data, "content-type") ?? "")
-                    if mime != "application/json" && !mime.starts_with("application/json;") {
-                        reject(fd, "415 Unsupported Media Type", "send an application/json request")?
-                        return
-                    }
-                    answer(fd, data[req.body.off..req.body.off+req.body.len], engine, t, opts, mut s)?
-                } else { reject(fd, "404 Not Found", "unknown route")? }
-                return
-            }
+            .Whole { req } => { respond(fd, data, req, port, engine, t, opts, mut s)?; return }
         }
     }
 }

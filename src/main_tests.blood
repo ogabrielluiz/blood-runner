@@ -1,0 +1,34 @@
+namespace brunner
+
+test "a batch goes on after a line that has no reply" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        provide { std.sys.Stdio.Capture } {
+            let c = talk_config(0)
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let t = byte_tokenizer()?
+            let opts = Options { capacity: 256, batch: true, json: true, limit: 3 }
+            std.sys.Stdio.Capture.feed_text("Hi\n${"a ".repeat(200)}\n\nHi\n")
+            // Text in an old encoding, and more than anyone can mean as a line.
+            std.sys.Stdio.Capture.feed([72, 233, 10])
+            std.sys.Stdio.Capture.feed_text("${"b".repeat(1100000)}\nHi")
+            let chat = Conversation { state: session(c, 256, false, 0)?, rng: std.rand.seeded(1) }
+            let reason = try { execute(engine, move chat, t, opts, "", 0)?; "" } catch { Problem { message } => message, _ => ? }
+            std.test.assert_eq_str("the end", reason, "3 lines have no reply. The output says why")
+            let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+            assert lines.len() == 7 && lines[6].is_empty()
+            let replies: Vec<Vec<u64>> = []
+            for i in [0u64, 2, 5] {
+                let ids: Vec<u64> = []
+                let left = std.json.Cursor.new(lines[i]).field("output_ids")?
+                while left.next_elem()? is .Some(id) { ids.push(id.as_u64()?) }
+                replies.push(move ids)
+            }
+            assert !replies[0].is_empty() && replies[1] == replies[0] && replies[2] == replies[0]
+            for case in [(1u64, "the prompt does not fit the context of 256 tokens"), (3, "expected UTF-8"), (4, "1 MiB")] {
+                std.test.assert_msg(std.json.Cursor.new(lines[case.0]).field("error")?.as_str()?.contains(case.1), lines[case.0])
+            }
+        }
+    }
+}

@@ -1,14 +1,18 @@
 namespace brunner
 
+priv fn posted(body: str, lines: str = "") -> str {
+    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${lines}Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
 // Send a request over a real connection and return the whole answer.
-priv fn served(engine: Engine, t: Tokenizer, opts: Options, mut s: Session, body: str) -> str
+priv fn served(engine: Engine, t: Tokenizer, opts: Options, mut s: Session, request: str) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError } {
     let listener = http.listen(0)?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move client)
-    send_bytes(client, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    send_bytes(client, request)?
     {
         let fd = std.sys.Net.accept_nonblocking(listener)?
         defer std.sys.Net.close_quiet(move fd)
@@ -31,14 +35,64 @@ test "a picture that cannot be read is refused before the reply begins" {
             file[file.len()/2] ^= 255
             let broken = about_picture("data:image/png;base64,${std.enc.base64_str(file.view_of(), .Standard)}", [], 2)
             for request in [broken.replace("{\"max_tokens\"", "{\"stream\":true,\"max_tokens\""), broken] {
-                let refused = served(engine, t, opts, mut s, request)?
+                let refused = served(engine, t, opts, mut s, posted(request))?
                 assert refused.starts_with("HTTP/1.1 400 ") && refused.contains("a picture cannot be read")
             }
-            let seen = served(engine, t, opts, mut s, whole)?
+            let seen = served(engine, t, opts, mut s, posted(whole))?
             assert seen.starts_with("HTTP/1.1 200 ") && seen.contains("\"completion_tokens\":")
             // Without an encoder, the answer says what is missing.
-            let blind = served(engine, t, Options { capacity: 512, blind: "this model reads only texts" }, mut s, whole)?
+            let blind = served(engine, t, Options { capacity: 512, blind: "this model reads only texts" }, mut s, posted(whole))?
             assert blind.starts_with("HTTP/1.1 400 ") && blind.contains("this model reads only texts")
         })?
+    }
+}
+
+test "a page is from this Mac or belongs to an app, or else it may not ask" {
+    for origin in [
+        "http://localhost", "http://localhost:3000", "https://localhost:8443", "http://127.0.0.1:8080", "http://[::1]:5173"
+        "app://obsidian.md", "file://", "tauri://localhost", "vscode-webview://1a2b", "chrome-extension://abc"
+    ] { std.test.assert_msg(may_ask(origin), origin) }
+    for origin in [
+        "https://example.com", "http://example.com:3000", "http://localhost.example.com", "http://127.0.0.1.example.com", "http://localhost@example.com"
+        "http://localhost:3000@example.com", "http://localhost:3000.example.com", "https://127.0.0.2", "http://", "null", "", "localhost", "://", "http:localhost"
+    ] { std.test.assert_msg(!may_ask(origin), origin) }
+}
+
+test "an app that is made like a web page can read every answer" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let c = talk_config(0)
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let t = byte_tokenizer()?
+        let s = session(c, 512)?
+        let opts = Options { capacity: 512 }
+        let first = "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,x-stainless-os\r\n"
+        for origin in ["app://obsidian.md", "http://localhost:3000"] {
+            let from = "Origin: $origin\r\n"
+            let named = "\r\nAccess-Control-Allow-Origin: $origin\r\nVary: Origin\r\n"
+            // Its browser part asks first whether it may.
+            let answer = served(engine, t, opts, mut s, "$first$from\r\n")?
+            assert answer.starts_with("HTTP/1.1 204 ") && answer.contains(named) && answer.ends_with("\r\n\r\n")
+            assert answer.contains("\r\nAccess-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: authorization,x-stainless-os\r\n")
+            for case in [
+                (posted(talk([("user", "Hi")]), from), "200"), (posted(talk([("user", "Hi")], ",\"stream\":true"), from), "200")
+                (posted("{", from), "400"), (posted("{}", from).replace("application/json", "text/plain"), "415")
+                ("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n$from\r\n", "200"), ("GET /health HTTP/1.1\r\nHost: localhost\r\n$from\r\n", "200")
+                ("GET /nothing HTTP/1.1\r\nHost: localhost\r\n$from\r\n", "404")
+            ] {
+                let got = served(engine, t, opts, mut s, case.0)?
+                std.test.assert_msg(got.starts_with("HTTP/1.1 ${case.1} ") && got.contains(named), got)
+            }
+        }
+        for request in ["${first}Origin: https://example.com\r\n\r\n", posted(talk([("user", "Hi")]), "Origin: https://example.com\r\n"), posted(talk([("user", "Hi")]), "Origin: null\r\n")] {
+            let got = served(engine, t, opts, mut s, request)?
+            assert got.starts_with("HTTP/1.1 403 ") && !got.contains("Access-Control")
+        }
+        // The name in the address counts for pages, too.
+        let got = served(engine, t, opts, mut s, posted("{}", "Origin: http://localhost\r\n").replace("Host: localhost", "Host: example.com"))?
+        assert got.starts_with("HTTP/1.1 403 ")
+        // Other programs do not say where they come from.
+        assert !served(engine, t, opts, mut s, posted(talk([("user", "Hi")])))?.contains("Access-Control")
     }
 }

@@ -15,7 +15,8 @@ Blood Runner • Local Qwen inference
   --inspect          Check model layout and print metadata without running inference
   --tokenize         Print token IDs for the unformatted text
   --tokenize-chat    Print the full token IDs for a first user turn
-  --batch            Run independent prompts from stdin, one JSON reply per line
+  --batch            Answer every line of stdin on its own, with a line of JSON. One
+                     that has no reply gives an error, and the others go on
   --chat             Keep a conversation in memory. A line is a message, except for
                      /image FILE, /reset and /exit
   --serve PORT       Serve /v1/chat/completions on 127.0.0.1 (0 picks a free port)
@@ -32,8 +33,8 @@ Blood Runner • Local Qwen inference
                      the context
   --mmproj FILE      The picture encoder of Qwen4. Defaults to mmproj-F16.gguf in the
                      folder of the model
-  -n, --max-tokens N Maximum sampled tokens per turn. Defaults to 128, or with
-                     --serve or --schema to the rest of the context
+  -n, --max-tokens N Maximum sampled tokens per turn. Defaults to the rest of the
+                     context, or with --raw to 128
   --ctx N            Total session capacity in tokens (default 2048)
   --temperature T    0 for greedy, up to 5 for sampling (default 0)
   --top-k N          Sample among the top 1 to 256 tokens (default 40)
@@ -51,6 +52,7 @@ Blood Runner • Local Qwen inference
                      of 428 MiB each, at least 600 MiB. Defaults to what fits
   --no-draft         Do not let Qwen4 guess the next token ahead of time. The text
                      is the same either way
+  --                 What follows is the prompt, even if it starts with a dash
   --stats            Write load and generation timings to stderr
   --json             Emit JSON with token IDs and timings, one object per turn
   -h, --help         Show this help
@@ -234,7 +236,8 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
     if args.is_empty() { opts.help = true }
     if opts.help { return move opts }
     let formatted = opts.schema_file.is_some()
-    opts.limit = limit ?? (if formatted || opts.port.is_some() { opts.capacity } else { 128 })
+    // A plain continuation has no end of its own.
+    opts.limit = limit ?? (if opts.raw && !formatted { 128 } else { opts.capacity })
     if opts.capacity == 0 || opts.capacity > 32768 || opts.limit == 0 || opts.limit > 32768 {
         fail Problem { message: "--ctx and --max-tokens must be between 1 and 32768" }
     }

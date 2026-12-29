@@ -114,11 +114,33 @@ test "a request can have its texts in lists and settings that are off" {
             let got: Option<Vec<u64>> = try api_ids("user", "[$part]")
             std.test.assert_msg(got.is_none(), part)
         }
-        for name in ["functions", "logprobs", "metadata"] {
-            for off in ["null", "false", "[]", "{}", "[ ]", "{\n}"] { std.test.assert_eq_str(name, request_error(",\"$name\":$off"), "") }
-            for on in ["true", "[1]", "{\"a\":1}", "0", "\"\""] {
+        for name in ["functions", "logprobs", "top_logprobs"] {
+            for off in ["null", "false", "0", "0.0", "\"\"", "[]", "{}", "[ ]", "{\n}"] { std.test.assert_eq_str(name, request_error(",\"$name\":$off"), "") }
+            for on in ["true", "1", "-1", "\"a\"", "[1]", "{\"a\":1}"] {
                 std.test.assert_eq_str(name, request_error(",\"$name\":$on"), "unsupported request field '$name'")
             }
+        }
+        // These are notes for OpenAI's own service and change nothing in a reply.
+        for note in ["\"metadata\":{\"chat\":\"5\"}", "\"store\":true", "\"service_tier\":\"auto\"", "\"prompt_cache_key\":\"a\"", "\"prompt_cache_retention\":\"24h\"", "\"safety_identifier\":\"a\"", "\"user\":\"a\"", "\"prediction\":{\"type\":\"content\",\"content\":\"a\"}", "\"modalities\":[\"text\"]"] {
+            std.test.assert_eq_str(note, request_error(",$note"), "")
+        }
+        std.test.assert_eq_str("sound", request_error(",\"modalities\":[\"text\",\"audio\"]"), "a reply can only be a text, so modalities can only be [\"text\"]")
+    }
+}
+
+test "a request can leave a number open" {
+    provide { TextSystem } {
+        let base = Options { limit: 100, seed: .Some(5) }
+        // Other servers take -1 for that, and clients send it.
+        for field in ["\"max_tokens\":-1,", "\"max_completion_tokens\":-1,", "\"max_tokens\":null,", "\"seed\":-1,", ""] {
+            let opts = api_prompt(talk([("user", "Hi")], "", field), byte_tokenizer()?, base, false)?.options
+            assert opts.limit == 100 && opts.seed == .Some(5)
+        }
+        assert api_request(",\"seed\":7", base)?.options.seed == .Some(7)
+        assert !request_error(",\"seed\":-2").is_empty()
+        // No token beyond the best 256 is ever drawn.
+        for case in [("20", 20u64), ("256", 256), ("1000", 256), ("0", 256), ("-1", 256), ("null", 40)] {
+            std.test.assert_msg(api_request(",\"top_k\":${case.0}")?.options.top_k == case.1, case.0)
         }
     }
 }

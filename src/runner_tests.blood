@@ -23,8 +23,10 @@ test "generation flags enforce bounds, exclusive modes and literal arguments" {
 }
 
 test "a reply can take the rest of the context where it has to be whole" {
-    assert parse_options(["hello"])?.limit == 128
+    assert parse_options(["--ctx", "1024", "hello"])?.limit == 1024
     assert parse_options(["--ctx", "1024", "--schema", "a.json", "hello"])?.limit == 1024
+    // A plain continuation has no end of its own.
+    assert parse_options(["--raw", "hello"])?.limit == 128
     assert parse_options(["--serve", "0", "--ctx", "512"])?.limit == 512
     assert parse_options(["--serve", "0", "-n", "9"])?.limit == 9
     let named = parse_options(["--serve", "0", "--alias", "a,default_model"])?

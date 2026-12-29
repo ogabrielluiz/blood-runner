@@ -122,6 +122,10 @@ priv fn picture_pixels(p: Picture) -> Vec<u8> fails { Problem } {
         let picture = image.decode(p.data.view_of(), MOST_PIXELS)?
         if head.has_alpha { picture = image.flatten_rgba(picture, 0xffffff)? }
         if p.turn > 1 { picture = turned(picture, p.turn) }
+        // The filter that is equal to Pillow's takes no more than this.
+        if picture.w.to_u64()*picture.h.to_u64() > image.DEFAULT_MAX_PIXELS {
+            picture = image.resize_with_cap(picture, picture.w/2, picture.h/2, MOST_PIXELS.max_pixels)?
+        }
         let sized = image.resample(picture, (p.cols*TOKEN_SIDE).to_u32(), (p.rows*TOKEN_SIDE).to_u32(), .Bicubic)?
         move sized.pixels
     } catch { e => { fail picture_problem(e) } }
@@ -207,7 +211,11 @@ priv fn read_data_url(url: str) -> Vec<u8> fails { Problem } {
     if comma == url.len() || comma < 7 || !std.bytes.eq_ignore_ascii_case(url, comma-7, comma, ";base64") {
         fail Problem { message: "the data: URL of a picture has no base64" }
     }
-    std.enc.base64_decode_vec(url[comma+1..url.len()], .Standard) catch {
+    // Many programs break the lines of base64, and some leave out its end.
+    let text = std.text.join(std.text.split_whitespace(url[comma+1..url.len()]), "")
+    let end = text.len()
+    while end > 0 && text.len()-end < 2 && text.byte(end-1) == '=' { end -= 1 }
+    std.enc.base64_decode_vec(text[0..end], .StandardNoPad) catch {
         std.Malformed { .. } => { fail Problem { message: "the base64 of a picture is not valid" } }
     }
 }

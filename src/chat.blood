@@ -184,11 +184,13 @@ priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Mes
     let asked = last_question(messages)
     let system = w.ids.len()
     let user: u64 = 0
-    for i in first..messages.len() {
+    // The last message can be the start of the reply, which then goes on from there.
+    let begun = !messages.is_empty() && messages[messages.len()-1].role is .Assistant
+    let whole = if begun { messages.len()-1 } else { messages.len() }
+    for i in first..whole {
         let m = messages[i]
         let at = w.ids.len()
         if at >= most { break }
-        if form == .Qwen35 && m.role is .System && i > 0 { fail Problem { message: "this model takes a system message only at the start" } }
         if asked == .Some(i) { user = at }
         if m.role is .Tool && form != .Qwen4 { write_result(t, form, messages, i, mut w)? } else {
             // Only in its work on the last question, Qwen3.5 still sees that it did not think.
@@ -198,6 +200,7 @@ priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Mes
     }
     let reply = w.ids.len()
     open_reply(t, form, mut w, true)?
+    if begun { write_parts(t, form, mut w, messages[whole].parts)? }
     cut(t, mut w)?
     let seen: u64 = 0
     for shown in w.pictures { seen = shown.at+shown.rows*shown.cols }
@@ -242,6 +245,18 @@ priv fn sort_results(mut messages: Vec<Message>) {
         }
         i = std.num.max(end, i+1)
     }
+}
+
+// Qwen3.5 has only learned to see one system message at the start.
+priv fn join_system(messages: Vec<Message>) -> Vec<Message> {
+    let all: Vec<Message> = []
+    for m in messages {
+        if m.role is .System && all.len() == 1 && all[0].role is .System {
+            all[0].parts.push(.Text { text: "\n\n" })
+            for part in m.parts { all[0].parts.push(part.clone()) }
+        } else { all.push(m.clone()) }
+    }
+    move all
 }
 
 // A conversation without rules gets those of the command line. Qwen2.5 has some
@@ -348,7 +363,6 @@ priv fn write_result(t: Tokenizer, form: Form, messages: Vec<Message>, i: u64, m
 }
 
 priv fn write_call(t: Tokenizer, form: Form, call: ToolCall, mut w: Writer) needs { TextSystem } fails { Problem } {
-    let fields = call_fields(call)?
     let tags = form == .Qwen35 || form == .Qwen4
     let words = call_words(tags)
     write(t, mut w, "<tool_call>\n")?
@@ -356,18 +370,25 @@ priv fn write_call(t: Tokenizer, form: Form, call: ToolCall, mut w: Writer) need
     // The line break is there already.
     w.text.push(words.open[1..words.open.len()])
     w.text.push("${call.name}${words.named}")
-    if tags {
-        for f in fields { w.text.push("<parameter=${f.0}>\n${tag_value(form, f.1)}\n</parameter>\n") }
+    if call_fields(call) is .Some(fields) {
+        if tags {
+            for f in fields { w.text.push("<parameter=${f.0}>\n${tag_value(form, f.1)}\n</parameter>\n") }
+        } else {
+            let list = fields.map({ f => "${std.json.encode(f.0)}: ${spaced_json(f.1)}" })
+            w.text.push("{${std.text.join(list, ", ")}}")
+        }
     } else {
-        let list = fields.map({ f => "${std.json.encode(f.0)}: ${spaced_json(f.1)}" })
-        w.text.push("{${std.text.join(list, ", ")}}")
+        // A limit can cut a call short. The model sees it the way it is.
+        w.text.push(call.arguments)
+        if tags { w.text.push("\n") }
     }
     w.text.push(words.tail)
     write(t, mut w, "</tool_call>")?
 }
 
-// The arguments of a call with their names, each as JSON.
-priv fn call_fields(call: ToolCall) -> Vec<(str, str)> fails { Problem } {
+// The arguments of a call with their names, each as JSON. Nothing if they are
+// no whole object.
+priv fn call_fields(call: ToolCall) -> Option<Vec<(str, str)>> {
     let fields: Vec<(str, str)> = []
     let whole = try {
         let source = std.json.Cursor.new(call.arguments)
@@ -377,8 +398,7 @@ priv fn call_fields(call: ToolCall) -> Vec<(str, str)> fails { Problem } {
         }
         source.at_end()
     } catch { std.json.Bad { .. } => false }
-    if !whole { fail Problem { message: "the arguments of a call of '${call.name}' are no JSON object" } }
-    move fields
+    if whole { .Some(move fields) } else { .None }
 }
 
 // An argument between tags. Texts stand there without quotes, and Qwen3.5 has

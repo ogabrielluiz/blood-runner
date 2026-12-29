@@ -243,7 +243,6 @@ def check_api(port, chat):
         dict(payload, messages=[{"role": "user", "content": [{"type": "image_url"}]}]),
         dict(payload, n=2),
         dict(payload, temperature=-0.1),
-        dict(payload, top_k=0),
         dict(payload, top_p=1.1),
         dict(payload, max_tokens=0),
         dict(payload, max_completion_tokens=4),
@@ -259,7 +258,6 @@ def check_api(port, chat):
     request(port, path="/unknown", status=404)
     request(port, payload, status=415, headers={"Content-Type": "text/plain"})
     request(port, payload, status=403, headers={"Host": "example.invalid"})
-    request(port, payload, status=403, headers={"Origin": "https://example.invalid"})
     with (
         contextlib.closing(connect(port, stream)) as conn,
         conn.getresponse() as response,
@@ -270,10 +268,56 @@ def check_api(port, chat):
     # The forms in which other clients send the same request.
     parts = [{"type": "text", "text": QUESTION}]
     other = dict(
-        payload, messages=[{"role": "user", "content": parts}], tools=[], logprobs=False
+        payload,
+        messages=[{"role": "user", "content": parts}],
+        tools=[],
+        logprobs=False,
+        store=True,
+        top_k=-1,
+        seed=-1,
     )
     assert request(port, other)["choices"] == result["choices"]
+    # A reply goes on from its beginning.
+    text = choice["message"]["content"]
+    start = " ".join(text.split(" ")[:3])
+    begun = [*payload["messages"], {"role": "assistant", "content": start}]
+    rest = request(port, dict(payload, messages=begun))["choices"][0]["message"]
+    assert (start + rest["content"]).startswith(text), (text, start, rest)
     print("Passed request validation, disconnect and recovery")
+
+
+def check_pages(port):
+    """Apps that are made like web pages may use the server, web sites may not."""
+    ask = {"messages": [{"role": "user", "content": QUESTION}], "max_tokens": 1}
+    asked = {
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization,content-type",
+    }
+    path = "/v1/chat/completions"
+    for origin, welcome in (
+        ("app://obsidian.md", True),
+        ("http://localhost:3000", True),
+        ("https://example.invalid", False),
+        ("null", False),
+    ):
+        page = {"Origin": origin}
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        with contextlib.closing(conn):
+            conn.request("OPTIONS", path, headers=page | asked)
+            first = conn.getresponse()
+            assert first.status == (204 if welcome else 403)
+            names = first.headers["Access-Control-Allow-Headers"]
+            assert names == (
+                asked["Access-Control-Request-Headers"] if welcome else None
+            )
+        for body in (ask, ask | {"stream": True}, {}):
+            with contextlib.closing(connect(port, body, headers=page)) as conn:
+                reply = conn.getresponse()
+                assert reply.status == (403 if not welcome else 200 if body else 400)
+                allowed = reply.headers["Access-Control-Allow-Origin"]
+                assert allowed == (origin if welcome else None)
+                assert reply.read()
+    print("Passed apps that are made like web pages, and refused web sites")
 
 
 def check_draws(port):
@@ -591,6 +635,20 @@ def check_cli(exe):
     assert len(batch) == 3 and all(row["cached_tokens"] == 0 for row in batch)
     assert batch[0]["input_ids"] == batch[2]["input_ids"] == chat[0]["input_ids"]
     assert batch[0]["output_ids"] == batch[2]["output_ids"] == chat[0]["output_ids"][:4]
+    # A line that has no reply does not stop the others.
+    prompts = f"{QUESTION}\n{' x' * 400}\n{QUESTION}\n"
+    short = subprocess.run(
+        [*exe, "--batch", "--ctx", "128", "-n", "4"],
+        input=prompts,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    rows = [json.loads(line) for line in short.stdout.splitlines()]
+    assert short.returncode == 1 and "1 line has no reply" in short.stderr
+    assert len(rows) == 3 and "does not fit" in rows[1]["error"]
+    assert rows[0]["output_ids"] == rows[2]["output_ids"] == batch[0]["output_ids"]
     exhausted = json.loads(cli(exe, "--raw", "--ctx", "2", "--json", "Hello"))
     assert exhausted["finish_reason"] == "context" and len(exhausted["output_ids"]) == 1
     assert "context" in cli(exe, "--ctx", "2", QUESTION, error=True)
@@ -683,6 +741,7 @@ if __name__ == "__main__":
     blind = check_shown(exe)
     with server(exe) as (port, _):
         check_api(port, turns)
+        check_pages(port)
         check_json(port)
         check_draws(port)
         check_stops(port)

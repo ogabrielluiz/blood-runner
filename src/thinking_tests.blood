@@ -122,7 +122,10 @@ More.«/think»«tool_call»
         }
         // Qwen4 can do without the thoughts from before the last question.
         let short = expected[2].1.replace("Old <tool_call>.", "")
-        for place in [",\"preserve_thinking\":false", ",\"chat_template_kwargs\":{\"preserve_thinking\":false}"] {
+        for place in [
+            ",\"preserve_thinking\":false", ",\"chat_template_kwargs\":{\"preserve_thinking\":false}"
+            ",\"preserve_thinking\":false,\"chat_template_kwargs\":{\"preserve_thinking\":true}"
+        ] {
             std.test.assert_eq_str(place, prompt_text(.Qwen4, "{\"messages\":$THOUGHTFUL$effort\"high\"$place}")?, short)
         }
         for level in [("low", "low"), ("xhigh", "xhigh"), ("medium", "high"), ("max", "xhigh")] {
@@ -180,7 +183,10 @@ test "a request says how much the model thinks" {
             std.test.assert_eq_str(case.0, effort_for(case.0, .Low), case.1)
         }
         // Qwen2.5 has not learned to think. Some apps always name an effort.
-        for case in [("", "off"), (",\"reasoning_effort\":\"high\"", "off"), (",\"enable_thinking\":true", "this model does not think, so enable_thinking can only be false")] {
+        for case in [
+            ("", "off"), (",\"reasoning_effort\":\"high\"", "off"), (",\"enable_thinking\":true,\"reasoning_effort\":\"none\"", "off")
+            (",\"enable_thinking\":true", "this model does not think, so enable_thinking can only be false")
+        ] {
             std.test.assert_eq_str(case.0, effort_for(case.0, .Off, .Qwen2), case.1)
         }
         // A limit of none is a no, too.
@@ -243,12 +249,12 @@ test "the thoughts of a reply come before its text" {
             std.test.assert_eq_str("news", wished(t, opts, mut r, ids)?, "|(Let)|( me)||(\n\nsee.)||${line}An|swer \n|<b>|.")
             std.test.assert_eq_str("thoughts", reply_thoughts(r), "Let me\n\nsee.")
             std.test.assert_eq_str("text", reply_text(r), "Answer \n<b>")
-            assert r.thoughts.tokens == 6+line.len() && news_signs(mut r, opts, true) == ""
+            assert r.thoughts.ids.len() == 5 && news_signs(mut r, opts, true) == ""
 
             // Nothing to think about.
             let brief = thinking_reply(t, form, mut opts, 100)?
             std.test.assert_eq_str("brief", wished(t, opts, mut brief, [end, 65, t.end_msg])?, "|${line}A|.")
-            assert reply_thoughts(brief) == "" && reply_text(brief) == "A"
+            assert reply_thoughts(brief) == "" && brief.thoughts.ids.is_empty() && reply_text(brief) == "A"
 
             // Tokens can be parts of characters.
             let signs = thinking_reply(t, form, mut opts, 100)?
@@ -306,6 +312,68 @@ test "thoughts end at their limit, after a whole character" {
     }
 }
 
+// After how many of these tokens a model counts as going round in circles, or 0.
+priv fn circles_after(ids: Vec<u64>) -> u64 {
+    let thoughts = Thoughts { plan: Thinking {}, text: std.bytes.Bytes.new() }
+    for id in ids {
+        thoughts.ids.push(id)
+        if circling(mut thoughts) { return thoughts.ids.len() }
+    }
+    0
+}
+
+test "a model that only repeats itself goes round in circles" {
+    // Seven tokens before the 11th one have come with it three times before, and so on for 256 tokens. The second
+    // circle takes 100 tokens.
+    assert circles_after(Vec.filled(1000, 5)) == 11+255
+    let rng = std.rand.seeded(1)
+    let draft: Vec<u64> = []
+    for _ in 0..100 { draft.push(rng.below(100000)) }
+    let circle: Vec<u64> = []
+    for _ in 0..10 { circle.append_copy(draft) }
+    assert circles_after(circle) == 308+255
+    // It need not be quite the same each time. Of 40 tokens, 8 are new here with their neighbours.
+    for i in 0..circle.len() { if i%40 == 39 { circle[i] = 200000+i } }
+    assert circles_after(circle) == 0
+    circle.append_copy(circle.clone())
+    circle.append_copy(circle.clone())
+    let after = circles_after(circle)
+    std.test.assert_msg(after > 1300 && after < 2000, "$after")
+
+    // Three drafts, a list, a row of zeros in between and short stretches are part of good thoughts.
+    let list: Vec<u64> = []
+    let rows: Vec<u64> = []
+    let stretches: Vec<u64> = []
+    for i in 0..1000u64 {
+        list.append_copy([1, 2, 3, 100+i, 4, 5, 6, 7])
+        rows.push(100+i)
+        rows.append_copy(Vec.filled(20, 5))
+        if i < 10 {
+            stretches.append_copy(Vec.filled(200, 5))
+            for j in 0..100u64 { stretches.push(1000*(i+1)+j) }
+        }
+    }
+    let drafts = draft.clone()
+    for i in 0..400u64 { drafts.push(300000+i) }
+    let twice = drafts.clone()
+    drafts.append_copy(twice)
+    drafts.append_copy(twice)
+    for good in [list, rows, stretches, drafts] { assert circles_after(good) == 0 }
+}
+
+test "thoughts that go round in circles come to an end" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in THINKERS {
+            let t = form_tokenizer(form)?
+            let opts = Options {}
+            let r = thinking_reply(t, form, mut opts, 600)?
+            let _ = wished(t, opts, mut r, Vec.filled(400, 65))?
+            std.test.assert_eq_str("thoughts", reply_thoughts(r), "${"A".repeat(266)}\n\n$HURRY")
+            std.test.assert_eq_str("text", reply_text(r), "A".repeat(134))
+        }
+    }
+}
+
 test "the rules for a reply count once its thoughts are over" {
     provide { std.Unsafe, Metal, TextSystem } {
         for form in THINKERS {
@@ -354,6 +422,13 @@ test "the answer keeps room, however long the model may think" {
             opts.effort = .Off
             assert thought_room(opts, 1000, words) == 0
         }
+        // Nobody said how long, so that depends on the context.
+        for case in [(32768u64, 31768-8192-words), (200000, 32768)] {
+            for effort in [Effort.Low, .High, .XHigh] {
+                let opts = Options { effort, limit: case.0, capacity: case.0 }
+                std.test.assert_eq_str(effort_name(effort), "${thought_room(opts, 1000, words)}", "${case.1}")
+            }
+        }
     }
 }
 
@@ -374,6 +449,7 @@ test "a request can limit the thoughts, and the smallest limit counts" {
         let base = Options { effort: .Low, limit: 8192, capacity: 8192 }
         for case in [
             ("", 4000u64), (",\"thinking_budget\":300", 300), (",\"thinking_budget_tokens\":300,\"chat_template_kwargs\":{\"thinking_budget\":200}", 200)
+            (",\"thinking_budget\":200,\"chat_template_kwargs\":{\"thinking_budget_tokens\":300}", 200)
             (",\"thinking_token_budget\":100000", 4000), (",\"reasoning_budget_tokens\":-1", 4000), (",\"thinking_budget\":1", 1)
         ] {
             let most = api_prompt(talk([("user", "Hi")], case.0, ""), t, base, true)?.prompt.thinking.most
@@ -434,8 +510,8 @@ priv fn check_thinking_talk(engine: Engine, form: Form, mut s: Session) needs { 
         let reply = ask(engine, t, mut s, body)?
         std.test.assert_eq_str(extra, judged(person, reply.text)?, reply.text)
         assert reply.finish_reason == "stop"
-        if engine.files.is_none() { assert reply.thinking.ends_with("\n\n$HURRY") && reply.thinking_tokens == 20+end.hurry.len()+end.end.len() }
-        assert reply.thinking_tokens > 1 && reply.thinking_tokens < reply.output_ids.len()
+        if engine.files.is_none() { assert reply.thinking.ends_with("\n\n$HURRY") && reply.thinking_tokens == 20+end.hurry.len() }
+        assert reply.thinking_tokens > 0 && reply.thinking_tokens < reply.output_ids.len()
         assert ask(engine, t, mut s, body.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == reply.output_ids
 
         // Qwen4 sees its old thoughts, so it has read all but the last token already. For the others they are gone after
@@ -524,6 +600,15 @@ test "the server and the command line keep thoughts and answers apart" {
             std.test.assert_eq_str("JSON", std.json.Cursor.new(line).field("thinking")?.as_str()?, reply.thinking)
             // Qwen4 needs them for the next message.
             std.test.assert_eq_str("kept", chat.said[1].thoughts, reply.thinking)
+            // Where nobody chose a temperature, Qwen's advice counts, and the thoughts differ.
+            opts.given.clear()
+            let tries: Vec<str> = []
+            for seed in 1..3u64 {
+                chat = Conversation { state: session(c, 640)?, rng: std.rand.seeded(seed) }
+                turn(engine, t, opts, mut chat, "Hi", 0.0)?
+                tries.push(chat.said[1].thoughts.clone())
+            }
+            assert tries[0] != tries[1]
         }
     }
 }

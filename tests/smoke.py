@@ -121,10 +121,10 @@ def next_line(log):
 
 
 @contextlib.contextmanager
-def server(exe, *args):
+def server(exe, *args, size=512):
     """Start a server, and give its port and what it writes to stderr."""
     process = subprocess.Popen(
-        [*exe, "--serve", "0", "--ctx", "512", *args],
+        [*exe, "--serve", "0", "--ctx", str(size), *args],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         # Lines that wait in a buffer would be invisible to select.
@@ -178,10 +178,10 @@ def request(port, data=None, *, path="/v1/chat/completions", status=200, headers
         return obj
 
 
-def streamed(frames):
+def streamed(frames, field="content"):
     """The text of a streamed reply, and why it ended."""
     choices = [c for f in frames for c in f["choices"]]
-    text = "".join(c["delta"].get("content", "") for c in choices)
+    text = "".join(c["delta"].get(field, "") for c in choices)
     return text, choices[-1]["finish_reason"]
 
 
@@ -246,7 +246,8 @@ def check_api(port, chat):
         dict(payload, top_p=1.1),
         dict(payload, max_tokens=0),
         dict(payload, max_completion_tokens=4),
-        dict(payload, chat_template_kwargs={"enable_thinking": True}),
+        dict(payload, chat_template_kwargs={"enable_thinking": "yes"}),
+        dict(payload, reasoning_effort="a lot"),
         dict(payload, response_format={"type": "grammar"}),
         dict(payload, response_format=json_format({"type": "text"})),
         dict(payload, response_format=json_format({"minimum": "3"})),
@@ -283,7 +284,7 @@ def check_api(port, chat):
         store=True,
         top_k=-1,
         seed=-1,
-        reasoning_effort="medium",
+        reasoning_effort="none",
     )
     assert request(port, other)["choices"] == result["choices"]
     # A reply goes on from its beginning.
@@ -609,6 +610,63 @@ def check_json(port):
     print("Passed JSON replies under a schema, whole and streamed")
 
 
+def check_thinking(port):
+    """Requests to a server that lets its model think unless they say otherwise."""
+    messages = [{"role": "user", "content": "Is 91 a prime number?"}]
+    ask = {"messages": messages, "seed": 1}
+
+    def reply(body):
+        whole = request(port, body)
+        message = whole["choices"][0]["message"]
+        return message, whole["usage"], message.get("reasoning_content")
+
+    message, usage, thoughts = reply(ask)
+    text = message["content"]
+    assert thoughts and text and "think>" not in thoughts + text, message
+    spent = usage["completion_tokens_details"]["reasoning_tokens"]
+    assert 0 < spent < usage["completion_tokens"]
+    frames = request(port, ask | {"stream": True})
+    assert streamed(frames)[0] == text
+    assert streamed(frames, "reasoning_content")[0] == thoughts
+    deltas = [f["choices"][0]["delta"] for f in frames]
+    fields = [name for d in deltas for name in d if name != "role" and d[name]]
+    assert fields == sorted(fields, reverse=True), "a thought after the text began"
+
+    # Without a wish or without room, the answer comes at once.
+    for less in ({"reasoning_effort": "none"}, {"max_tokens": 100}):
+        message, usage, thoughts = reply(ask | less)
+        assert message["content"] and not thoughts, message
+        assert "completion_tokens_details" not in usage
+    message, usage, thoughts = reply(ask | {"thinking_budget": 5})
+    assert message["content"] and "the limited time" in thoughts, message
+    assert 5 < usage["completion_tokens_details"]["reasoning_tokens"] < 40
+
+    # What the reply must be counts only behind the thoughts.
+    place = [{"role": "user", "content": "Describe Recife as JSON."}]
+    schema = {"response_format": json_format(SCHEMA)}
+    message, _, thoughts = reply(ask | {"messages": place} | schema)
+    assert thoughts
+    check_place(message["content"])
+
+    # The model goes on with its work, and sees what it thought before the call.
+    work = [{"role": "user", "content": "Look up Recife."}]
+    tools = {"tools": [TOOL], "tool_choice": "required"}
+    message, before, thoughts = reply(ask | {"messages": work} | tools)
+    calls = message["tool_calls"]
+    assert thoughts and message["content"] is None and calls
+    for call in calls:
+        check_place(call["function"]["arguments"], call=True)
+        work += [message] if call is calls[0] else []
+        work.append({"role": "tool", "tool_call_id": call["id"], "content": "Sunny."})
+    tools["tool_choice"] = "none"
+    message, after, _ = reply(ask | {"messages": work} | tools)
+    assert message["content"]
+    # Some models can only go back to certain places, such as the end of a message.
+    kept = after["prompt_tokens_details"]["cached_tokens"]
+    assert kept > before["prompt_tokens"] - 40, (kept, before)
+    print("Passed thoughts before texts, JSON and calls, and their limits")
+
+
 def check_names(port, log):
     names = [m["id"] for m in request(port, path="/v1/models")["data"]]
     assert names == ["small", "default_model"]
@@ -756,6 +814,25 @@ def check_cli(exe):
     return chat
 
 
+def check_thoughts(exe):
+    """Let the model think on the command line, and say whether it can."""
+    ask = [*exe, "--think", "high", "--ctx", "1024", "--seed", "1"]
+    p = subprocess.run(
+        [*ask, "Is 91 a prime number?"],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    if p.returncode:
+        assert "this model does not think" in p.stderr, p.stderr
+        return False
+    assert p.stdout.strip() and p.stderr.strip()
+    assert "think>" not in p.stdout + p.stderr
+    print("Passed thoughts on the command line")
+    return True
+
+
 def check_shown(exe):
     """Show pictures to the CLI. Return the reason if the model cannot see any."""
     with tempfile.TemporaryDirectory() as folder:
@@ -796,6 +873,7 @@ if __name__ == "__main__":
     turns = check_cli(exe)
     # Before the server starts, because a Mac may not have room for a model twice.
     blind = check_shown(exe)
+    thinks = check_thoughts(exe)
     with server(exe) as (port, _):
         check_api(port, turns)
         check_pages(port)
@@ -808,4 +886,7 @@ if __name__ == "__main__":
         check_connections(port)
     with server(exe, "--alias", "small,default_model", "--stats") as (port, log):
         check_names(port, log)
+    if thinks:
+        with server(exe, "--think", "high", size=2048) as (port, _):
+            check_thinking(port)
     print("Passed. Test server stopped.")

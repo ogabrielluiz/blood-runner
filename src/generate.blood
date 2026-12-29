@@ -111,7 +111,6 @@ priv struct Completion {
     priv text: str
     @std.Json(omit_empty)
     priv thinking: str = ""
-    // With those that end it.
     priv thinking_tokens: u64 = 0
     @std.Json(omit_empty)
     priv tool_calls: Vec<ToolCall> = []
@@ -262,7 +261,7 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
     Completion {
         text: reply_text(r)
         thinking: reply_thoughts(r)
-        thinking_tokens: r.thoughts.tokens
+        thinking_tokens: r.thoughts.ids.len()
         tool_calls: reply_calls(r)
         input_ids: prompt.ids.slice(cached, prompt.ids.len()).map({ id => plain(id) })
         output_ids: move output

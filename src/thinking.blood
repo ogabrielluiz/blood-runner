@@ -112,8 +112,9 @@ priv fn closing(t: Tokenizer, form: Form) -> Thinking needs { TextSystem } fails
     Thinking { hurry: move hurry, end: move w.ids }
 }
 
-// Shorter thoughts are not worth it.
+// Shorter thoughts are not worth it, and longer ones have lost their way.
 priv const LEAST_THOUGHTS: u64 = 128
+priv const MOST_THOUGHTS: u64 = 32768
 
 // The most tokens for the thoughts after a prompt of this length, if it takes so
 // many to end them. The answer keeps half of the room, or 8,192 tokens of it.
@@ -122,7 +123,7 @@ priv fn thought_room(opts: Options, prompt: u64, ending: u64) -> u64 {
     let room = std.num.min(opts.limit, opts.capacity-std.num.min(opts.capacity, prompt))
     let most = room-std.num.min(room/2, 8192)
     most -= std.num.min(most, ending)
-    let wanted = opts.thought_limit ?? (if opts.effort == .XHigh { 16384 } else { 8192 })
+    let wanted = opts.thought_limit ?? MOST_THOUGHTS
     if most < std.num.min(wanted, LEAST_THOUGHTS) { 0 } else { std.num.min(most, wanted) }
 }
 
@@ -135,24 +136,49 @@ priv fn thinking_after(t: Tokenizer, form: Form, opts: Options, prompt: u64) -> 
 /// What the model has thought so far.
 priv struct Thoughts {
     priv plan: Thinking
+    priv ids: Vec<u64> = []
     priv text: std.bytes.Bytes
     // How much of the text the caller has.
     priv sent: u64 = 0
-    priv tokens: u64 = 0
+    // How long the model has only repeated itself.
+    priv circles: u64 = 0
     priv over: bool = false
 }
 
+// Some thoughts end in a phrase or a word that comes again and again, and the
+// model does not find out of that by itself. Of 209 texts that came to an end,
+// none got beyond 60.
+priv const CIRCLES: u64 = 256
+
+/// Whether the model goes round in circles, to ask after every token. One that
+/// has come three times before, each time with the same seven in front of it,
+/// speaks for that. Any other takes three of these back.
+priv fn circling(mut thoughts: Thoughts) -> bool {
+    let size = thoughts.ids.len()
+    let times: u64 = 0
+    if size > 8 {
+        let ids = thoughts.ids.view_of()
+        for i in 0..size-8 {
+            if ids[i..i+8] == ids[size-8..size] { times += 1 }
+            if times == 3 { break }
+        }
+    }
+    thoughts.circles = if times == 3 { thoughts.circles+1 } else { thoughts.circles-std.num.min(thoughts.circles, 3) }
+    thoughts.circles >= CIRCLES
+}
+
 /// Go on with a token while the model thinks. White space at the start is no
-/// part of the thoughts.
+/// part of the thoughts, and neither are the tokens that end them.
 priv fn take_thought(mut r: Reply, id: u64, piece: [u8]) {
-    r.thoughts.tokens += 1
     if id == r.thoughts.plan.end[0] {
         r.thoughts.over = true
         r.due = r.thoughts.plan.end.slice(1, r.thoughts.plan.end.len())
     } else if !r.thoughts.over {
+        r.thoughts.ids.push(id)
+        let enough = circling(mut r.thoughts) || r.thoughts.ids.len() >= r.thoughts.plan.most
         for b in piece { if !r.thoughts.text.is_empty() || !std.bytes.is_space(b) { r.thoughts.text.push_byte(b) } }
         let size = r.thoughts.text.len()
-        if r.due.is_empty() && r.thoughts.tokens >= r.thoughts.plan.most && std.bytes.utf8_safe_prefix_len(r.thoughts.text, size) == size {
+        if r.due.is_empty() && enough && std.bytes.utf8_safe_prefix_len(r.thoughts.text, size) == size {
             r.due = r.thoughts.plan.hurry.clone()
             r.due.append_copy(r.thoughts.plan.end)
         }

@@ -1,6 +1,6 @@
 # Blood Runner
 
-Blood Runner runs Qwen language models on Macs with Apple Silicon. The largest is Qwen4 35B, a mixture of experts whose files take 33 GB. It runs on a Mac with 24 GB of memory. You can chat in the terminal, send prompts from scripts, or connect an app to the local server, which follows OpenAI's chat API. The models can [look at pictures](#pictures), [call the tools](#tools) that an app offers them, and [reply in JSON](#replies-in-json) that follows a schema.
+Blood Runner runs Qwen language models on Macs with Apple Silicon. The largest is Qwen4 35B, a mixture of experts whose files take 33 GB. It runs on a Mac with 24 GB of memory. You can chat in the terminal, send prompts from scripts, or connect an app to the local server, which follows OpenAI's chat API. The models can [think before they answer](#thinking), [look at pictures](#pictures), [call the tools](#tools) that an app offers them, and [reply in JSON](#replies-in-json) that follows a schema.
 
 Tokenizer, model, sampling, JSON schemas and server are written in [Blood](https://github.com/anomalyco/blood), with Metal kernels for the GPU. The program does not use Python or another inference library.
 
@@ -84,6 +84,24 @@ How it fits and what makes it fast:
 - **Leaving room.** Experts fill the memory that Metal recommends for the GPU, except for 1 GiB. If your Mac runs short, close other programs, lower `--ctx` or set a limit with `--resident-layers 16`. That means more loading. `--stats` shows how many experts are held and how many had to be loaded. If another program holds the GPU's memory, a request fails and says so.
 
 The file also has a table of 11.5 GB that the model looks things up in. It stays on disk, and only the rows that a token needs are read.
+
+## Thinking
+
+Qwen4, Qwen3.5 and Qwen3 can think before they answer. That helps with hard questions and takes longer. They only do it when you ask for it:
+
+```sh
+./blood-runner --model qwen4 --metal --ctx 32768 --think high "In how many ways can five people sit at a round table if two of them do not want to be neighbors?"
+```
+
+The thoughts go to stderr and the answer to stdout. Qwen4 knows the levels `low`, `high` and `xhigh`. For the other two, each of these just means that they think.
+
+- With `--serve`, the level counts for requests that name none. A request can choose its own with `reasoning_effort`, where `none` turns thinking off, `minimal` is the same as `low`, `medium` as `high`, and `max` as `xhigh`. `enable_thinking`, alone or in `chat_template_kwargs`, works too. Some apps name an effort in every request, so with them the model thinks every time.
+- In a reply, the thoughts have a field of their own, `reasoning_content`, and come before the text. `usage.completion_tokens_details.reasoning_tokens` counts them.
+- If the app sends the thoughts back with the conversation, the model sees what it has learned to see: Qwen4 all of them, the other two those since the last question. `"preserve_thinking": false` hides Qwen4's older ones.
+- A schema, texts to stop at and `tool_choice` count for the answer and not for the thoughts.
+- The model decides how long it thinks. It can take up to 32,768 tokens, but half of the room that the context and the output limit leave stays free for the answer, or 8,192 tokens of it. `thinking_budget` in a request sets a lower limit. Other servers call it `thinking_token_budget`, `thinking_budget_tokens` or `reasoning_budget_tokens`, and these names work as well. When the limit is reached, the runner ends the thoughts with a sentence that Qwen proposes for this, and the model answers. With room for less than about 300 tokens, it answers at once.
+- Sometimes a model repeats a word or a few lines without end. The runner notices that, as a rule within a few hundred tokens, and ends the thoughts in the same way.
+- Where you choose no settings for the random choice, the ones that Qwen recommends for thinking apply: temperature 1, or 0.6 for Qwen3, `top_p` 0.95 and `top_k` 20, and for Qwen3.5 a `presence_penalty` of 1.5.
 
 ## Pictures
 
@@ -178,8 +196,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 - `POST /v1/chat/completions` takes messages from the system, the user, the assistant and tools. If the last one is from the assistant, the reply goes on from there and has only what is new. Under a schema, that message has to be the start of a value that fits. Send the whole conversation every time. The server goes on from the last point that it still knows, so a follow-up waits for little more than its new part. Qwen3 and Qwen3.5 also read their last reply again. `usage.prompt_tokens_details.cached_tokens` tells how many tokens it did not read again. It remembers one conversation, so a request about something else in between makes it read the first one again. Open WebUI sends such requests by itself, to suggest questions after each reply. You can turn that off in its admin settings, under Interface, with Follow Up Generation.
-- These settings work: `max_tokens` or `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, `stop`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `stream`, `stream_options.include_usage` and `cache_prompt`. Without a limit, a reply can take the rest of the context. At most 256 tokens take part in a random choice. The texts in `stop` can have 64 KiB together.
-- `reasoning_effort` and notes for OpenAI's own service, such as `metadata` or `store`, change nothing, and neither do other settings that are off. A request that asks for more is refused with a message that says why. That concerns several choices, `enable_thinking`, sound and pictures at web addresses.
+- These settings work: `max_tokens` or `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, `stop`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `stream`, `stream_options.include_usage` and `cache_prompt`, and [those for thinking](#thinking). Without a limit, a reply can take the rest of the context. At most 256 tokens take part in a random choice. The texts in `stop` can have 64 KiB together.
+- Notes for OpenAI's own service, such as `metadata` or `store`, change nothing, and neither do other settings that are off. A request that asks for more is refused with a message that says why. That concerns several choices, sound and pictures at web addresses.
 - A conversation that does not fit into the context is refused with the code `context_length_exceeded`, as at OpenAI, and the message says how many tokens it has. Many apps know this error and then shorten the conversation.
 - `GET /health` and `GET /v1/models` also answer while a reply runs. The second one tells the names of the model and the length of the context. `--alias NAMES` gives it other names instead of `blood-runner`, for apps that insist on theirs. `--serve 0` picks a free port and prints it.
 - The other addresses of OpenAI's service do not exist here, such as `/v1/responses`, which Codex needs, and `/v1/completions`. If a library uses one of them, tell it to use chat completions.
@@ -189,14 +207,14 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ## Limits of the small models
 
 - A Hugging Face folder needs `config.json`, `tokenizer.json` and one safetensors file with BF16, F16 or F32 weights. The file is called `model.safetensors`, or `model.safetensors.index.json` says its name. A GGUF file needs a Qwen2.5 or Qwen3 model with Qwen's tokenizer and weights in F32, F16, Q4_0, Q8_0, Q4_K, Q5_K or Q6_K.
-- Qwen3.5's extra prediction block is skipped. Qwen3 and Qwen3.5 answer without a thinking phase. Qwen2.5 and Qwen3 cannot see.
+- Qwen3.5's extra prediction block is skipped. Qwen2.5 and Qwen3 cannot see, and Qwen2.5 cannot think.
 - On the CPU, all weights are expanded to 32-bit floats when they load, which takes four bytes per parameter (2.4 GB for the 397 MB file). On the GPU they keep their format.
 - Weights can take up to 8 GiB, and the context goes up to 32,768 tokens or the limit of the model.
 - Use model files that you trust.
 
 ## Source guide
 
-- [Tokenizer](src/tokenizer.blood), [how each model writes a conversation](src/chat.blood), [generation](src/generate.blood) with sampling, [what a reply may say next](src/reply.blood), [chat requests](src/api.blood), [server](src/server.blood), and [what a session remembers](src/resume.blood).
+- [Tokenizer](src/tokenizer.blood), [how each model writes a conversation](src/chat.blood), [generation](src/generate.blood) with sampling, [what a reply may say next](src/reply.blood), [thoughts](src/thinking.blood), [chat requests](src/api.blood), [server](src/server.blood), and [what a session remembers](src/resume.blood).
 - Small models: [on the CPU](src/inference.blood) with [the recurrent part](src/delta.blood) of Qwen3.5, and [on the GPU](src/metal_small.blood) with [kernels](src/shaders_small.blood) that are compiled for the sizes and formats of the model. Where the most likely token wins, the GPU starts on the next one before the program has seen the last.
 - Qwen4: [layout and lookup table](src/qwen4.blood), [memory on the GPU](src/metal_qwen4.blood), [shared kernels](src/shaders_qwen4.blood) and [sparse attention](src/shaders_qsa.blood). Prompts take [one path](src/qwen4_prompt.blood) with [its own kernels](src/shaders_prompt.blood), generated tokens take [another](src/qwen4_step.blood) with [theirs](src/shaders_step.blood). [The CPU keeps the set of experts](src/qwen4_experts.blood), [the GPU asks for them](src/shaders_ask.blood), and [the extra block guesses](src/qwen4_draft.blood).
 - For all of them: [Blood's side of Metal](src/metal.blood), which is a small set of Objective-C calls, [the weights on the GPU](src/metal_model.blood), [the products of prompts](src/shaders_tiles.blood) on the matrix units, and [the choice of the best token](src/shaders.blood).

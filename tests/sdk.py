@@ -89,6 +89,31 @@ def check_tools(chat, model):
     print(f"Called {wanted!r} and read its result: {reply.message.content!r}")
 
 
+def check_thinking(chat, model):
+    messages = ask("Is 91 a prime number?")
+    params = {
+        "model": model,
+        "messages": messages,
+        "reasoning_effort": "high",
+        "max_completion_tokens": 400,
+        "seed": 1,
+    }
+    message = chat.create(**params).choices[0].message
+    thoughts = getattr(message, "reasoning_content", None)
+    if thoughts is None:
+        print("This model does not think")
+        return
+    with chat.create(**params, stream=True) as events:
+        deltas = [c.delta for row in events for c in row.choices]
+    again = "".join(getattr(d, "reasoning_content", None) or "" for d in deltas)
+    assert thoughts and thoughts == again
+    assert message.content == "".join(d.content or "" for d in deltas)
+    # The client sends the thoughts back as it got them.
+    params["messages"] = [*messages, message, *ask("Are you sure?")]
+    assert chat.create(**params).usage.prompt_tokens_details.cached_tokens > 0
+    print(f"Thought {len(thoughts)} characters before {message.content[:40]!r}")
+
+
 def check_pictures(chat, model):
     question = {"type": "text", "text": "What color is this? Reply with one word."}
 
@@ -123,7 +148,8 @@ def check(exe):
         print(f"OpenAI SDK {openai.__version__}")
         model = client.models.list().data[0].id
         assert model == "blood-runner"
-        for part in (check_text, check_format, check_tools, check_pictures):
+        parts = check_text, check_format, check_tools, check_thinking, check_pictures
+        for part in parts:
             part(client.chat.completions, model)
 
 

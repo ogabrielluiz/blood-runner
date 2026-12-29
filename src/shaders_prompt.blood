@@ -92,9 +92,10 @@ inline void q4k_open(Packed p, uint pair, uint half_, threadgroup half4 *out) {
 }
 
 // The next kernels multiply 64 rows of an expert by up to 2*P of the picks
-// that chose it. Most bundles are not full, so the second half runs only
-// when it holds something. While the matrix units use 64 columns of weights,
-// the other threads unpack the next 64 in the other half of the buffer.
+// that chose it. Each SIMD group has a product of its own for half of the rows
+// and P of the picks. Most bundles are not full, so the last two groups may
+// have none. While the matrix units use 64 columns of weights, all threads
+// unpack the next 64 in the other half of the buffer.
 #define UNPACK(step, body) { const uint r = tid/2, part = tid%2; \\
     threadgroup half4 *slice = a+((step)%2*64+r)*16; body }
 
@@ -102,87 +103,69 @@ inline void q4k_open(Packed p, uint pair, uint half_, threadgroup half4 *out) {
 template <int P>
 kernel void prompt_gate_up(device const Place *found [[buffer(0)]], device half *x [[buffer(2)]],
                            device const Bundle *bundles [[buffer(3)]], device float *out [[buffer(4)]],
-                           uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                           uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half4 a[2*64*16];
     const Bundle b = bundles[group.y];
-    const uint row = group.x*64;
+    const uint row = group.x*64, side = sg%2*32, skip = sg/2*P, pick = b.first+skip;
     const Place at = found[b.expert];
     const Packed w[2] = { at.gate+row*1088, at.up+row*1088 };
-    const bool more = b.count > P;
     typedef tensor<device half, extents<int, 64, P>, tensor_inline> Left;
-    typedef tensor<threadgroup half, extents<int, 64, 64>, tensor_inline> Right;
-    constexpr auto shape = matmul2d_descriptor(P, 64, 64, false, true, false, Mode::multiply_accumulate);
-    matmul2d<shape, execution_simdgroups<4>> op;
-    auto g0 = op.template get_destination_cooperative_tensor<Left, Right, float>();
-    auto g1 = op.template get_destination_cooperative_tensor<Left, Right, float>();
-    auto u0 = op.template get_destination_cooperative_tensor<Left, Right, float>();
-    auto u1 = op.template get_destination_cooperative_tensor<Left, Right, float>();
-    CLEAR(g0) CLEAR(g1) CLEAR(u0) CLEAR(u1)
+    typedef tensor<threadgroup half, extents<int, 64, 32>, tensor_inline> Right;
+    constexpr auto shape = matmul2d_descriptor(P, 32, 64, false, true, false, Mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroup> op;
+    auto gate = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    auto up = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    CLEAR(gate) CLEAR(up)
 #define OPEN(step) UNPACK(step, iq4_open(w[(step)%2]+r*1088+(step)/8*136, (step)/2%4*2+part, slice+part*8);)
     OPEN(0)
     for (uint step = 0; step < 64; ++step) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (step < 63) OPEN(step+1)
-        Right right(reinterpret_cast<threadgroup half *>(a+step%2*1024), extents<int, 64, 64>());
-        device half *from = x+b.first*2048+step/2*64;
-        Left left(from, extents<int, 64, P>(), array<int, 2>{1, 2048});
-        if (step%2) op.run(left, right, u0); else op.run(left, right, g0);
-        if (more) {
-            Left rest(from+P*2048, extents<int, 64, P>(), array<int, 2>{1, 2048});
-            if (step%2) op.run(rest, right, u1); else op.run(rest, right, g1);
-        }
+        if (skip >= b.count) continue;
+        Left left(x+pick*2048+step/2*64, extents<int, 64, P>(), array<int, 2>{1, 2048});
+        Right right(reinterpret_cast<threadgroup half *>(a+(step%2*64+side)*16), extents<int, 64, 32>());
+        if (step%2) op.run(left, right, up); else op.run(left, right, gate);
     }
 #undef OPEN
-    UNROLL for (ushort i = 0; i < g0.get_capacity(); ++i) {
-        g0[i] = g0[i]*q4_sigmoid(g0[i])*u0[i];
-        g1[i] = g1[i]*q4_sigmoid(g1[i])*u1[i];
-    }
-    const array<int, 2> strides = {1, 512};
-    out += b.first*512+row;
-    g0.store(Rows(out, dextents<int, 2>(64, min(P, int(b.count))), strides));
-    if (more) g1.store(Rows(out+P*512, dextents<int, 2>(64, int(b.count)-P), strides));
+    if (skip >= b.count) return;
+    UNROLL for (ushort i = 0; i < gate.get_capacity(); ++i) gate[i] = gate[i]*q4_sigmoid(gate[i])*up[i];
+    gate.store(Rows(out+pick*512+row+side, dextents<int, 2>(32, min(P, int(b.count-skip))), array<int, 2>{1, 512}));
 }
-template [[host_name("prompt_gate_up_32")]] kernel void prompt_gate_up<16>(device const Place *, device half *, device const Bundle *, device float *, uint2, uint);
-template [[host_name("prompt_gate_up_64")]] kernel void prompt_gate_up<32>(device const Place *, device half *, device const Bundle *, device float *, uint2, uint);
+template [[host_name("prompt_gate_up_32")]] kernel void prompt_gate_up<16>(device const Place *, device half *, device const Bundle *, device float *, uint2, uint, uint);
+template [[host_name("prompt_gate_up_64")]] kernel void prompt_gate_up<32>(device const Place *, device half *, device const Bundle *, device float *, uint2, uint, uint);
 
 template <int P>
 kernel void prompt_down(device const Place *found [[buffer(0)]], device float *x [[buffer(1)]],
                         device const Bundle *bundles [[buffer(3)]], device float *out [[buffer(4)]],
-                        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+                        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup half4 a[2*64*16];
     const Bundle b = bundles[group.y];
-    const uint row = group.x*64;
-    const bool more = b.count > P;
+    const uint row = group.x*64, side = sg%2*32, skip = sg/2*P, pick = b.first+skip;
     const Packed w = found[b.expert].down+row*288;
     typedef tensor<device float, extents<int, 64, P>, tensor_inline> Left;
-    typedef tensor<threadgroup half, extents<int, 64, 64>, tensor_inline> Right;
-    constexpr auto shape = matmul2d_descriptor(P, 64, 64, false, true, true, Mode::multiply_accumulate);
-    matmul2d<shape, execution_simdgroups<4>> op;
-    auto y0 = op.template get_destination_cooperative_tensor<Left, Right, float>();
-    auto y1 = op.template get_destination_cooperative_tensor<Left, Right, float>();
-    CLEAR(y0) CLEAR(y1)
+    typedef tensor<threadgroup half, extents<int, 64, 32>, tensor_inline> Right;
+    constexpr auto shape = matmul2d_descriptor(P, 32, 64, false, true, true, Mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroup> op;
+    auto sum = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    CLEAR(sum)
 #define OPEN(step) UNPACK(step, q4k_open(w+r*288+(step)/4*144, (step)%4, part, slice);)
     OPEN(0)
     for (uint step = 0; step < 8; ++step) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (step < 7) OPEN(step+1)
-        Right right(reinterpret_cast<threadgroup half *>(a+step%2*1024), extents<int, 64, 64>());
-        device float *from = x+b.first*512+step*64;
-        Left left(from, extents<int, 64, P>(), array<int, 2>{1, 512});
-        op.run(left, right, y0);
-        if (more) {
-            Left rest(from+P*512, extents<int, 64, P>(), array<int, 2>{1, 512});
-            op.run(rest, right, y1);
-        }
+        if (skip >= b.count) continue;
+        Left left(x+pick*512+step*64, extents<int, 64, P>(), array<int, 2>{1, 512});
+        Right right(reinterpret_cast<threadgroup half *>(a+(step%2*64+side)*16), extents<int, 64, 32>());
+        op.run(left, right, sum);
     }
 #undef OPEN
-    const array<int, 2> strides = {1, 2048};
-    out += b.first*2048+row;
-    y0.store(Rows(out, dextents<int, 2>(64, min(P, int(b.count))), strides));
-    if (more) y1.store(Rows(out+P*2048, dextents<int, 2>(64, int(b.count)-P), strides));
+    if (skip >= b.count) return;
+    sum.store(Rows(out+pick*2048+row+side, dextents<int, 2>(32, min(P, int(b.count-skip))), array<int, 2>{1, 2048}));
 }
-template [[host_name("prompt_down_32")]] kernel void prompt_down<16>(device const Place *, device float *, device const Bundle *, device float *, uint2, uint);
-template [[host_name("prompt_down_64")]] kernel void prompt_down<32>(device const Place *, device float *, device const Bundle *, device float *, uint2, uint);
+template [[host_name("prompt_down_32")]] kernel void prompt_down<16>(device const Place *, device float *, device const Bundle *, device float *, uint2, uint, uint);
+template [[host_name("prompt_down_64")]] kernel void prompt_down<32>(device const Place *, device float *, device const Bundle *, device float *, uint2, uint, uint);
 
 // Add the eight experts of each token to its shared expert.
 kernel void prompt_combine(device const float4 *experts [[buffer(0)]], device const uint *places [[buffer(1)]],

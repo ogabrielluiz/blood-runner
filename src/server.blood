@@ -78,13 +78,15 @@ priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Optio
     check_client(to.fd)?
     let (request, begun) = try {
         let asked = api_prompt(body, t, opts, engine.model.config.qk_norm)?
-        if asked.prompt.ids.len() >= opts.capacity {
-            // Apps look for this code or for OpenAI's words, and shorten the conversation then.
-            let reason = "This model's maximum context length is ${opts.capacity} tokens, and the messages with their tools do not fit. Shorten them, or start the server with a larger --ctx"
+        let size = asked.prompt.ids.len()
+        if size >= opts.capacity {
+            // Apps look for this code, for OpenAI's words or for "prompt is too long", and shorten
+            // the conversation then.
+            let reason = "This model's maximum context length is ${opts.capacity} tokens. However, your messages and tools resulted in $size tokens, so the prompt is too long. Shorten them, or start the server with a larger --ctx"
             reject(to, "400 Bad Request", reason, "\"context_length_exceeded\"")?
             return
         }
-        let r = start_reply(mut asked, s, start)?
+        let r = start_reply(t, mut asked, s, start)?
         (move asked, move r)
     } catch {
         Problem { message } => { reject(to, "400 Bad Request", message)?; return }
@@ -138,8 +140,9 @@ priv fn may_ask(origin: str) -> bool {
     if origin[0..at] == "http" || origin[0..at] == "https" { is_local(origin[at+3..origin.len()]) } else { at > 0 }
 }
 
-// Goose finds the size of the context here. Where llama.cpp has it, Hermes Agent
-// would find it too, and not start with less than 64,000 tokens.
+// Versions of Goose after 1.64.0 find the size of the context here. Where
+// llama.cpp has it, Hermes Agent would find it too, and not start with less than
+// 64,000 tokens.
 priv fn model_list(names: Vec<str>, context: u64) -> str {
     let models: Vec<str> = names.map({ name => "{\"id\":${std.json.encode(name)},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"limit\":{\"context\":$context}}" })
     "{\"object\":\"list\",\"data\":[${std.text.join(models, ",")}]}"

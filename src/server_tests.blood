@@ -111,12 +111,19 @@ test "apps learn that a conversation is too long" {
         let f = talk_fixture(c)?
         let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
         let engine = Engine { model: model_from_source(src, c)? }
+        // The reply needs room for a token.
+        for case in [(180u64, "HTTP/1.1 400 "), (181, "HTTP/1.1 200 ")] {
+            let s = session(c, case.0)?
+            let got = served(engine, byte_tokenizer()?, Options { capacity: case.0 }, mut s, posted(talk([("user", FIRST)])))?
+            std.test.assert_msg(got.starts_with(case.1), got)
+        }
         let s = session(c, 64)?
-        // They look for this code or for these words, and shorten it then.
+        // They look for the code or for some of these words, and shorten it then. Qwen2.5 has a
+        // system message of its own.
         for extra in ["", ",\"stream\":true"] {
             let got = served(engine, byte_tokenizer()?, Options { capacity: 64 }, mut s, posted(talk([("user", FIRST)], extra)))?
             assert got.starts_with("HTTP/1.1 400 ") && got.contains("\"code\":\"context_length_exceeded\"")
-            assert got.contains("This model's maximum context length is 64 tokens")
+            std.test.assert_msg(got.contains("This model's maximum context length is 64 tokens. However, your messages and tools resulted in 180 tokens, so the prompt is too long."), got)
         }
         // This counts more than what else is wrong with it.
         let begun = served(engine, byte_tokenizer()?, Options { capacity: 64 }, mut s, posted(json_request([("user", FIRST), ("assistant", "Here it is:")], "{\"type\":\"object\"}")))?

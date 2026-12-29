@@ -253,11 +253,13 @@ def check_api(port, chat):
         dict(payload, response_format=json_format({"not": {"type": "null"}})),
     ):
         request(port, invalid, status=400)
-    # Apps look for this code, and then shorten the conversation.
+    # Apps look for the code or for these words, and then shorten the conversation.
     long = dict(payload, messages=[{"role": "user", "content": " x" * 9000}])
     for body in (long, long | {"stream": True}):
         refused = request(port, body, status=400)["error"]
         assert refused["code"] == "context_length_exceeded"
+        words = r"maximum context length is \d+ tokens.* resulted in 90\d\d tokens.*prompt is too long"
+        assert re.search(words, refused["message"]), refused["message"]
     request(port, path="/unknown", status=404)
     request(port, payload, status=415, headers={"Content-Type": "text/plain"})
     request(port, payload, status=403, headers={"Host": "example.invalid"})

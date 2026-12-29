@@ -272,7 +272,7 @@ priv fn ordinary(t: Tokenizer, bytes: [u8], mut work: Work, mut out: Vec<u64>) f
 }
 
 priv fn encode(t: Tokenizer, text: str, allow_special: bool) -> Vec<u64> needs { TextSystem } fails { Problem } {
-    if text.len() > 1048576 { fail Problem { message: "prompt exceeds 1 MiB" } }
+    if text.len() > 16777216 { fail Problem { message: "a text of the prompt exceeds 16 MiB" } }
     if t.normalize_input && !std.text.is_ascii(text) {
         let normalized = nfc(text)?
         return encode_bytes(t, normalized, allow_special)?

@@ -10,6 +10,10 @@ priv struct ApiPrompt {
     priv include_usage: bool
 }
 
+// A conversation that is too long is counted to its end, so that apps and people
+// learn how much too long it is. Beyond this many tokens that no longer matters.
+priv const MOST_COUNTED: u64 = 4000000
+
 /// HTTP requests always bring all their history. The session finds out which
 /// part of it the model has already read.
 priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiPrompt needs { TextSystem } fails { Problem, std.json.Bad } {
@@ -43,7 +47,7 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     opts.limit = limit ?? (cap ?? base.limit)
     if opts.limit == 0 { fail Problem { message: "a reply needs a limit of at least 1 token" } }
     if open_number(j, "seed")? is .Some(seed) { opts.seed = .Some(seed) }
-    // No token beyond the best 256 is ever drawn. Clients that want no limit send 0 or -1.
+    // At most 256 tokens take part in a draw. Clients that want no limit send 0 or -1.
     if j.opt_field("top_k")?.is_some() {
         let k = open_number(j, "top_k")? ?? 0
         opts.top_k = if k == 0 || k > 256 { 256 } else { k }
@@ -66,7 +70,7 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     let tools = read_tools(t, form, j)?
     opts.calls = move tools.rules
     sort_results(mut messages)
-    let prompt = chat_prompt(t, form, tools.shown, add_system(opts, form, move messages), opts.capacity)?
+    let prompt = chat_prompt(t, form, tools.shown, add_system(opts, form, move messages), MOST_COUNTED)?
     ApiPrompt {
         model
         options: move opts
@@ -210,11 +214,11 @@ priv fn read_format(format: std.json.Cursor) -> Option<Schema> fails { Problem, 
 /// Start the reply to a request that came at this time, and open the pictures
 /// that the model has not seen yet. If one is broken, or if the reply cannot go
 /// on from its start, this shows here, before any part of it is sent.
-priv fn start_reply(mut request: ApiPrompt, s: Session, started: u64) -> Reply fails { Problem } {
+priv fn start_reply(t: Tokenizer, mut request: ApiPrompt, s: Session, started: u64) -> Reply fails { Problem } {
     let from = if request.fresh { 0 } else { known_tokens(s, request.prompt.ids) }
     open_pictures(mut request.pictures, request.prompt.pictures, from)?
     let r = new_reply(request.options, started)
-    begin_reply(request.options, mut r, request.prompt.begun)?
+    begin_reply(t, request.options, mut r, request.prompt.begun)?
     move r
 }
 

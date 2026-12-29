@@ -37,19 +37,26 @@ priv fn new_reply(opts: Options, started: u64) -> Reply {
 }
 
 /// Go on from the text that the reply begins with. The caller has it already.
-priv fn begin_reply(opts: Options, mut r: Reply, text: str) fails { Problem } {
+priv fn begin_reply(t: Tokenizer, opts: Options, mut r: Reply, text: str) fails { Problem } {
     let .Some(s) = opts.schema else { return }
     guide_take(s, mut r.guide, text, true)?
-    if guide_stuck(s, mut r.guide) {
-        fail Problem { message: "the last message is the start of the reply, but no reply under the schema starts like that. Fields come in the order of the schema" }
-    }
     if opts.calls is .Some(rules) {
         if rules.must && !may_call(opts, rules, r) {
             fail Problem { message: "the last message is the start of a reply under the schema, so this reply cannot be a call of a tool, as tool_choice demands" }
         }
     }
+    if !can_go_on(t, opts, mut r) {
+        fail Problem { message: "the last message is the start of the reply, but no reply under the schema starts like that. Fields come in the order of the schema" }
+    }
     // A number could have more digits, so the model has to end it.
     r.done = guide_closed(r.guide)
+}
+
+// Whether any token can come next. If one can, that is soon clear, because the
+// vocabulary begins with the single bytes.
+priv fn can_go_on(t: Tokenizer, opts: Options, mut r: Reply) -> bool {
+    for id in 0..t.pieces.len() { if reply_fits(t, opts, mut r, id) { return true } }
+    false
 }
 
 priv fn reply_text(r: Reply) -> str { std.text.from_utf8_lossy(r.text) }

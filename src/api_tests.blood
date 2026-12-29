@@ -52,8 +52,9 @@ test "a request can bring a schema for its reply" {
 priv fn start_problem(start: str, schema: str, extra: str = "") -> str needs { TextSystem } {
     let body = json_request([("user", "Is it?"), ("assistant", start.clone())], schema, extra)
     try {
-        let request = api_prompt(body, form_tokenizer(.Qwen3)?, Options {}, true)?
-        begin_reply(request.options, mut new_reply(request.options, 0), request.prompt.begun)?
+        let t = form_tokenizer(.Qwen3)?
+        let request = api_prompt(body, t, Options {}, true)?
+        begin_reply(t, request.options, mut new_reply(request.options, 0), request.prompt.begun)?
         ""
     } catch {
         Problem { message } => message
@@ -77,11 +78,19 @@ test "a reply under a schema goes on from its start, if that fits" {
         // The rest of a sign can come later, if any fits.
         assert start_problem("\"a\\", r#"{"type":"string","pattern":"^a.b$"}"#) == "" && start_problem("\"a\\", r#"{"type":"string","pattern":"^a[0-9]b$"}"#) != ""
         assert start_problem("\"ab", r#"{"type":"string","pattern":"^abc$","maxLength":2}"#) != ""
+        // A pattern judges whole characters, so it matters which ones the model has as a token.
+        let t = form_tokenizer(.Qwen3)?
+        let accented = Options { schema: .Some(schema_of(r#"{"type":"string","pattern":"^é$"}"#)?) }
+        for known in [false, true] {
+            if known { t.pieces.push(std.bytes.of_str("é")) }
+            let reason = try { begin_reply(t, accented, mut new_reply(accented, 0), "\"")?; "" } catch { Problem { message } => message }
+            std.test.assert_msg(reason.is_empty() == known, "$known: $reason")
+        }
         // Nobody but the model can say whether a number is over.
         for case in [("{\"answer\": \"no\"}", schema.clone(), true), ("1", "{\"type\":\"integer\"}", false)] {
             let opts = Options { schema: .Some(schema_of(case.1)?) }
             let r = new_reply(opts, 0)
-            begin_reply(opts, mut r, case.0)?
+            begin_reply(t, opts, mut r, case.0)?
             assert r.done == case.2
         }
         // It is too late for a call then.
@@ -103,6 +112,16 @@ test "a request can ask for more than fits, by any of the server's names" {
         let limits: Vec<(str, u64)> = [("", 100), ("\"max_tokens\":64000,", 64000)]
         for item in limits {
             assert api_prompt(talk([("user", "Hi")], "", item.0), byte_tokenizer()?, base, false)?.options.limit == item.1
+        }
+    }
+}
+
+test "a conversation that is too long is counted to its end" {
+    provide { TextSystem } {
+        // Every byte is a token here, and what the template adds takes 97. The second text is as long as a large file.
+        for size in [1000u64, 1200000] {
+            let count = api_prompt(talk([("user", std.text.repeat("a", size))]), byte_tokenizer()?, Options { capacity: 64 }, false)?.prompt.ids.len()
+            std.test.assert_msg(count == size+97, "$count of ${size+97}")
         }
     }
 }

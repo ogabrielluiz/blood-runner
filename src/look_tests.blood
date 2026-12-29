@@ -341,7 +341,7 @@ test "a request about a picture opens it once and is answered from what the mode
 
             let first = api_prompt(about_picture(url, [], 1), t, opts, true)?
             assert first.pictures.len() == 1 && first.pictures[0].pixels.is_empty()
-            let started = start_reply(mut first, s, 0)?
+            let started = start_reply(t, mut first, s, 0)?
             let reply = api_reply(engine, t, first, move started, mut s, { _ => })?
             assert reply.cached_tokens == 0 && reply.output_ids.len() == 1
             // Nobody else has to know how the session tells pictures apart.
@@ -352,7 +352,7 @@ test "a request about a picture opens it once and is answered from what the mode
 
             // The next question, for which the model remembers the picture.
             let next = api_prompt(about_picture(url, [("assistant", "A cat."), ("user", "Are you sure?")], 1), t, opts, true)?
-            started = start_reply(mut next, s, 0)?
+            started = start_reply(t, mut next, s, 0)?
             assert next.pictures.len() == 1 && next.pictures[0].pixels.is_empty()
             let more = api_reply(engine, t, next, move started, mut s, { _ => })?
             assert more.cached_tokens > next.pictures[0].rows*next.pictures[0].cols
@@ -361,7 +361,7 @@ test "a request about a picture opens it once and is answered from what the mode
 
             // A client can ask to read everything again.
             let again = api_prompt(about_picture(url, [], 1).replace("{\"max_tokens\"", "{\"cache_prompt\":false,\"max_tokens\""), t, opts, true)?
-            started = start_reply(mut again, s, 0)?
+            started = start_reply(t, mut again, s, 0)?
             assert !again.pictures[0].pixels.is_empty()
             assert api_reply(engine, t, again, move started, mut s, { _ => })?.cached_tokens == 0
 
@@ -370,7 +370,7 @@ test "a request about a picture opens it once and is answered from what the mode
             let bytes = png.view_of().to_vec()
             bytes[bytes.len()/2] ^= 255
             let broken = api_prompt(about_picture("data:image/png;base64,${std.enc.base64_str(bytes, .Standard)}", [], 1), t, opts, true)?
-            let reason = try { let _ = start_reply(mut broken, s, 0)?; "" } catch { Problem { message } => message }
+            let reason = try { let _ = start_reply(t, mut broken, s, 0)?; "" } catch { Problem { message } => message }
             std.test.assert_eq_str("broken", reason, "a picture cannot be read. It must be a PNG, JPEG, WebP, GIF or BMP file")
             assert s.pos == pos
         })?

@@ -57,8 +57,8 @@ printf 'Reply with OK only.\nWhat is 2 + 2?\n' | ./blood-runner --metal --batch 
 ```
 
 - In `--chat`, a line is a message. `/image FILE` shows a picture with the next one, `/reset` forgets the conversation and `/exit` closes it. For a prompt with several lines use `--stdin`. `--batch` answers each line on its own, with one JSON object per line, and skips empty ones. A line that has no reply, for example because it is too long, gives an object with an `error`, and the others go on.
-- The most likely token wins by default. `--temperature` turns on random choices. They differ each time, unless you give a `--seed`. `--top-k`, `--top-p` and `--min-p` leave out unlikely tokens, and `--presence-penalty`, `--frequency-penalty` and `--repetition-penalty` make a model repeat itself less. Qwen recommends `--temperature 0.7 --top-p 0.8 --top-k 20 --presence-penalty 1.5` for Qwen4 without thinking, and `--temperature 1 --top-k 20 --presence-penalty 2` for Qwen3.5.
-- A reply can take the rest of the context, or with `--raw` 128 tokens. `-n` sets another limit.
+- The most likely token wins by default. `--temperature` turns on random choices. They differ each time, unless you give a `--seed`. `--top-k`, `--top-p` and `--min-p` leave out unlikely tokens, and `--presence-penalty`, `--frequency-penalty` and `--repetition-penalty` can make a model repeat itself less. Qwen recommends `--temperature 0.7 --top-p 0.8 --top-k 20 --presence-penalty 1.5` for Qwen4 without thinking, and `--temperature 1 --top-k 20 --presence-penalty 2` for Qwen3.5.
+- A reply can take the rest of the context. With `--raw` and no schema, it ends after 128 tokens. `-n` sets another limit.
 - `--stop TEXT` ends a reply before this text. It can be given several times.
 - `--stats` writes timings to stderr, and `--json` puts them next to the text and the token IDs. The time to the first token includes reading the prompt, but not loading the model.
 - `./blood-runner --help` lists all options.
@@ -105,7 +105,7 @@ Qwen4 and Qwen3.5 can look at PNG, JPEG, WebP, GIF and BMP files. This needs `--
 ```
 
 - The file has to be in the request. The server loads no web addresses and opens no files for a client.
-- A picture takes one token for every 32 × 32 pixels. Very small ones are enlarged first, to about 64 tokens. Large ones are made smaller, so that each takes a quarter of the context at most. With `--ctx 8192` that is 2,048 tokens, enough for about 1,900 × 1,100 pixels. The limit is never below 64 or above 4,096 tokens. For small print, allow more with `--image-tokens`. In a request, `"detail": "low"` allows at most 256, and every other `detail` means the whole limit.
+- A picture takes one token for every 32 × 32 pixels. Very small ones are enlarged first, to about 64 tokens. Large ones are made smaller, so that each takes a quarter of the context at most. With `--ctx 8192` that is 2,048 tokens, enough for about 1,900 × 1,100 pixels. The limit is never below 64 or above 4,096 tokens. For small print, allow more with `--image-tokens`. In a request, `"detail": "low"` allows at most 256, and `auto`, `high` and `original` mean the whole limit.
 - The model reads a picture once. It then counts as part of the conversation, and a question about it later is answered as fast as one about a text.
 - The runner [reads the weights of the encoder from the file](src/metal_vision.blood) for each new picture and does not keep them, so Qwen4's experts have as much memory as before.
 - JPEG photos stand the way the camera was held. Transparent parts become white. Files with more than 50 million pixels are refused, and so are pictures that are more than 200 times as long in one direction as in the other.
@@ -127,7 +127,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 If the model wants a function, the reply has `tool_calls` and the `finish_reason` `tool_calls`. The app runs the function and sends the whole conversation again, with the model's message and then the result in a message with the role `tool`. Libraries for agents do that by themselves.
 
-- The names and the arguments of a finished call always fit. With the `finish_reason` `length`, a limit cut the last call short. The runner holds calls to the schema of the function in the same way as [replies in JSON](#replies-in-json). If a schema has a rule that it cannot promise, it leaves that rule out, unless the function has `"strict": true`. Then it refuses the request.
+- The names and the arguments of a finished call always fit. With the `finish_reason` `length`, a limit ended the reply, and the last call can be incomplete. The runner holds calls to the schema of the function in the same way as [replies in JSON](#replies-in-json). If a schema has a rule that it cannot promise, it leaves that rule out, unless the function has `"strict": true`. Then it refuses the request.
 - `tool_choice` can be `auto`, `none`, `required` or one function, as in `{"type": "function", "function": {"name": "get_weather"}}`. `"parallel_tool_calls": false` allows no more than one call in a reply.
 - Whether a call makes sense is up to the model. If a function can do harm, let a person confirm it first.
 
@@ -167,7 +167,7 @@ The runner [reads the reply byte by byte](src/json_guide.blood) and picks among 
 ./blood-runner --model qwen4 --metal --ctx 32768 --serve 8080
 ```
 
-Point the app at `http://127.0.0.1:8080/v1` with the model name `blood-runner`. If it insists on a key, any text will do. Many apps send long instructions and dozens of tools with every message, so give the server plenty of context. The first message from Open WebUI had 11,000 tokens with its own tools, and those from seven other apps between 1,700 and 10,800.
+Point the app at `http://127.0.0.1:8080/v1` with the model name `blood-runner`. If it insists on a key, any text will do. Many apps send long instructions and dozens of tools with every message, so give the server plenty of context. The first message from Open WebUI or Hermes Agent had about 11,000 tokens, and those from six other apps between 1,700 and 7,900.
 
 To try it from another terminal:
 
@@ -178,13 +178,13 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 - `POST /v1/chat/completions` takes messages from the system, the user, the assistant and tools. If the last one is from the assistant, the reply goes on from there. Under a schema, that message has to be the start of a value that fits. Send the whole conversation every time. The server goes on from the last point that it still knows, so a follow-up waits for little more than its new part. Qwen3 and Qwen3.5 also read their last reply again. `usage.prompt_tokens_details.cached_tokens` tells how many tokens it did not read again. It remembers one conversation, so a request about something else in between makes it read the first one again. Open WebUI sends such requests by itself, to suggest questions after each reply. You can turn that off in its admin settings, under Interface, with Follow Up Generation.
-- These settings work: `max_tokens` or `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, `stop`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `stream`, `stream_options.include_usage` and `cache_prompt`. Without a limit, a reply can take the rest of the context. No token beyond the best 256 is ever drawn. The texts in `stop` can have 64 KiB together.
+- These settings work: `max_tokens` or `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, `stop`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `stream`, `stream_options.include_usage` and `cache_prompt`. Without a limit, a reply can take the rest of the context. At most 256 tokens take part in a random choice. The texts in `stop` can have 64 KiB together.
 - `reasoning_effort` and notes for OpenAI's own service, such as `metadata` or `store`, change nothing, and neither do other settings that are off. A request that asks for more is refused with a message that says why. That concerns several choices, `enable_thinking`, sound and pictures at web addresses.
-- A conversation that does not fit into the context is refused with the code `context_length_exceeded`, as at OpenAI. Many apps know it and then shorten the conversation.
+- A conversation that does not fit into the context is refused with the code `context_length_exceeded`, as at OpenAI, and the message says how many tokens it has. Many apps know this error and then shorten the conversation.
 - `GET /health` and `GET /v1/models` also answer while a reply runs. The second one tells the names of the model and the length of the context. `--alias NAMES` gives it other names instead of `blood-runner`, for apps that insist on theirs. `--serve 0` picks a free port and prints it.
 - The other addresses of OpenAI's service do not exist here, such as `/v1/responses`, which Codex needs, and `/v1/completions`. If a library uses one of them, tell it to use chat completions.
-- It writes one reply at a time, and up to 200 other requests wait for their turn. When a client leaves or closes its sending side, its request is dropped, but a prompt that is being read is read to its end first.
-- The server listens on `127.0.0.1` only and has no password. Every program on this Mac can use it, and so can desktop apps that are made like web pages, pages that this Mac serves itself, and Docker containers, as `http://host.docker.internal:8080/v1`. Sites on the web cannot. Do not make it reachable from the network.
+- It writes one reply at a time, and up to 200 other requests wait for their turn. If there are more, `/health` waits, too. When a client leaves or closes its sending side, its request is dropped, but a prompt that is being read is read to its end first.
+- The server listens on `127.0.0.1` only and has no password. Every program on this Mac can use it, and so can most desktop apps that are made like web pages, pages that this Mac serves itself, and Docker containers, as `http://host.docker.internal:8080/v1`. Sites on the web cannot. Do not make it reachable from the network.
 
 ## Limits of the small models
 

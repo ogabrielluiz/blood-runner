@@ -201,7 +201,7 @@ priv fn gpu_session(move src: Source, c: Config, capacity: u64, copies: u64 = CO
         qwen4: move qwen4
         small: if c.qwen4 { .None } else { .Some(small_session(d, lib, c, shapes, batch)?) }
         held: src.held
-        sparse: if c.qwen4 { .Some(qsa_session(d, lib, src, full, capacity, step)?) } else { .None }
+        sparse: if c.qwen4 { .Some(qsa_session(d, lib, src, full, capacity, step, copies)?) } else { .None }
         kernel: kernels(d, lib)?
         hybrid: if c.hybrid is .Some(h) { .Some(gpu_hybrid(d, c, h, step, copies)?) } else { .None }
         token

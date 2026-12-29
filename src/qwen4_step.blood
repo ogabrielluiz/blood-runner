@@ -179,7 +179,7 @@ priv fn step_attention(e: GpuObject, g: GpuSession, q: GpuQwen4, s: GpuStep, c: 
     q4_heads(e, g, q, c, g.q, w.q_param, c.heads, 0, pass.pos, pass.n)
     q4_heads(e, g, q, c, g.keys, w.k_param, c.kv_heads, offset, pass.pos, pass.n)
     if g.sparse is .Some(a) {
-        qsa_remember(e, g, q, a, c, g.normalized, ordinal, pass.pos, pass.n, true)
+        qsa_remember(e, g, q, a, c, g.normalized, ordinal, pass.pos, pass.n, [], true)
         qsa_choose(e, g, q, a, c, g.normalized, ordinal, pass.pos, pass.n, true)
         step_attend(e, g, s, a, b, base, pass.pos, pass.n)
     }

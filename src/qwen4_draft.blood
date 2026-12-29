@@ -122,7 +122,7 @@ priv fn draft_begin(d: GpuDraft) needs { Metal, std.Unsafe } fails { Problem } {
 // Read n tokens from pos on, whose embeddings are in the state. The streams of
 // the token before the first one are in the row before the given one. This is
 // all that the block has to know of a token before it guesses.
-priv fn draft_read(e: GpuObject, g: GpuSession, q: GpuQwen4, d: GpuDraft, c: Config, pos: u64, n: u64, row: u64, exact: bool) needs { Metal } {
+priv fn draft_read(e: GpuObject, g: GpuSession, q: GpuQwen4, d: GpuDraft, c: Config, pos: u64, n: u64, row: u64, saves: Vec<Save>, exact: bool) needs { Metal } {
     Metal.bind(e, g.state, 0, 0)
     Metal.bind(e, q.streams, 0, 1)
     Metal.bind(e, d.token_norm, 0, 2)
@@ -139,7 +139,7 @@ priv fn draft_read(e: GpuObject, g: GpuSession, q: GpuQwen4, d: GpuDraft, c: Con
     q4_rows(e, q, weights.k, q.prompt.input, g.keys, n, offset, exact)
     q4_rows(e, q, weights.v, q.prompt.input, g.values, n, offset, exact)
     q4_heads(e, g, q, c, g.keys, weights.k_param, c.kv_heads, offset, pos, n)
-    if g.sparse is .Some(a) { qsa_remember(e, g, q, a, c, q.prompt.input, ordinal, pos, n, exact) }
+    if g.sparse is .Some(a) { qsa_remember(e, g, q, a, c, q.prompt.input, ordinal, pos, n, saves, exact) }
 }
 
 // Take the last token just read, which is in the given row and at pos, through
@@ -189,7 +189,7 @@ priv fn draft_encode(mut line: GpuLine, g: GpuSession, q: GpuQwen4, s: GpuStep, 
     let e = line_encoder(mut line, g.queue)?
     gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, rows, c.width)
     let row = if pass.pos == 0 { 0 } else { pass.row-pass.behind+1 }
-    draft_read(e, g, q, d, c, pass.pos-pass.behind, rows.len(), row, true)
+    draft_read(e, g, q, d, c, pass.pos-pass.behind, rows.len(), row, [], true)
     if !pass.guess { return }
     let entries = draft_entries(ids[0..pass.pos+1], c.vocab)
     draft_guess(mut line, g, q, s, d, c, file, pass.pos, pass.behind, entries, mut ring, mut timing)?
@@ -247,7 +247,7 @@ priv fn draft_settle(g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, i
         let e = line_encoder(mut line, g.queue)?
         for ordinal in 0..c.layers-c.layers/4 { step_scan(e, s, b, ordinal, pos-1, pos, 0) }
         gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, [0u32], c.width)
-        draft_read(e, g, q, d, c, pos-1, 1, a.row, true)
+        draft_read(e, g, q, d, c, pos-1, 1, a.row, [], true)
         line_send(mut line, 0)
         line_wait(mut line, mut timing)?
     })?
@@ -272,7 +272,7 @@ priv fn draft_window(mut line: GpuLine, g: GpuSession, q: GpuQwen4, d: GpuDraft,
         let e = line_encoder(mut line, g.queue)?
         gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, rows, c.width)
         embed_seen(e, g, seen, start+done, n, c.width)
-        draft_read(e, g, q, d, c, start+done, n, done, false)
+        draft_read(e, g, q, d, c, start+done, n, done, saves, false)
         done += n
     }
     let e = line_encoder(mut line, g.queue)?

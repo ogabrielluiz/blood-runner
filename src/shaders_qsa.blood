@@ -1,7 +1,8 @@
 namespace brunner
 
-// Qwen sparse attention (QSA). Pool four *raw* index keys, apply the
-// learned normalization, then rotate at the first position of that pool.
+// Qwen sparse attention (QSA). Pool four *raw* index keys from a ring of p[2],
+// apply the learned normalization, then rotate at the first position of that
+// pool.
 priv const QSA_SHADERS: str = """
 kernel void qsa_pool(device const float *keys [[buffer(0)]], device const float *gamma [[buffer(1)]],
                      device const float *rope [[buffer(2)]], device float *pooled [[buffer(3)]],
@@ -10,7 +11,7 @@ kernel void qsa_pool(device const float *keys [[buffer(0)]], device const float 
     uint block = p[0]+group, pos = block*4;
     float4 v;
     for (uint j = 0; j < 4; ++j) {
-        uint i = pos*128+lane+32*j;
+        uint i = pos%p[2]*128+lane+32*j;
         v[j] = (keys[i]+keys[i+128]+keys[i+256]+keys[i+384])*0.25f;
     }
     float inv = rsqrt(simd_sum(dot(v,v))/128.0f + as_type<float>(p[1]));

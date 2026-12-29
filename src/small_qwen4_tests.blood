@@ -280,11 +280,18 @@ priv fn spoil_small(s: Session, from: u64) needs { Metal, std.Unsafe } fails { P
     }
     let .Some(a) = g.sparse else { fail Problem { message: "no sparse attention" } }
     let .Some(x) = a.index else { fail Problem { message: "no index" } }
+    // Of the raw keys only those of an incomplete pool are still needed.
+    if from < s.pos { gpu_write_words(x.raw, 0, words[0..x.weights.len()*RAW_ROWS*128])? }
+    for i in 0..s.copies.len() {
+        if s.copies[i] == 0 || s.copies[i] > from { gpu_write_words(x.tails[i], 0, words[0..x.weights.len()*4*128])? }
+    }
     // The caches of the layer with attention, then those of the block.
     for k in 0..x.weights.len() {
+        for p in 0..RAW_ROWS {
+            if p < from%RING/4*4 || p >= from%RING { gpu_write_words(x.raw, (k*RAW_ROWS+p)*128*4, words[0..128])? }
+        }
         for p in from..s.capacity {
             for cache in [g.keys, g.values] { gpu_write_words(cache, (k*s.capacity+p)*512*4, words[0..512])? }
-            gpu_write_words(x.raw, (k*s.capacity+p)*128*4, words[0..128])?
             if p/4 < s.capacity/4 { gpu_write_words(x.pooled, (k*(s.capacity/4)+p/4)*128*4, words[0..128])? }
         }
     }
@@ -297,10 +304,12 @@ priv fn add_caches(s: Session, mut found: Vec<Vec<f32>>) needs { Metal } fails {
     let .Some(a) = g.sparse else { fail Problem { message: "no sparse attention" } }
     let .Some(x) = a.index else { fail Problem { message: "no index" } }
     let layers = x.weights.len()
-    for item in [(g.keys, s.capacity, 512u64, s.pos), (g.values, s.capacity, 512, s.pos), (x.raw, s.capacity, 128, s.pos), (x.pooled, s.capacity/4, 128, s.pos/4)] {
+    for item in [(g.keys, s.capacity, 512u64, s.pos), (g.values, s.capacity, 512, s.pos), (x.pooled, s.capacity/4, 128, s.pos/4)] {
         let all = floats_of(item.0, layers*item.1*item.2)
         for k in 0..layers { found.push(all.slice(k*item.1*item.2, (k*item.1+item.3)*item.2)) }
     }
+    let raw = floats_of(x.raw, layers*RAW_ROWS*128)
+    for k in 0..layers { found.push(raw.slice((k*RAW_ROWS+s.pos%RING/4*4)*128, (k*RAW_ROWS+s.pos%RING)*128)) }
 }
 
 // Read a prompt from where the session can go on, and once more from nothing.
@@ -351,7 +360,7 @@ priv fn failure(engine: Engine, mut s: Session, ids: [u64]) -> str needs { blas.
 // Its kernels can be the ones that do not wait for the CPU, which rules guesses
 // out too. There is room for the experts of two of the four layers. With room
 // for three, experts also come before the GPU asks for them.
-priv fn with_small(work: (Engine, Engine, mut Session) -> () fails E, guess: bool = true, wait: bool = true, room: u64 = 2)
+priv fn with_small(work: (Engine, Engine, mut Session) -> () fails E, guess: bool = true, wait: bool = true, room: u64 = 2, capacity: u64 = 4608)
     needs { std.sys.Host, std.test.Asserts, Disk, Reader, Metal, TextSystem, std.Unsafe } fails { Problem, std.sys.IoError, E } {
     std.test.with_temp_dir("brunner", |dir| {
         let c = small_config()
@@ -370,8 +379,8 @@ priv fn with_small(work: (Engine, Engine, mut Session) -> () fails E, guess: boo
         let model = Model { config: c.clone(), embedding: [], layers: [], norm: [], classifier: [], parameters: 0 }
         let engine = Engine { model: model.clone(), files: .Some(Qwen4Files { weights: raw, rows: raw, ple: made.1.clone() }) }
         let broken = Engine { model: move model, files: .Some(Qwen4Files { weights: raw, rows: -1, ple: move made.1 }) }
-        let s = session(c, 4608, true)?
-        let gpu = gpu_session(move src, c, 4608, COPIES, guess && wait)?
+        let s = session(c, capacity, true)?
+        let gpu = gpu_session(move src, c, capacity, COPIES, guess && wait)?
         // Tests about guesses skip if there are none. That may only happen
         // where the GPU cannot wait.
         if gpu.qwen4 is .Some(q) { assert q.draft.is_some() == (guess && wait && q.experts.kernel.can_wait) }
@@ -384,6 +393,23 @@ priv fn with_small(work: (Engine, Engine, mut Session) -> () fails E, guess: boo
         s.gpu = .Some(move gpu)
         work(engine, broken, mut s)?
     })?
+}
+
+// Keys, values and the index of two layers with attention. All share the
+// angles, the scores of a step and what it chose.
+test "a token of context takes few bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe } {
+        let sizes: Vec<u64> = []
+        for capacity in [8192u64, 24576] {
+            with_small({ _engine, _broken, s =>
+                let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+                let .Some(q) = g.qwen4 else { fail Problem { message: "no Qwen4 state" } }
+                sizes.push(Metal.allocated(q.device))
+            }, true, true, 2, capacity)?
+        }
+        let bytes = (sizes[1]-sizes[0])/16384
+        std.test.assert_eq("$bytes bytes for each token", bytes, 2*(4096+128)+256+256+8)
+    }
 }
 
 // Everything here compares bits. A prompt must not notice where it is cut, or

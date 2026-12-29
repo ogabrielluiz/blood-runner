@@ -7,9 +7,17 @@ priv struct GpuIndexer {
     priv q_norm: GpuObject
 }
 
+// Four raw keys become one of the index. After that nobody needs them, so each
+// layer only has a ring of the last ones. A step may write past its end. What
+// is there then moves to the start.
+priv const RING: u64 = 512
+priv const RAW_ROWS: u64 = RING+Q4_STEP
+
 priv struct SparseIndex {
     priv weights: Vec<GpuIndexer>
     priv raw: GpuObject
+    // The raw keys of the incomplete pool behind each copy of the state.
+    priv tails: Vec<GpuObject>
     priv pooled: GpuObject
     priv query: GpuObject
     priv scores: GpuObject
@@ -28,11 +36,11 @@ priv struct SparseAttention {
     priv words: u64
 }
 
-priv fn qsa_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, cap: u64, batch: u64) -> SparseAttention
+priv fn qsa_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, cap: u64, batch: u64, copies: u64) -> SparseAttention
     needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
     let words = (cap+127)/128
     SparseAttention {
-        index: if cap > 2048 { .Some(qsa_index_session(d, lib, src, full, cap, batch)?) } else { .None }
+        index: if cap > 2048 { .Some(qsa_index_session(d, lib, src, full, cap, batch, copies)?) } else { .None }
         selected: gpu_buffer(d, batch*512)?
         chosen: gpu_buffer(d, batch*words)?
         words
@@ -42,7 +50,7 @@ priv fn qsa_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, c
 // The kernel that can choose among 32 pools for each of so many words.
 priv fn select_kernel(words: u64) -> str { if words > 256 { "qsa_select_long" } else { "qsa_select" } }
 
-priv fn qsa_index_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, cap: u64, batch: u64) -> SparseIndex
+priv fn qsa_index_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, cap: u64, batch: u64, copies: u64) -> SparseIndex
     needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
     let weights: Vec<GpuIndexer> = []
     for layer in full {
@@ -54,9 +62,12 @@ priv fn qsa_index_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u
             q_norm: gpu_vector(d, src, "$p.q_norm.weight", 128)?
         })
     }
+    let tails: Vec<GpuObject> = []
+    for _ in 0..copies { tails.push(gpu_buffer(d, full.len()*4*128)?) }
     SparseIndex {
         weights: move weights
-        raw: gpu_buffer(d, full.len()*cap*128)?
+        raw: gpu_buffer(d, full.len()*RAW_ROWS*128)?
+        tails: move tails
         pooled: gpu_buffer(d, full.len()*(cap/4)*128)?
         query: gpu_buffer(d, batch*512)?
         scores: gpu_buffer(d, batch*(cap/4))?
@@ -66,21 +77,29 @@ priv fn qsa_index_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u
     }
 }
 
-// Raw keys are position-addressed, just like the KV cache. When chat
-// rewinds a prefix, each newly completed pool is rebuilt before selection.
+// Where a layer has the raw keys of the pool that a position belongs to.
+priv fn raw_pool(ordinal: u64, pos: u64) -> u64 { (ordinal*RAW_ROWS+pos%RING/4*4)*128 }
+
+// Add the raw keys of n tokens and each pool that they complete. If the
+// conversation goes back, the pools behind that point are made again.
 priv fn qsa_remember(e: GpuObject, g: GpuSession, q: GpuQwen4, a: SparseAttention, c: Config, input: GpuObject, ordinal: u64,
-    pos: u64, n: u64, exact: bool) needs { Metal } {
+    pos: u64, n: u64, saves: Vec<Save>, exact: bool) needs { Metal } {
     let .Some(s) = a.index else { return }
     let w = s.weights[ordinal]
-    let raw = ordinal*g.capacity*128
-    q4_rows(e, q, w.k, input, s.raw, n, raw+pos*128, exact)
+    let raw = ordinal*RAW_ROWS*128
+    let end = pos%RING+n
+    q4_rows(e, q, w.k, input, s.raw, n, raw+pos%RING*128, exact)
+    if end > RING { gpu_copy(e, g.kernel.copy, s.raw, s.raw, raw+RING*128, (end-RING)*128, .Some(raw)) }
+    for part in parts_of(saves, pos, n) {
+        if part.place is .Some(k) { gpu_copy(e, g.kernel.copy, s.raw, s.tails[k], raw_pool(ordinal, pos+part.first+part.count), 4*128, .Some(ordinal*4*128)) }
+    }
     let completed = (pos+n)/4-pos/4
     if completed == 0 { return }
     Metal.bind(e, s.raw, raw*4, 0)
     Metal.bind(e, w.k_norm, 0, 1)
     Metal.bind(e, g.rotary, 0, 2)
     Metal.bind(e, s.pooled, ordinal*(g.capacity/4)*128*4, 3)
-    dispatch(e, s.pool, Args { a: (pos/4).to_u32(), b: c.eps.to_bits() }, completed, 1, 32)
+    dispatch(e, s.pool, Args { a: (pos/4).to_u32(), b: c.eps.to_bits(), c: RING.to_u32() }, completed, 1, 32)
 }
 
 // Choose 512 pools for each token that has more of them behind it. Until then

@@ -93,11 +93,11 @@ priv fn prompt_delta(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, w: Gpu
 }
 
 priv fn prompt_attention(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, w: GpuAttention, b: GpuHybrid, s: SparseAttention,
-    layer: u64, pos: u64, n: u64) needs { Metal } {
+    layer: u64, pos: u64, n: u64, saves: Vec<Save>) needs { Metal } {
     let ordinal = layer/b.shape.interval
     let base = ordinal*g.capacity*512
     let offset = base+pos*512
-    qsa_remember(e, g, q, s, c, q.prompt.input, ordinal, pos, n, false)
+    qsa_remember(e, g, q, s, c, q.prompt.input, ordinal, pos, n, saves, false)
     qsa_choose(e, g, q, s, c, q.prompt.input, ordinal, pos, n, false)
     q4_project(e, q, w.q, q.prompt.input, b.qkv, n)
     q4_project(e, q, w.k, q.prompt.input, g.keys, n, offset)
@@ -229,7 +229,7 @@ priv fn prompt_window(mut line: GpuLine, g: GpuSession, q: GpuQwen4, c: Config, 
                 }
                 q4_mix(e, q, q.streams, layer.attention, c.eps, m, at, q.prompt.input, q.low)
                 match layer.mixer {
-                    .Full { weights } => { prompt_attention(e, g, q, c, weights, b, s, i, pos, m) }
+                    .Full { weights } => { prompt_attention(e, g, q, c, weights, b, s, i, pos, m, saves) }
                     .Delta { weights } => { prompt_delta(e, g, q, c, weights, b, i, pos, m, saves) }
                 }
                 q4_inject(e, q, q.streams, g.state, q.low, m, at)

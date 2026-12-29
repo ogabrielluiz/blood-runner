@@ -199,7 +199,8 @@ test "QSA pools raw keys, rotates 64 channels and sums four rectified head score
         let b = kernel_bench()?
         let reduce = gpu_pipeline(b.d, b.lib, "qsa_pool")?
         let score = gpu_pipeline(b.d, b.lib, "qsa_score")?
-        let keys: Vec<f32> = Vec.filled(2056*128, 0.0)
+        // The raw keys are in a ring, so those from 2048 on are at its start.
+        let keys: Vec<f32> = Vec.filled(RING*128, 0.0)
         let scale: Vec<f32> = []
         let rope: Vec<f32> = Vec.filled(2056*64, 0.0)
         for i in 0..32 {
@@ -209,7 +210,7 @@ test "QSA pools raw keys, rotates 64 channels and sums four rectified head score
         for i in 0..128 {
             scale.push(1.0+i.to_f32()/256.0)
             for j in 0..8 {
-                keys[(2048+j)*128+i] = (j+1).to_f32()*(((i*13+j*7)%19).to_f32()-9.0)
+                keys[(2048+j)%RING*128+i] = (j+1).to_f32()*(((i*13+j*7)%19).to_f32()-9.0)
             }
         }
         let eps: f32 = 0.000001
@@ -220,7 +221,7 @@ test "QSA pools raw keys, rotates 64 channels and sums four rectified head score
             let mean: Vec<f32> = Vec.filled(128, 0.0)
             let ss: f32 = 0.0
             for j in 0..128 {
-                for k in 0..4 { mean[j] += keys[(2048+p*4+k)*128+j]*0.25 }
+                for k in 0..4 { mean[j] += keys[(2048+p*4+k)%RING*128+j]*0.25 }
                 ss += mean[j]*mean[j]
             }
             let rms = std.f32.sqrt(ss/128.0+eps)
@@ -240,7 +241,7 @@ test "QSA pools raw keys, rotates 64 channels and sums four rectified head score
         Metal.bind(cmd.1, gpu_floats(b.d, scale)?, 0, 1)
         Metal.bind(cmd.1, gpu_floats(b.d, rope)?, 0, 2)
         Metal.bind(cmd.1, out, 0, 3)
-        dispatch(cmd.1, reduce, Args { a: 512, b: eps.to_bits() }, 2, 1, 32)
+        dispatch(cmd.1, reduce, Args { a: 512, b: eps.to_bits(), c: RING.to_u32() }, 2, 1, 32)
         Metal.bind(cmd.1, gpu_floats(b.d, queries)?, 0, 0)
         Metal.bind(cmd.1, out, 0, 1)
         Metal.bind(cmd.1, dst, 0, 2)

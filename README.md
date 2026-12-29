@@ -26,7 +26,7 @@ The small Qwen3 0.6B fits with room to spare. There, Blood Runner answered the q
 
 ## Start here
 
-You need a Mac with Apple Silicon and the Xcode Command Line Tools (`xcode-select --install`). The build downloads the Blood compiler into this folder, compares it with a known checksum, runs the tests and writes `./blood-runner`. Outside this folder it only leaves the compiler's cache, about 300 MB in `~/.cache/blood`. Three tests run at a time, which takes up to 4 GB of memory and 2 GB on the disk. On a small Mac, `BLOOD_JOBS=1 ./build.sh` runs them one by one.
+You need a Mac with Apple Silicon and the Xcode Command Line Tools (`xcode-select --install`). The build downloads the Blood compiler into this folder, compares it with a known checksum, runs the tests and writes `./blood-runner`. Outside this folder it only leaves the compiler's cache, about 300 MB in `~/.cache/blood`. Three tests run at a time, which takes up to 4 GB of memory and 2 GB on the disk. On a small Mac, `BLOOD_JOBS=1 ./build.sh` runs them one by one. If another program keeps a large model in the GPU's memory, quit it first, or some tests fail.
 
 ```sh
 git clone https://github.com/ogabrielluiz/blood-runner.git

@@ -1,7 +1,9 @@
 """Run the real CLI and loopback server with one local Qwen checkpoint."""
 
 import argparse
+import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import re
@@ -11,6 +13,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -31,17 +34,63 @@ SCHEMA = {
     "required": ["city", "people", "coast", "near"],
     "additionalProperties": False,
 }
+TOOL = {
+    "type": "function",
+    "function": {
+        "name": "look_up_place",
+        "description": "Look up a place",
+        "parameters": SCHEMA,
+    },
+}
+COLORS = {"red": b"\xff\0\0", "green": b"\0\xc8\0", "blue": b"\0\0\xff"}
+# Why there are no pictures with some models and Macs. No other reason counts.
+BLIND = (
+    "this model reads only texts",
+    "for pictures, this model needs the file",
+    "pictures need --metal",
+    "pictures need Metal 4",
+)
+COLOR_QUESTION = "What color is this picture? Reply with one word."
 
 
-def check_place(text):
+def check_place(text, call=False):
     place = json.loads(text)
-    assert list(place) == SCHEMA["required"], text
+    names, wanted = list(place), SCHEMA["required"]
+    # The parameters of a call can come in any order.
+    assert sorted(names) == sorted(wanted) if call else names == wanted, text
     assert isinstance(place["city"], str) and len(place["city"]) <= 20, text
     assert type(place["people"]) is int and 1000 <= place["people"] <= 99999999, text
     assert type(place["coast"]) is bool, text
     near = place["near"]
     assert isinstance(near, list) and len(near) <= 2, text
     assert {*near} <= {"beach", "river", "hill"}, text
+
+
+def png(width, height, pixels):
+    """A picture as a file. Three bytes per pixel, row by row."""
+
+    def chunk(kind, data):
+        head = struct.pack(">I", len(data)) + kind + data
+        return head + struct.pack(">I", zlib.crc32(kind + data))
+
+    row = 3 * width
+    lines = b"".join(b"\0" + pixels[row * y : row * (y + 1)] for y in range(height))
+    size = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    parts = (
+        chunk(b"IHDR", size),
+        chunk(b"IDAT", zlib.compress(lines)),
+        chunk(b"IEND", b""),
+    )
+    return b"\x89PNG\r\n\x1a\n" + b"".join(parts)
+
+
+def colors_in(text):
+    return [name for name in COLORS if name in text.lower()]
+
+
+def show(file):
+    url = "data:image/png;base64," + base64.b64encode(file).decode()
+    return {"type": "image_url", "image_url": {"url": url}}
 
 
 def cli(exe, *args, text=None, error=False):
@@ -83,9 +132,10 @@ def server(exe, *args):
     )
     try:
         place = r"Blood Runner listening on http://127\.0\.0\.1:(\d+)/v1\n"
-        # With --stats, the time for loading comes first.
+        # With --stats, some lines about the model come first.
         while not (match := re.fullmatch(place, line := next_line(process.stderr))):
-            assert line.endswith("context\n"), f"server failed to start: {line}"
+            failed = not line or line.startswith("blood-runner:")
+            assert not failed, f"server failed to start: {line}"
         yield int(match[1]), process.stderr
         assert process.poll() is None, "server exited unexpectedly"
     finally:
@@ -224,6 +274,114 @@ def check_api(port, chat):
     print("Passed request validation, disconnect and recovery")
 
 
+def check_stops(port):
+    ask = {"messages": [{"role": "user", "content": QUESTION}], "max_tokens": CAP}
+    text = request(port, ask)["choices"][0]["message"]["content"]
+    # The word can start in the middle of a token.
+    word = text[len(text) // 2 :][:3]
+    before = text[: text.index(word)]
+    for stop in (word, ["never said", word]):
+        reply = request(port, ask | {"stop": stop})["choices"][0]
+        assert reply["message"]["content"] == before
+        assert reply["finish_reason"] == "stop"
+        frames = request(port, ask | {"stop": stop, "stream": True})
+        assert streamed(frames) == (before, "stop")
+    assert (
+        request(port, ask | {"stop": "never said"})["choices"][0]["message"]["content"]
+        == text
+    )
+    request(port, ask | {"stop": [5]}, status=400)
+    print("Passed replies that end before a text, whole and streamed")
+
+
+def streamed_calls(frames):
+    calls = []
+    for delta in (c["delta"] for f in frames for c in f["choices"]):
+        for part in delta.get("tool_calls", []):
+            if "id" in part:
+                assert part["index"] == len(calls) and part["id"], part
+                assert part["type"] == "function", part
+                calls.append(part["function"] | {"arguments": ""})
+            calls[part["index"]]["arguments"] += part["function"].get("arguments", "")
+    return calls
+
+
+def check_tools(port):
+    messages = [{"role": "user", "content": "Look up Recife."}]
+    ask = {"messages": messages, "tools": [TOOL], "tool_choice": "required"}
+    for extra in ({}, {"temperature": 1.5, "seed": 3}):
+        choice = request(port, ask | extra)["choices"][0]
+        assert choice["finish_reason"] == "tool_calls", choice
+        calls = choice["message"]["tool_calls"]
+        assert calls and all(c["type"] == "function" and c["id"] for c in calls)
+        for call in calls:
+            assert call["function"]["name"] == "look_up_place"
+            check_place(call["function"]["arguments"], call=True)
+        frames = request(port, ask | extra | {"stream": True})
+        assert streamed_calls(frames) == [c["function"] for c in calls]
+        assert streamed(frames)[1] == "tool_calls"
+    # The results come back, in any order, and the reply is a text.
+    results = [
+        {"role": "tool", "tool_call_id": c["id"], "content": "It is sunny."}
+        for c in reversed(calls)
+    ]
+    turns = [*messages, choice["message"], *results]
+    ask |= {"messages": turns, "tool_choice": "none", "max_tokens": 8}
+    choice = request(port, ask)["choices"][0]
+    assert choice["message"]["content"] and "tool_calls" not in choice["message"]
+    request(port, ask | {"tool_choice": {"type": "function"}}, status=400)
+    print("Passed tool calls, whole and streamed, and an answer to their results")
+
+
+def check_pictures(port, blind):
+    """Ask about pictures, or see that the reason is given if there is no encoder."""
+    files = {name: png(64, 64, color * 4096) for name, color in COLORS.items()}
+
+    def ask(file, *more, **extra):
+        first = {
+            "role": "user",
+            "content": [show(file), {"type": "text", "text": COLOR_QUESTION}],
+        }
+        return {"messages": [first, *more], "max_tokens": CAP} | extra
+
+    if blind:
+        refused = request(port, ask(files["red"]), status=400)["error"]["message"]
+        assert refused == blind
+        print(f"Passed without pictures: {blind}")
+        return
+    for name, file in files.items():
+        # The pictures differ only in their colors, and all have the same size.
+        reply = request(port, ask(file))
+        text = reply["choices"][0]["message"]["content"]
+        assert colors_in(text) == [name], (name, text)
+        turns = (
+            {"role": "assistant", "content": text},
+            {"role": "user", "content": COLOR_QUESTION},
+        )
+        again = request(port, ask(file, *turns))
+        assert colors_in(again["choices"][0]["message"]["content"]) == [name]
+        assert again["usage"]["prompt_tokens_details"]["cached_tokens"] > 64
+        assert colors_in(streamed(request(port, ask(file, stream=True)))[0]) == [name]
+    noise = b"".join(hashlib.sha256(struct.pack("I", i)).digest() for i in range(60000))
+    assert request(port, ask(png(800, 800, noise), max_tokens=1))["choices"]
+    broken = bytearray(files["red"])
+    broken[len(broken) // 2] ^= 255
+    for data, message in (
+        (show(bytes(broken)), "cannot be read"),
+        (
+            {
+                "type": "image_url",
+                "image_url": {"url": "https://example.invalid/a.png"},
+            },
+            "data: URL",
+        ),
+        ({"type": "input_audio", "input_audio": {}}, "only texts and pictures"),
+    ):
+        turn = {"messages": [{"role": "user", "content": [data]}]}
+        assert message in request(port, turn, status=400)["error"]["message"]
+    print("Passed pictures in requests, whole and streamed")
+
+
 def reply_on(client):
     """The status and the content of the reply that comes in on a socket."""
     reply = http.client.HTTPResponse(client)
@@ -257,7 +415,25 @@ def check_connections(port):
         time.sleep(1.2)
         slow.sendall(b"Host: localhost\r\n\r\n")
         assert reply_on(slow) == (200, {"status": "ok"})
-    print("Passed broken, silent and slow connections")
+    # Some clients wait for a word before they send a long body, as curl does.
+    body = {"messages": [{"role": "user", "content": QUESTION}], "max_tokens": 1}
+    body = json.dumps(body | {"user": "x" * 3000000}).encode()
+    for size, status in ((len(body), 200), (1 << 29, 413)):
+        head = (
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nExpect: 100-continue\r\n"
+            f"Content-Length: {size}\r\n\r\n"
+        )
+        with socket.create_connection(place, timeout=10) as polite:
+            polite.sendall(head.encode())
+            if status == 200:
+                assert polite.recv(100) == b"HTTP/1.1 100 Continue\r\n\r\n"
+                polite.sendall(body)
+            code, reply = reply_on(polite)
+            assert code == status and (
+                status == 200 or "larger" in reply["error"]["message"]
+            )
+    print("Passed broken, silent and slow connections, and a long request")
 
 
 def json_format(schema):
@@ -340,8 +516,16 @@ def check_cli(exe):
         ["--alias", "a", "hi"],
         ["--serve", "0", "--schema", "a.json"],
         ["--schema", "/nowhere/a.json", "hi"],
+        ["--serve", "0", "--image", "a.png"],
+        ["--raw", "--image", "a.png", "hi"],
+        ["--image-tokens", "63", "hi"],
+        ["--mmproj", "/nowhere/a.gguf", "hi"],
     ):
         cli(exe, *args, error=True)
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        port = taken.getsockname()[1]
+        reason = cli(exe, "--serve", str(port), error=True)
+        assert f"cannot listen on port {port}" in reason
     assert "--schema expects a file" in cli(exe, "--schema", "", "hi", error=True)
     nowhere = cli([exe[0]], "--model", "/nowhere/a.gguf", "hi", error=True)
     assert "no model at '/nowhere/a.gguf'" in nowhere
@@ -428,6 +612,32 @@ def check_cli(exe):
     return chat
 
 
+def check_shown(exe):
+    """Show pictures to the CLI. Return the reason if the model cannot see any."""
+    with tempfile.TemporaryDirectory() as folder:
+        red, blue = (Path(folder, f"{name} one.png") for name in ("red", "blue"))
+        red.write_bytes(png(64, 64, COLORS["red"] * 4096))
+        blue.write_bytes(png(64, 64, COLORS["blue"] * 4096))
+        try:
+            text = cli(exe, "--image", str(red), COLOR_QUESTION)
+        except subprocess.CalledProcessError as error:
+            reason = error.stderr.removeprefix("blood-runner: ").strip()
+            assert reason.startswith(BLIND), reason
+            return reason
+        assert colors_in(text) == ["red"], text
+        escaped = str(blue).replace(" ", "\\ ")
+        lines = f"{COLOR_QUESTION}\n/image {escaped}\n{COLOR_QUESTION}\n"
+        rows = cli(exe, "--chat", "--json", "--image", str(red), text=lines)
+        rows = [json.loads(row) for row in rows.splitlines()]
+        assert [colors_in(row["text"]) for row in rows] == [["red"], ["blue"]], rows
+        assert rows[1]["cached_tokens"] > 64
+        nowhere = cli(exe, "--image", f"{folder}/none.png", "hi", error=True)
+        assert "cannot read" in nowhere
+        red.write_text("no picture")
+        assert "must be a PNG" in cli(exe, "--image", str(red), "hi", error=True)
+    print("Passed pictures on the command line and in a chat")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--metal", action="store_true", help="test GPU inference")
@@ -440,12 +650,15 @@ if __name__ == "__main__":
     if args.metal:
         exe.append("--metal")
     turns = check_cli(exe)
+    # Before the server starts, because a Mac may not have room for a model twice.
+    blind = check_shown(exe)
     with server(exe) as (port, _):
         check_api(port, turns)
         check_json(port)
+        check_stops(port)
+        check_tools(port)
+        check_pictures(port, blind)
         check_connections(port)
-        taken = cli(exe, "--serve", str(port), error=True)
-        assert f"cannot listen on port {port}" in taken
     with server(exe, "--alias", "small,default_model", "--stats") as (port, log):
         check_names(port, log)
     print("Passed. Test server stopped.")

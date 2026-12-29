@@ -1,0 +1,751 @@
+namespace brunner
+
+// The kind settles whether a number is a text here.
+priv const KINDS: str = r#"{"anyOf":[{"properties":{"kind":{"const":"label"},"value":{"type":"string"}},"required":["kind","value"]},{"properties":{"kind":{"const":"number"},"value":{"type":"integer"}},"required":["kind","value"]}]}"#
+
+// The rules for calls that a request with these tools brings.
+priv fn rules_of(form: Form, tools: str, extra: str = "") -> CallRules fails { Problem, std.json.Bad } {
+    let cursor = std.json.Cursor.new("{\"tools\":$tools$extra}")
+    let .Some(request) = cursor.next_doc()? else { fail Problem { message: "no request" } }
+    let .Some(rules) = read_tools(form_tokenizer(form)?, form, request)?.rules else { fail Problem { message: "no calls" } }
+    rules
+}
+
+priv fn tool(name: str, parameters: str, extra: str = "") -> str {
+    "{\"type\":\"function\",\"function\":{\"name\":\"$name\",\"parameters\":$parameters$extra}}"
+}
+
+// Texts of calls in the notation of check_replies.
+priv fn check_calls(form: Form, tools: str, calls: [str]) needs { std.test.Asserts } fails { Problem, std.json.Bad } {
+    let .Some(s) = rules_of(form, tools)?.schema else { std.test.fail_msg("no schema"); return }
+    for call in calls {
+        std.test.assert_eq_str(tools, judged(s, call.replace("¦", "").replace("…", ""))?, call)
+        check_cuts(s, call)?
+    }
+}
+
+// The same for the value of a parameter x, with and without more behind it.
+priv fn check_values(schema: str, values: [str], extra: str = "") needs { std.test.Asserts } fails { Problem, std.json.Bad } {
+    let calls: Vec<str> = []
+    for value in values { calls.push("\n<function=f>\n<parameter=x>\n$value${if value.contains("¦") || value.ends_with("…") { "" } else { "\n</parameter>\n</function>\n" }}") }
+    check_calls(.Qwen4, "[${tool("f", "{\"type\":\"object\",\"properties\":{\"x\":$schema}$extra}")}]", calls)?
+}
+
+priv const WEATHER: str = r#"{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer","maximum":7}},"required":["city"]}"#
+
+test "a call has the name of a tool and arguments that fit it" {
+    let tools = "[${tool("weather", WEATHER)},{\"type\":\"function\",\"function\":{\"name\":\"clock\"}},${tool("weather_map", r#"{"type":"object"}"#)}]"
+    for form in [Form.Qwen2, Form.Qwen3] {
+        check_calls(form, tools, [
+            "\n{\"name\": \"weather\", \"arguments\": {\"city\": \"Rome\", \"days\": 3}}\n"
+            "\n{\"name\": \"weather\", \"arguments\": {\"city\":\"Rome\"}}\n"
+            "\n{\"name\": \"weather\", \"arguments\": {\n  \"city\": \"Rome\"\n}}\n"
+            "\n{\"name\": \"weather\", \"arguments\": {\"¦days\": 3}}\n"
+            "\n{\"name\": \"weather\", \"arguments\": {\"city\": \"Rome\", \"days\": ¦8}}\n"
+            "\n{\"name\": \"weather\", \"arguments\": ¦[]}\n"
+            "\n{\"name\": \"weather¦s\", \"arguments\": {}}\n"
+            "\n{\"name\": \"weather_map\", \"arguments\": {\"any\": [1]}}\n"
+            "\n{\"name\": \"weather_map\", \"arguments\": ¦5}\n"
+            "\n{\"name\": \"clock\", \"arguments\": {}}\n"
+            "\n{\"name\": \"clock\", \"arguments\": {¦\"a\": 1}}\n"
+            "\n{\"name\": \"clock\", \"arguments\": {}¦\n"
+            "\n{\"name\": \"clock\", \"arguments\": {}}…"
+            "\n{\"name\": \"clock\", \"arguments\": {}}\n¦\n"
+            "\n{\"name\": \"¦other\", \"arguments\": {}}\n"
+            "\n{\"name\":¦\"clock\"}\n"
+            "¦{\"name\": \"clock\", \"arguments\": {}}\n"
+        ])?
+    }
+    for form in [Form.Qwen35, Form.Qwen4] {
+        check_calls(form, tools, [
+            "\n<function=weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n"
+            "\n<function=weather>\n<parameter=days>\n3\n</parameter>\n<parameter=city>\nRome\n</parameter>\n</function>\n"
+            "\n<function=weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n"
+            "\n<function=weather>\n<¦/function>\n"
+            "\n<function=weather>\n<parameter=days>\n3\n</parameter>\n<¦/function>\n"
+            "\n<function=weather>\n<parameter=days>\n3\n</parameter>\n<parameter=¦days>\n"
+            "\n<function=weather>\n<parameter=days>\n¦8\n</parameter>\n"
+            "\n<function=weather>\n<parameter=days>\n3¦</parameter>\n"
+            "\n<function=weather>\n<parameter=c¦olor>\n"
+            "\n<function=weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=days>\n3\n</parameter>\n<¦parameter=x>\n"
+            "\n<function=weather>\n<parameter=city>\nRome\n</parameter>\n</function>…"
+            "\n<function=weather>\n<parameter=city>\nRome\n</parameter>\n</function>\n¦\n"
+            "\n<function=weather>\n<parameter=city>\nRome\n</parameter>\n</function>¦days>\n"
+            "\n<function=weather>\n<parameter=city>\nRome\n</parameter>¦</function>\n"
+            "\n<function=weather_map>\n<parameter=any>\n[1]\n</parameter>\n</function>\n"
+            "\n<function=clock>\n</function>\n"
+            "\n<function=clock>\n<¦parameter=a>\n"
+            "\n<function=clock>¦</function>\n"
+            "\n<function=¦other>\n"
+            "¦<function=clock>\n"
+        ])?
+    }
+}
+
+test "a text between tags stands there as it is" {
+    check_values(r#"{"type":"string"}"#, [
+        "a", "a \"b\" \\n {é😀}", "two\nlines\n", "\n", "", "  ", "a</parameter>", "a\n</parameter", "\n</parameters>\n<", "</x>\n</function>\n</tool_call>", "5", "null"
+        // It ends with the first closing tag.
+        "a\n</parameter>\n¦b", "a\n</parameter>¦b", "\n</parameter>\n¦\n", "…", "a…", "a\n</parameter…"
+    ])?
+    // The line break after the opening tag can also be the one before the closing tag.
+    check_calls(.Qwen4, "[${tool("f", r#"{"properties":{"x":{"type":"string"},"y":{"type":"string"}}}"#)}]", [
+        "\n<function=f>\n<parameter=x>\n</parameter>\n</function>\n"
+        "\n<function=f>\n<parameter=x>\n</parameter>\n<parameter=y>\n</parameter>\n</function>\n"
+        "\n<function=f>\n<parameter=x>\n</parameter>¦a"
+    ])?
+}
+
+test "the rules for a text count without the closing tag" {
+    // A text that is too short cannot even begin to end, so nothing odd gets into it.
+    check_values(r#"{"type":"string","minLength":2,"maxLength":4}"#, [
+        "ab", "é😀éé", "a\n", "a\n<", "a\n<b", "abcd", "abcd¦e", "é😀éé¦é", "abcd\n¦\n", "abc\n\n¦\n", "a\n<¦/", "<¦/", "\n<¦/", "ab\n<¦b", "a\n\n"
+    ])?
+    check_values(r#"{"type":"string","maxLength":0}"#, ["", "¦a", "\n¦\n"])?
+    check_values(r#"{"type":"string","pattern":"^[a-z]+\\n?[<b]*$"}"#, ["ab", "ab\n", "ab\n<b", "ab\n\n¦\n", "¦5", "¦</", "ab\n<b\n<¦c", "ab¦\u{0}", "ab¦\u{1}"])?
+    check_values(r#"{"type":"string","format":"date"}"#, ["2026-12-29", "2026-1¦3", "2026-12¦\n"])?
+    check_values(r#"{"enum":["red","reddish","a \"b\"\n","é"]}"#, ["red", "reddish", "a \"b\"\n", "é", "r¦a", "¦è", "red¦x", "¦\"red\"", "re¦\n"])?
+    check_values(r#"{"enum":["","asc"]}"#, ["", "asc", "a¦\n", "¦b"])?
+}
+
+test "other values between tags are JSON" {
+    check_values(r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}"#, [
+        "{\"a\": \"b\\n\"}", "{\n  \"a\": \"\"\n}", "¦a", "{\"a\": ¦1", "¦ {"
+    ])?
+    check_values(r#"{"type":"boolean"}"#, ["true", "false", "¦True", "¦\"true\"", "true¦ "])?
+    check_values(r#"{"type":"array","items":{"type":"number"}}"#, ["[1, 2.5]", "[]", "[1,¦\"a\"]"])?
+    check_values(r#"{"enum":[1,2.5,null]}"#, ["1", "2.5", "null", "¦3"])?
+    // Some values can be a text or something else.
+    check_values(r#"{"type":["string","null"]}"#, ["null", "nullify", "a", "\"a\"", ""])?
+    check_values(r#"{"anyOf":[{"enum":["on","off"]},{"type":"integer","minimum":10}]}"#, ["on", "12", "1¦\n", "¦true", "of¦\n"])?
+    check_values("{}", ["a", "{\"a\"", "[1, 2]", "", "\"a\" b"])?
+}
+
+test "a tool can take names that it does not list" {
+    let more = ",\"additionalProperties\":{\"type\":\"integer\"}"
+    check_calls(.Qwen35, "[${tool("f", "{\"properties\":{\"ab\":{\"type\":\"string\"},\"no\":false}$more}")}]", [
+        "\n<function=f>\n</function>\n"
+        "\n<function=f>\n<parameter=a>\n1\n</parameter>\n<parameter=abc>\n2\n</parameter>\n<parameter=ab>\nx\n</parameter>\n<parameter=é \"1\">\n3\n</parameter>\n</function>\n"
+        "\n<function=f>\n<parameter=a>\n¦x"
+        "\n<function=f>\n<parameter=ab>\nx\n</parameter>\n<parameter=ab¦>\n"
+        "\n<function=f>\n<parameter=a>\n1\n</parameter>\n<parameter=a¦>\n"
+        "\n<function=f>\n<parameter=no¦>\n"
+        "\n<function=f>\n<parameter=¦>\n"
+        "\n<function=f>\n<parameter=a¦\n"
+        "\n<function=f>\n<parameter=a¦<"
+        "\n<function=f>\n<parameter=a>¦>"
+    ])?
+}
+
+test "arguments can have several shapes" {
+    let either = r#"{"anyOf":[{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},"required":["b"]}]}"#
+    check_calls(.Qwen4, "[${tool("f", either)}]", [
+        "\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n"
+        "\n<function=f>\n<parameter=a>\n1\n</parameter>\n<parameter=b>\n1\n</parameter>\n</function>\n"
+        "\n<function=f>\n<parameter=a>\nx\n</parameter>\n<parameter=b>\n1\n</parameter>\n</function>\n"
+        "\n<function=f>\n<parameter=a>\nx\n</parameter>\n<¦/function>\n"
+    ])?
+    check_calls(.Qwen3, "[${tool("f", either)}]", [
+        "\n{\"name\": \"f\", \"arguments\": {\"a\": 1}}\n"
+        "\n{\"name\": \"f\", \"arguments\": {\"a\": \"x\", \"b\": 1}}\n"
+        "\n{\"name\": \"f\", \"arguments\": {\"a\": \"x\"¦}}\n"
+    ])?
+}
+
+// Why a request with these tools is refused, or nothing.
+priv fn tools_error(form: Form, tools: str, extra: str = "") -> str {
+    try {
+        let _ = rules_of(form, tools, extra)?
+        ""
+    } catch {
+        Problem { message } => message
+        std.json.Bad { at, expected, .. } => "expected $expected near byte $at"
+    }
+}
+
+test "a request says whether the model has to call something, and what" {
+    let two = "[${tool("a", WEATHER)},${tool("b", "{}")}]"
+    let cases: Vec<(str, bool, bool)> = [
+        ("", false, true)
+        (",\"tool_choice\":null,\"parallel_tool_calls\":null", false, true)
+        (",\"tool_choice\":\"auto\",\"parallel_tool_calls\":true", false, true)
+        (",\"parallel_tool_calls\":false", false, false)
+        (",\"tool_choice\":\"required\"", true, true)
+        (",\"tool_choice\":\"required\",\"parallel_tool_calls\":false", true, false)
+    ]
+    for case in cases {
+        for form in FORMS {
+            let rules = rules_of(form, two, case.0)?
+            assert rules.must == case.1 && rules.many == case.2 && rules.schema.is_some()
+            let t = form_tokenizer(form)?
+            assert t.pieces[rules.open] == std.bytes.of_str("<tool_call>") && t.pieces[rules.close] == std.bytes.of_str("</tool_call>")
+        }
+    }
+    // One tool by its name, once.
+    let named = rules_of(.Qwen4, two, ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"b\"}}")?
+    assert named.must && !named.many
+    let .Some(s) = named.schema else { std.test.fail_msg("no schema"); return }
+    std.test.assert_eq_str("named", judged(s, "\n<function=a>\n")?, "\n<function=¦a>\n")
+    assert rules_of(.Qwen4, two, ",\"tool_choice\":\"none\"")?.schema.is_none()
+    for (extra, message) in [
+        (",\"tool_choice\":\"any\"", "unknown tool_choice 'any'")
+        (",\"tool_choice\":{\"type\":\"allowed_tools\"}", "unknown tool_choice 'allowed_tools'")
+        (",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"c\"}}", "there is no tool 'c' to call")
+    ] { std.test.assert_eq_str(extra, tools_error(.Qwen4, two, extra), message) }
+
+    provide { TextSystem } {
+        // Clients can send the settings without any tools.
+        for extra in ["", ",\"tools\":null", ",\"tools\":[]", ",\"tools\":[],\"tool_choice\":\"auto\"", ",\"tool_choice\":\"none\",\"parallel_tool_calls\":true"] {
+            assert api_request(extra)?.options.calls.is_none()
+        }
+        std.test.assert_eq_str("nothing", request_error(",\"tool_choice\":\"required\""), "there is no tool to call")
+        std.test.assert_eq_str("nothing", request_error(",\"tools\":[],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"a\"}}"), "there is no tool to call")
+        std.test.assert_eq_str("tokens", request_error(",\"tools\":$two"), "this model has no tokens for calls of tools")
+    }
+}
+
+test "tools that no call could use are refused with a reason" {
+    let part = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"text\"}}}"
+    let cases: Vec<(str, str)> = [
+        (r#"[{"type":"web_search"}]"#, "a tool has the type 'web_search', and only 'function' is supported")
+        ("[${tool("a", "{}")},${tool("b", "{}")},${tool("a", "{}")}]", "two tools have the name 'a'")
+        ("[${tool("ok", "{}")},${tool("a", part)}]", "the tool 'a': unknown type 'text' at #/properties/a")
+        ("[${tool("b", "{}")},${tool("a", r#"{"type":"string"}"#)}]", "the tool 'a': no value fits the schema")
+        ("[${tool("a", "false")}]", "the tool 'a': no value fits the schema")
+        ("[${tool("a", "[]")}]", "the tool 'a': expected a schema at #")
+        ("[${tool("a", r##"{"properties":{"x":{"$ref":"#/$defs/x"}}}"##)}]", "the tool 'a': the schema has nothing at '#/$$defs/x'")
+    ]
+    for case in cases { for form in FORMS { std.test.assert_eq_str(case.0, tools_error(form, case.0), case.1) } }
+    for name in ["", "a b", "a\\n", "a\\\"b", "a>", "<a", "a\\\\b", "a\\u007f"] {
+        assert tools_error(.Qwen4, "[${tool(name, "{}")}]").starts_with("a tool cannot have the name '")
+    }
+    for name in ["get-weather_2", "mcp__a.b/c:d", "wetter_für_é"] { std.test.assert_eq_str(name, tools_error(.Qwen4, "[${tool(name, "{}")}]"), "") }
+    // Tags have no way to write these names.
+    for name in ["a>b", "a<", "a\\nb"] {
+        let tools = "[${tool("f", "{\"anyOf\":[{\"type\":\"null\"},{\"properties\":{\"$name\":{}}}]}")}]"
+        assert tools_error(.Qwen4, tools).starts_with("the tool 'f': a parameter cannot have the name '")
+        std.test.assert_eq_str(name, tools_error(.Qwen3, tools), "")
+    }
+    assert !tools_error(.Qwen4, "5").is_empty() && !tools_error(.Qwen4, "[5]").is_empty() && !tools_error(.Qwen4, r#"[{"type":"function"}]"#).is_empty()
+}
+
+test "only a strict tool insists on rules that the guide cannot promise" {
+    let cases: Vec<(str, str, str)> = [
+        (r#"{"type":"array","uniqueItems":true}"#, "[1, 1]", "the schema uses 'uniqueItems' at #/properties/x, which is not supported")
+        (r#"{"type":"string","not":{"const":"a"}}"#, "a", "the schema uses 'not' at #/properties/x, which is not supported")
+        (r#"{"type":"string","pattern":"^(?<=a)b\\z$","maxLength":2}"#, "ab", "the pattern at #/properties/x is not supported: an unknown escape")
+        (r#"{"type":"number","multipleOf":100.5,"maximum":7}"#, "7", "the step of 'multipleOf' at #/properties/x is not supported")
+        (r#"{"allOf":[{"type":"integer"},{"multipleOf":2.5}]}"#, "3", "a number has to be a multiple of two steps, which is not supported")
+        (r#"{"type":"object","propertyNames":{"pattern":"^a"}}"#, "{\"b\": 1}", "the schema uses 'pattern' for property names at #/properties/x, which is not supported")
+        (r#"{"$ref":"https://example.com/a.json"}"#, "a", "the schema refers to 'https://example.com/a.json', and only references like '#/$$defs/name' are supported")
+    ]
+    for case in cases {
+        let schema = "{\"type\":\"object\",\"properties\":{\"x\":${case.0}}}"
+        for loose in ["", ",\"strict\":false", ",\"strict\":null"] {
+            check_calls(.Qwen4, "[${tool("f", schema, loose)}]", ["\n<function=f>\n<parameter=x>\n${case.1}\n</parameter>\n</function>\n"])?
+        }
+        // Another tool with the same rule does not have to be strict about it.
+        let (strict, loose) = (tool("f", schema, ",\"strict\":true"), tool("g", schema))
+        for tools in ["[$strict]", "[$strict,$loose]", "[$loose,$strict]"] {
+            std.test.assert_eq_str(tools, tools_error(.Qwen4, tools), "the tool 'f': ${case.2}")
+        }
+    }
+    // What a loose tool can have still holds.
+    check_values(r#"{"type":"string","pattern":"(","maxLength":2}"#, ["ab", "ab¦c"])?
+    check_values(r#"{"type":"number","multipleOf":100.5,"maximum":7}"#, ["7", "¦8"])?
+    // Each tool has its own references.
+    let refs = r##"{"properties":{"x":{"$ref":"#/$defs/a"}},"$defs":{"a":{"type":"TYPE"}}}"##
+    check_calls(.Qwen4, "[${tool("f", refs.replace("TYPE", "integer"))},${tool("g", refs.replace("TYPE", "boolean"))}]", [
+        "\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n"
+        "\n<function=g>\n<parameter=x>\n¦1"
+    ])?
+}
+
+// A text as tokens of so many bytes. The tokenizer gets those that it lacks.
+priv fn cut_tokens(mut t: Tokenizer, text: str, size: u64) -> Vec<u64> {
+    let bytes = std.bytes.of_str(text)
+    let ids: Vec<u64> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let to = std.num.min(at+size, bytes.len())
+        t.pieces.push(bytes.slice(at, to))
+        ids.push(t.pieces.len()-1)
+        at = to
+    }
+    move ids
+}
+
+// The news of a reply in a few signs: texts as they are, calls as [index name
+// and their arguments behind it, and a bar between the news of two tokens.
+priv fn news_signs(mut r: Reply, opts: Options, ended: bool) -> str {
+    let signs = ""
+    for part in reply_news(mut r, opts, ended) {
+        signs.push(match part {
+            .Text { text } => text.clone()
+            .Call { index, id, name } => if id == "call_7_$index" { "[$index $name " } else { "[wrong ID $id" }
+            .Arguments { text, .. } => text.clone()
+        })
+    }
+    signs
+}
+
+// Go on with tokens, which all have to fit.
+priv fn say(t: Tokenizer, opts: Options, mut r: Reply, ids: Vec<u64>, bar: str = "") -> str needs { std.test.Asserts } fails { Problem } {
+    let signs = ""
+    for id in ids {
+        std.test.assert_msg(!r.done && reply_fits(t, opts, mut r, id), "${std.text.from_utf8_lossy(t.pieces[id])} after ${signs}")
+        reply_take(t, opts, mut r, id)?
+        signs.push(news_signs(mut r, opts, false))
+        signs.push(bar)
+    }
+    signs
+}
+
+// The JSON that the arguments of a call become, however its tokens are cut.
+priv fn check_arguments(form: Form, parameters: str, body: str, arguments: str) needs { std.test.Asserts } fails { Problem, std.json.Bad } {
+    let opts = Options { calls: .Some(rules_of(form, "[${tool("other", "{}")},${tool("f", parameters)}]")?) }
+    let words = call_words(form == .Qwen35 || form == .Qwen4)
+    for size in [1u64, 2, 3, 5, 16, 1000] {
+        let t = form_tokenizer(form)?
+        let (open, close) = (token_named(t, "<tool_call>") ?? 0, token_named(t, "</tool_call>") ?? 0)
+        let r = new_reply(opts, 7)
+        let signs = say(t, opts, mut r, [open])?
+        let ids = cut_tokens(mut t, "${words.open}f${words.named}$body${words.tail}", size)
+        signs.push(say(t, opts, mut r, ids)?)
+        signs.push(say(t, opts, mut r, [close])?)
+        std.test.assert_eq_str("$body in tokens of $size bytes", signs, "[0 f $arguments")
+        let calls = reply_calls(r)
+        assert calls.len() == 1 && calls[0].id == "call_7_0" && calls[0].name == "f" && reply_text(r) == ""
+        std.test.assert_eq_str(body, calls[0].arguments, arguments)
+        let cursor = std.json.Cursor.new(arguments)
+        assert cursor.next_doc()?.is_some() && cursor.at_end()
+    }
+}
+
+test "the arguments of a call are JSON" {
+    let free = r#"{"properties":{"x":{"type":"string"},"n":{"type":"integer"},"o":{"type":"object"}},"additionalProperties":true}"#
+    for body in [r#"{"x": "a\n}", "n": 3}"#, "{}", "{\n  \"x\": \"é\"\n}", r#"{"o":{"}": "}\n"}}"#] {
+        check_arguments(.Qwen2, free, body, body)?
+        check_arguments(.Qwen3, free, body, body)?
+    }
+    let cases: Vec<(str, str)> = [
+        ("", "{}")
+        ("<parameter=x>\nTwo \"lines\"\nand \\ é😀\t\u{1}\n\n</parameter>\n<parameter=n>\n-3\n</parameter>\n", r#"{"x": "Two \"lines\"\nand \\ é😀\t\u0001\n", "n": -3}"#)
+        ("<parameter=x>\n\n</parameter>\n", r#"{"x": ""}"#)
+        ("<parameter=x>\n</parameter>\n<parameter=n>\n0\n</parameter>\n", r#"{"x": "", "n": 0}"#)
+        ("<parameter=x>\n\n</parameter\n</parameter>\n", r#"{"x": "\n</parameter"}"#)
+        ("<parameter=o>\n{\n\t\"</parameter>\": [1,\n2]\n}\n</parameter>\n", "{\"o\": {\n\t\"</parameter>\": [1,\n2]\n}}")
+        ("<parameter=é \"1\">\n[]\n</parameter>\n", r#"{"é \"1\"": []}"#)
+    ]
+    for form in [Form.Qwen35, Form.Qwen4] { for case in cases { check_arguments(form, free, case.0, case.1)? } }
+}
+
+test "a value that can be a text or something else becomes what fits" {
+    let cases: Vec<(str, [(str, str)])> = [
+        (r#"{"type":["string","null"]}"#, [("null", "null"), ("nullify", "\"nullify\""), ("5", "\"5\""), ("", "\"\"")])
+        (r#"{"anyOf":[{"type":"string"},{"type":"integer","minimum":10}]}"#, [("12", "12"), ("5", "\"5\""), ("12.0", "\"12.0\"")])
+        ("{}", [("5", "5"), ("05", "\"05\""), ("true", "true"), ("True", "\"True\""), ("{\"a\": [1, 2]}", "{\"a\": [1, 2]}"), ("{\"a\"", "\"{\\\"a\\\"\""), ("\"q\"", "\"\\\"q\\\"\""), ("a\nb", "\"a\\nb\"")])
+        (r#"{"enum":["5",null,"red"]}"#, [("5", "\"5\""), ("null", "null"), ("red", "\"red\"")])
+        (r#"{"enum":["5","null"]}"#, [("5", "\"5\""), ("null", "\"null\"")])
+        (r#"{"enum":[5,true]}"#, [("5", "5"), ("true", "true")])
+    ]
+    for case in cases {
+        for value in case.1 {
+            // It makes no difference whether the tool lists the name.
+            for schema in ["{\"properties\":{\"x\":${case.0}}}", "{\"additionalProperties\":${case.0}}"] {
+                check_arguments(.Qwen4, schema, "<parameter=x>\n${value.0}\n</parameter>\n", "{\"x\": ${value.1}}")?
+            }
+        }
+    }
+}
+
+test "one parameter can settle what another one is" {
+    // The shapes of the arguments, and calls with the JSON that they become.
+    let cases: Vec<(str, [(str, str)])> = [
+        (r#"{"properties":{"a":{"type":"integer"}},"required":["a"]},{"properties":{"a":{"type":"string"},"b":{}},"required":["b"]}"#, [
+            ("a=1", r#"{"a": 1}"#), ("a=x b=1", r#"{"a": "x", "b": 1}"#), ("a=1 b=1", r#"{"a": "1", "b": 1}"#)
+        ])
+        // An earlier one, as in many schemas made from types.
+        (r#"{"properties":{"kind":{"const":"label"},"value":{"type":"string"}},"required":["kind","value"]},{"properties":{"kind":{"const":"number"},"value":{"type":"integer"}},"required":["kind","value"]}"#, [
+            ("kind=label value=123", r#"{"kind": "label", "value": "123"}"#), ("kind=number value=123", r#"{"kind": "number", "value": 123}"#)
+        ])
+        // A later one.
+        (r#"{"properties":{"value":{"type":"string"},"kind":{"const":"label"}},"required":["value","kind"]},{"properties":{"value":{"type":"integer"},"kind":{"const":"number"}},"required":["value","kind"]}"#, [
+            ("value=123 kind=label", r#"{"value": "123", "kind": "label"}"#), ("value=123 kind=number", r#"{"value": 123, "kind": "number"}"#)
+        ])
+        // One that is missing, and one that only one shape allows.
+        (r#"{"properties":{"a":{"type":"string"}},"additionalProperties":false},{"properties":{"a":{"type":"integer"},"b":{"type":"null"}},"additionalProperties":{"type":"boolean"},"required":["a"]}"#, [
+            ("", "{}"), ("a=5", r#"{"a": "5"}"#), ("a=5 b=null", r#"{"a": 5, "b": null}"#), ("a=5 c=true", r#"{"a": 5, "c": true}"#)
+        ])
+    ]
+    for case in cases {
+        let either = "{\"anyOf\":[${case.0}]}"
+        let .Some(json) = rules_of(.Qwen3, "[${tool("f", either)}]")?.schema else { std.test.fail_msg("no schema"); return }
+        for call in case.1 {
+            let body = ""
+            if !call.0.is_empty() {
+                for part in std.text.split(call.0, " ") {
+                    let at = std.bytes.find_byte(part, 0, part.len(), '=')
+                    body.push("<parameter=${part[0..at]}>\n${part[at+1..part.len()]}\n</parameter>\n")
+                }
+            }
+            check_arguments(.Qwen4, either, body, call.1)?
+            // The arguments fit the schema that the tool came with.
+            let whole = "\n{\"name\": \"f\", \"arguments\": ${call.1}}\n"
+            std.test.assert_eq_str(either, judged(json, whole)?, whole)
+        }
+    }
+}
+
+test "arguments go out as soon as they are certain" {
+    let opts = Options { calls: .Some(rules_of(.Qwen4, "[${tool("f", r#"{"properties":{"x":{"type":"string"},"n":{"type":"integer"},"e":{}}}"#)}]")?) }
+    let t = form_tokenizer(.Qwen4)?
+    let r = new_reply(opts, 7)
+    let ids: Vec<u64> = [token_named(t, "<tool_call>") ?? 0]
+    for piece in ["\n<function=", "f", ">\n", "<parameter=x>\n", "One", " two\n", "</", "b>\n", "\n</parameter>", "\n<parameter=n>\n", "12", "3\n", "</parameter>\n<parameter=e>\n", "tr", "ue\n</parameter>\n", "</function>\n"] {
+        ids.append_copy(cut_tokens(mut t, piece, 1000))
+    }
+    ids.push(token_named(t, "</tool_call>") ?? 0)
+    std.test.assert_eq_str("tags", say(t, opts, mut r, ids, "|")?, "|||[0 f |{\"x\": \"|One| two||\\n</b>|\\n|\", \"n\": |12|3|, \"e\": ||true|}||")
+
+    // Of two shapes, only one is left when a value starts like this.
+    let kinds = Options { calls: .Some(rules_of(.Qwen4, "[${tool("f", KINDS)}]")?) }
+    let either = new_reply(kinds, 7)
+    ids = [token_named(t, "<tool_call>") ?? 0]
+    for piece in ["\n<function=f>\n", "<parameter=kind>\n", "la", "bel\n", "</parameter>\n<parameter=value>\n", "1", "2\n</parameter>\n", "</function>\n"] {
+        ids.append_copy(cut_tokens(mut t, piece, 1000))
+    }
+    std.test.assert_eq_str("shapes", say(t, kinds, mut either, ids, "|")?, "|[0 f ||{\"kind\": \"la|bel|\", \"value\": \"|1|2\"|}|")
+
+    let older = Options { calls: .Some(rules_of(.Qwen3, "[${tool("f", "{}")}]")?) }
+    let words = form_tokenizer(.Qwen3)?
+    let next = new_reply(older, 7)
+    let parts: Vec<u64> = [token_named(words, "<tool_call>") ?? 0]
+    for piece in ["\n{\"", "name\": \"", "f\", \"", "arguments\":", " {\"a\":", " [1", "], \"b\"", ": \"\u{e9}", "\"", "}}\n"] { parts.append_copy(cut_tokens(mut words, piece, 1000)) }
+    parts.push(token_named(words, "</tool_call>") ?? 0)
+    // Only the bracket that ends the call is no part of them.
+    std.test.assert_eq_str("JSON", say(words, older, mut next, parts, "|")?, "|||||[0 f {\"a\":| [1|], \"b\"|: \"\u{e9}|\"|}||")
+}
+
+test "a call that is cut short keeps what it has" {
+    // A schema, the call so far, and what is there of its arguments.
+    let behind = r##"{"$ref":"#/$defs/place","$defs":{"place":{"properties":{"city":{"type":"string"}},"required":["city"]}}}"##
+    let cases: Vec<(Form, str, str, str)> = [
+        (.Qwen3, WEATHER, "{\"city\": \"Ro", r#"{"city": "Ro"#)
+        (.Qwen3, WEATHER, "{\"city\": \"Rome\"}}", r#"{"city": "Rome"}"#)
+        (.Qwen4, WEATHER, "<parameter=city>\nRo", r#"{"city": "Ro"#)
+        (.Qwen4, WEATHER, "<parameter=city>\nRome\n</parameter>\n</function>", r#"{"city": "Rome""#)
+        (.Qwen4, behind, "<parameter=city>\nRome\n</parameter>\n", r#"{"city": "Rome""#)
+        // Several shapes are still possible, and the first of them counts.
+        (.Qwen4, KINDS, "<parameter=value>\n12\n</parameter>\n", r#"{"value": "12""#)
+        (.Qwen4, KINDS, "<parameter=value>\n12\n</parameter>\n<parameter=kind>\nnum", r#"{"value": 12, "kind": "num"#)
+        (.Qwen4, KINDS, "", "")
+    ]
+    for case in cases {
+        let form = case.0
+        let opts = Options { calls: .Some(rules_of(form, "[${tool("f", case.1)}]")?) }
+        let words = call_words(form == .Qwen4)
+        for size in [1u64, 3, 1000] {
+            let t = form_tokenizer(form)?
+            let r = new_reply(opts, 7)
+            let signs = say(t, opts, mut r, [token_named(t, "<tool_call>") ?? 0])?
+            // Without its whole name, it is no call yet.
+            let ids = cut_tokens(mut t, words.open, size)
+            signs.push(say(t, opts, mut r, ids)?)
+            assert "$signs${news_signs(mut r, opts, true)}" == "" && reply_calls(r).is_empty()
+            ids = cut_tokens(mut t, "f${words.named}${case.2}", size)
+            signs.push(say(t, opts, mut r, ids)?)
+            signs.push(news_signs(mut r, opts, true))
+            std.test.assert_eq_str("${case.2} in tokens of $size bytes", signs, "[0 f ${case.3}")
+            std.test.assert_eq_str(case.2, reply_calls(r)[0].arguments, case.3)
+            // Half a character is no part of them, in a stream as little as in a whole reply.
+            if !case.3.ends_with("Ro") { continue }
+            r = new_reply(opts, 7)
+            let _ = say(t, opts, mut r, [token_named(t, "<tool_call>") ?? 0])?
+            let _ = say(t, opts, mut r, cut_tokens(mut t, "${words.open}f${words.named}${case.2}", size))?
+            assert say(t, opts, mut r, [0xc3])? == "" && news_signs(mut r, opts, true) == ""
+            std.test.assert_eq_str("half a character", reply_calls(r)[0].arguments, case.3)
+        }
+    }
+}
+
+// Which of some tokens can come next, by what they say.
+priv fn fitting(t: Tokenizer, opts: Options, mut r: Reply) -> str {
+    let found = ""
+    let calls: Vec<u64> = [token_named(t, "<tool_call>") ?? 0, token_named(t, "</tool_call>") ?? 0]
+    for item in [(calls[0], "<"), (calls[1], ">"), (t.end_msg, "."), (t.end_text, "."), (t.start_msg, "s"), (120, "x"), (10, "n"), (123, "{")] {
+        if reply_fits(t, opts, mut r, item.0) { found.push(item.1) }
+    }
+    found
+}
+
+priv fn call_text(form: Form, name: str, tags: str = "", json: str = "{}") -> str {
+    let newer = form == .Qwen35 || form == .Qwen4
+    let words = call_words(newer)
+    "${words.open}$name${words.named}${if newer { tags } else { json }}${words.tail}"
+}
+
+test "a reply is a text, calls, or a text and then calls" {
+    for form in FORMS {
+        let t = form_tokenizer(form)?
+        let (open, close) = (token_named(t, "<tool_call>") ?? 0, token_named(t, "</tool_call>") ?? 0)
+        let two = "[${tool("a", "{}")},${tool("b", "{}")}]"
+        let (a, b) = (cut_tokens(mut t, call_text(form, "a"), 3), cut_tokens(mut t, call_text(form, "b"), 3))
+        let opts = Options { calls: .Some(rules_of(form, two)?) }
+
+        // The white space before a call is no part of the text, which has to wait for that.
+        let r = new_reply(opts, 7)
+        std.test.assert_eq_str("start", fitting(t, opts, mut r), "<>..sxn{")
+        std.test.assert_eq_str("text", say(t, opts, mut r, cut_tokens(mut t, "One \n two.\n\n", 1), "|")?, "O|n|e|||| \n t|w|o|.|||")
+        std.test.assert_eq_str("first", say(t, opts, mut r, [open])?, "")
+        std.test.assert_eq_str("inside", fitting(t, opts, mut r), "n")
+        std.test.assert_eq_str("call", say(t, opts, mut r, a)?, "[0 a {}")
+        std.test.assert_eq_str("whole", fitting(t, opts, mut r), ">")
+        std.test.assert_eq_str("after", say(t, opts, mut r, [close])?, "")
+        std.test.assert_eq_str("between", fitting(t, opts, mut r), "<..n")
+        std.test.assert_eq_str("line", say(t, opts, mut r, [10])?, "")
+        std.test.assert_eq_str("one line", fitting(t, opts, mut r), "<..")
+        std.test.assert_eq_str("second", say(t, opts, mut r, [open])?, "")
+        std.test.assert_eq_str("second", say(t, opts, mut r, b)?, "[1 b {}")
+        std.test.assert_eq_str("end", say(t, opts, mut r, [close])?, "")
+        assert !r.done && news_signs(mut r, opts, true) == "" && reply_text(r) == "One \n two."
+        let calls = reply_calls(r)
+        assert calls.len() == 2 && calls[0].name == "a" && calls[1].name == "b" && calls[1].id == "call_7_1" && calls[1].arguments == "{}"
+
+        // Without a call, nothing of the text is missing.
+        let plain = new_reply(opts, 7)
+        std.test.assert_eq_str("space", say(t, opts, mut plain, cut_tokens(mut t, " a \n", 4))?, " a")
+        assert news_signs(mut plain, opts, true) == " \n" && reply_text(plain) == " a \n"
+
+        // One call at most.
+        let single = Options { calls: .Some(rules_of(form, two, ",\"parallel_tool_calls\":false")?) }
+        let last = new_reply(single, 7)
+        let _ = say(t, single, mut last, [open])?
+        let _ = say(t, single, mut last, a)?
+        assert !last.done
+        let _ = say(t, single, mut last, [close])?
+        assert last.done
+
+        // At least one call, and before any text.
+        let must = Options { calls: .Some(rules_of(form, two, ",\"tool_choice\":\"required\"")?) }
+        let forced = new_reply(must, 7)
+        std.test.assert_eq_str("must", fitting(t, must, mut forced), "<")
+        let _ = say(t, must, mut forced, [open])?
+        let _ = say(t, must, mut forced, a)?
+        let _ = say(t, must, mut forced, [close])?
+        std.test.assert_eq_str("must, after one", fitting(t, must, mut forced), "<..n")
+
+        // No call. The text has nothing to wait for then.
+        let never = Options { calls: .Some(rules_of(form, two, ",\"tool_choice\":\"none\"")?) }
+        let silent = new_reply(never, 7)
+        std.test.assert_eq_str("never", fitting(t, never, mut silent), ">..sxn{")
+        std.test.assert_eq_str("never", say(t, never, mut silent, cut_tokens(mut t, "a \n", 1), "|")?, "a| |\n|")
+
+        // A text under a schema has no room for a call.
+        let ruled = Options { calls: .Some(rules_of(form, two)?), schema: .Some(schema_of(r#"{"type":"object"}"#)?) }
+        let either = new_reply(ruled, 7)
+        std.test.assert_eq_str("ruled", fitting(t, ruled, mut either), "<{")
+        std.test.assert_eq_str("ruled", say(t, ruled, mut either, cut_tokens(mut t, "{", 1))?, "{")
+        std.test.assert_eq_str("ruled text", fitting(t, ruled, mut either), "n")
+        let called = new_reply(ruled, 7)
+        let _ = say(t, ruled, mut called, [open])?
+        std.test.assert_eq_str("ruled call", say(t, ruled, mut called, a)?, "[0 a {}")
+        let _ = say(t, ruled, mut called, [close])?
+        std.test.assert_eq_str("ruled, after one", fitting(t, ruled, mut called), "<..n")
+
+        // Without tools, a model can write what it likes.
+        std.test.assert_eq_str("free", fitting(t, Options {}, mut new_reply(Options {}, 7)), "<>..sxn{")
+        std.test.assert_eq_str("free", say(t, Options {}, mut new_reply(Options {}, 7), [open, 120])?, "<tool_call>x")
+    }
+}
+
+test "texts to stop at count in the text only" {
+    let t = form_tokenizer(.Qwen4)?
+    let (open, close) = (token_named(t, "<tool_call>") ?? 0, token_named(t, "</tool_call>") ?? 0)
+    let body = cut_tokens(mut t, call_text(.Qwen4, "f", "<parameter=x>\nstop\n</parameter>\n"), 4)
+    let opts = Options { stop: ["stop", ". \n<"], calls: .Some(rules_of(.Qwen4, "[${tool("f", "{}")}]")?) }
+    let r = new_reply(opts, 7)
+    // What could still have become a text to stop at is a part of the text after all.
+    std.test.assert_eq_str("text", say(t, opts, mut r, cut_tokens(mut t, "Go. \n", 1))?, "Go")
+    std.test.assert_eq_str("open", say(t, opts, mut r, [open])?, ".")
+    for i in 0..body.len() {
+        // In the text of a parameter there are no control tokens.
+        if i == 7 { std.test.assert_eq_str("inside", fitting(t, opts, mut r), "xn{") }
+        let _ = say(t, opts, mut r, [body[i]])?
+    }
+    std.test.assert_eq_str("call", reply_calls(r)[0].arguments, "{\"x\": \"stop\"}")
+    let _ = say(t, opts, mut r, [close])?
+    assert !r.done && reply_text(r) == "Go."
+    let other = new_reply(opts, 7)
+    std.test.assert_eq_str("stopped", say(t, opts, mut other, cut_tokens(mut t, "I stop", 6))?, "I ")
+    assert other.done
+}
+
+test "a call that is cut short brings what is there" {
+    let cases: Vec<(str, str, str)> = [
+        ("\n<function=", "", "")
+        ("\n<function=f>\n", "[0 f ", "")
+        ("\n<function=f>\n<parameter=x>\nab\n</par", "[0 f {\"x\": \"ab", "{\"x\": \"ab")
+    ]
+    for case in cases {
+        let t = form_tokenizer(.Qwen4)?
+        let opts = Options { calls: .Some(rules_of(.Qwen4, "[${tool("f", r#"{"properties":{"x":{"type":"string"}}}"#)}]")?) }
+        let r = new_reply(opts, 7)
+        let _ = say(t, opts, mut r, [token_named(t, "<tool_call>") ?? 0])?
+        let signs = say(t, opts, mut r, cut_tokens(mut t, case.0, 2))?
+        std.test.assert_eq_str(case.0, "$signs${news_signs(mut r, opts, true)}", case.1)
+        let calls = reply_calls(r)
+        assert calls.len() == if case.1.is_empty() { 0 } else { 1 }
+        if !calls.is_empty() { std.test.assert_eq_str(case.0, calls[0].arguments, case.2) }
+    }
+}
+
+test "clients get calls in the words of the API" {
+    let t = form_tokenizer(.Qwen4)?
+    let deltas: Vec<(Output, str)> = [
+        (.Text { text: "a\"b" }, r#"{"content":"a\"b"}"#)
+        (.Call { index: 1, id: "call_7_1", name: "é" }, r#"{"tool_calls":[{"index":1,"id":"call_7_1","type":"function","function":{"name":"é","arguments":""}}]}"#)
+        (.Arguments { index: 1, text: "{\"a\": \"\\n" }, r#"{"tool_calls":[{"index":1,"function":{"arguments":"{\"a\": \"\\n"}}]}"#)
+    ]
+    for item in deltas { std.test.assert_eq_str("delta", api_delta(item.0), item.1) }
+    let calls: Vec<ToolCall> = [ToolCall { id: "call_7_0", name: "a", arguments: "{\"b\": 1}" }, ToolCall { id: "call_7_1", name: "c", arguments: "{}" }]
+    let list = r#"[{"id":"call_7_0","type":"function","function":{"name":"a","arguments":"{\"b\": 1}"}},{"id":"call_7_1","type":"function","function":{"name":"c","arguments":"{}"}}]"#
+    std.test.assert_eq_str("text", api_message("a\n", []), r#"{"role":"assistant","content":"a\n"}"#)
+    std.test.assert_eq_str("nothing", api_message("", []), r#"{"role":"assistant","content":""}"#)
+    std.test.assert_eq_str("calls", api_message("", calls), "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":$list}")
+    std.test.assert_eq_str("both", api_message("a", calls), "{\"role\":\"assistant\",\"content\":\"a\",\"tool_calls\":$list}")
+    // What a client gets, it can send back.
+    provide { TextSystem } {
+        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"u\"},${api_message("", calls)},{\"role\":\"tool\",\"tool_call_id\":\"call_7_0\",\"content\":\"r\"}]}"
+        assert shown(t, api_prompt(body, t, Options { capacity: 4096 }, true)?.prompt.ids).contains("«think»«/think»«tool_call»\n<function=a>\n<parameter=b>\n1\n</parameter>\n</function>\n«/tool_call»«tool_call»\n<function=c>\n</function>\n«/tool_call»«im_end»")
+    }
+}
+
+priv const PLAN: str = r#"{"type":"object","properties":{"title":{"type":"string","minLength":1,"maxLength":5},"days":{"type":"integer","minimum":0,"maximum":400},"kind":{"enum":["on foot","by \"bus\"\n","",null,7]},"stops":{"type":"array","items":{"type":"string","maxLength":2},"maxItems":2},"note":{"type":["string","null"],"maxLength":3},"code":{"type":"string","pattern":"^[a-c]{2}(\\n[é<]*)?$","maxLength":5}},"required":["title","days"]}"#
+priv const PLAN_NAMES: [str; 6] = ["title", "days", "kind", "stops", "note", "code"]
+// Only its kind tells whether a number is a text here.
+priv const SHAPES: str = r#"{"anyOf":[{"properties":{"kind":{"const":"a"},"x":{"type":"string","pattern":"^[0-9]{1,2}$"},"y":{"type":["string","null"],"maxLength":1}},"required":["kind","x"]},{"properties":{"kind":{"const":"b"},"x":{"type":"integer","minimum":0,"maximum":99},"y":{"enum":[true,"1",2]}},"required":["kind","x"]},{"properties":{"x":{"enum":["1",2,null]},"y":{"type":"integer","minimum":0,"maximum":9}},"required":["y"]}]}"#
+priv const SHAPES_NAMES: [str; 3] = ["kind", "x", "y"]
+
+// Tags can bring the arguments in any order, and the guide for JSON wants that
+// of the schema.
+priv fn in_order(arguments: str, names: [str]) -> str fails { std.json.Bad } {
+    let fields: Vec<str> = []
+    let cursor = std.json.Cursor.new(arguments)
+    if cursor.next_doc()? is .Some(object) {
+        for name in names { if object.get_field(name)? is .Some(value) { fields.push("\"$name\":${std.text.from_utf8_lossy(value.raw()?)}") } }
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+test "a call can always go on or end, and its arguments fit" (seed: u64) {
+    let tools = "[${tool("plan", PLAN)},${tool("free", r#"{"properties":{"a":{"type":"boolean"}},"additionalProperties":{"type":"integer"}}"#)},${tool("shapes", SHAPES)}]"
+    let plan = schema_of(PLAN)?
+    let shapes = schema_of(SHAPES)?
+    let rng = std.rand.seeded(seed)
+    for form in [Form.Qwen3, Form.Qwen4] {
+        let t = form_tokenizer(form)?
+        let opts = Options { calls: .Some(rules_of(form, tools)?) }
+        let (open, close) = (token_named(t, "<tool_call>") ?? 0, token_named(t, "</tool_call>") ?? 0)
+        for _ in 0..16 {
+            let r = new_reply(opts, 7)
+            reply_take(t, opts, mut r, open)?
+            let signs = ""
+            while !reply_fits(t, opts, mut r, close) {
+                let next: Vec<u64> = []
+                for b in 0..256 { if reply_fits(t, opts, mut r, b) { next.push(b) } }
+                if next.is_empty() { std.test.fail_msg("no way on after ${std.text.from_utf8_lossy(r.calls[0].guide.said)}") }
+                // Otherwise unlisted names and arguments go on for very long.
+                let ending: u64 = if next.contains('>') { '>' } else { '/' }
+                reply_take(t, opts, mut r, if next.contains(ending) && rng.below(3) == 0 { ending } else { next[rng.below(next.len())] })?
+                signs.push(news_signs(mut r, opts, false))
+            }
+            reply_take(t, opts, mut r, close)?
+            signs.push(news_signs(mut r, opts, true))
+            let c = reply_calls(r)[0]
+            std.test.assert_eq_str("signs", signs, "[0 ${c.name} ${c.arguments}")
+            let _ = std.json.decode_value_bytes(c.arguments, 1000)?
+            if c.name == "plan" { let sorted = in_order(c.arguments, PLAN_NAMES)?; std.test.assert_eq_str("plan", judged(plan, sorted)?, sorted) }
+            if c.name == "shapes" { let sorted = in_order(c.arguments, SHAPES_NAMES)?; std.test.assert_eq_str("shapes", judged(shapes, sorted)?, sorted) }
+        }
+    }
+}
+
+// These models have learned nothing, so the guide alone makes their calls whole.
+priv fn check_call_talk(engine: Engine, t: Tokenizer, mut s: Session, runs: u64) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+    let plan = schema_of(PLAN)?
+    let settings = ",\"tools\":[${tool("plan", PLAN)}],\"tool_choice\":\"required\""
+    let names: Vec<str> = []
+    for run in 0..runs {
+        let extra = if run == 0 { "" } else { ",\"parallel_tool_calls\":${run%2 == 0},\"temperature\":1.5,\"seed\":$run" }
+        let first = talk([("system", RULES), ("user", FIRST)], "$settings$extra", "\"max_tokens\":600,")
+        let reply = ask(engine, t, mut s, first)?
+        if reply.finish_reason == "length" {
+            // A model that knows nothing can go on with one call after the other.
+            assert run%2 == 0 && reply.tool_calls.len() > 1
+            reply.tool_calls.truncate(reply.tool_calls.len()-1)
+        } else { assert reply.finish_reason == "tool_calls" && (run%2 == 0 || reply.tool_calls.len() == 1) }
+        assert reply.text == "" && !reply.tool_calls.is_empty()
+        let results = ""
+        for c in reply.tool_calls {
+            assert c.name == "plan"
+            let sorted = in_order(c.arguments, PLAN_NAMES)?
+            std.test.assert_eq_str("run $run", judged(plan, sorted)?, sorted)
+            names.push(sorted)
+            results.push(",{\"role\":\"tool\",\"tool_call_id\":\"${c.id}\",\"content\":\"Done.\"}")
+        }
+        assert ask(engine, t, mut s, first.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == reply.output_ids
+        // The conversation goes on with the results, from what the model has read before.
+        let next = talk([("system", RULES), ("user", FIRST)], settings.replace(":\"required\"", ":\"none\"")).replace("}],\"tools\"", "},${api_message(reply.text, reply.tool_calls)}$results],\"tools\"")
+        let known = ask(engine, t, mut s, next)?
+        assert known.cached_tokens > 200 && known.tool_calls.is_empty()
+        assert ask(engine, t, mut s, next.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == known.output_ids
+    }
+    names.sort()
+    names.dedup()
+    assert names.len() > 1
+}
+
+// Each form with a model of its kind.
+priv fn call_config(form: Form, t: Tokenizer) -> Config {
+    let c = talk_config(match form { .Qwen2 => 0, .Qwen3 => 1, _ => 2 })
+    c.vocab = t.pieces.len()
+    c.limit = 4096
+    c
+}
+
+test "every call is whole and fits" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        for form in [Form.Qwen2, Form.Qwen4] {
+            let t = form_tokenizer(form)?
+            let c = call_config(form, t)
+            assert chat_form(t, c.qk_norm) == form
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 4096)?
+            check_call_talk(engine, t, mut s, 2)?
+        }
+    }
+}
+
+test "every call is whole and fits on Metal too" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let _ = owned_gpu(found, "find a GPU")?
+        for form in FORMS {
+            let t = form_tokenizer(form)?
+            let c = call_config(form, t)
+            assert chat_form(t, c.qk_norm) == form
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 4096, true)?
+            s.gpu = .Some(gpu_session(move src, c, 4096)?)
+            check_call_talk(engine, t, mut s, 5)?
+        }
+    }
+}

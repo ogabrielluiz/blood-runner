@@ -6,7 +6,7 @@ from typing import Literal
 
 import openai
 import pydantic
-from smoke import ROOT, server
+from smoke import BLIND, COLORS, ROOT, colors_in, png, server, show
 
 
 class Place(pydantic.BaseModel):
@@ -14,6 +14,100 @@ class Place(pydantic.BaseModel):
     kind: Literal["city", "country", "river"]
     people: int | None
     tags: list[str] = pydantic.Field(max_length=2)
+
+
+class LookUpWeather(pydantic.BaseModel):
+    """Look up the weather of a city."""
+
+    city: str = pydantic.Field(max_length=20)
+    unit: Literal["celsius", "fahrenheit"]
+
+
+def ask(content):
+    return [{"role": "user", "content": content}]
+
+
+def check_text(chat, model):
+    params = {
+        "model": model,
+        "messages": ask("What is the capital of Brazil? Reply with just its name."),
+        "max_completion_tokens": 14,
+        "temperature": 0,
+    }
+    reply = chat.create(**params)
+    with chat.create(
+        **params, stream=True, stream_options={"include_usage": True}
+    ) as events:
+        chunks = list(events)
+    visible = "".join(c.delta.content or "" for row in chunks for c in row.choices)
+    assert visible and reply.choices[0].message.content == visible
+    # The second request goes on from what the first one left.
+    first, again = reply.usage, chunks[-1].usage
+    assert first and again and first.total_tokens == again.total_tokens
+    assert first.prompt_tokens_details.cached_tokens == 0
+    assert again.prompt_tokens_details.cached_tokens > 0
+    print(f"Matched {len(chunks)} events and usage for {visible!r}")
+    end = visible[2:5]
+    choice = chat.create(**params, stop=end).choices[0]
+    assert choice.finish_reason == "stop"
+    assert choice.message.content == visible[: visible.index(end)]
+    print(f"Stopped before {end!r}")
+
+
+def check_format(chat, model):
+    params = {
+        "model": model,
+        "messages": ask("Describe Recife as JSON."),
+        "response_format": Place,
+    }
+    place = chat.parse(**params).choices[0].message.parsed
+    with chat.stream(**params) as events:
+        streamed = events.get_final_completion().choices[0].message.parsed
+    assert isinstance(place, Place) and place == streamed
+    print(f"Parsed {place!r}")
+
+
+def check_tools(chat, model):
+    messages = ask("What is the weather in Recife?")
+    params = {
+        "model": model,
+        "tools": [openai.pydantic_function_tool(LookUpWeather)],
+        "tool_choice": "required",
+        "parallel_tool_calls": False,
+    }
+    message = chat.parse(messages=messages, **params).choices[0].message
+    with chat.stream(messages=messages, **params) as events:
+        streamed = events.get_final_completion().choices[0].message
+    (call,), (again,) = message.tool_calls, streamed.tool_calls
+    wanted = call.function.parsed_arguments
+    assert isinstance(wanted, LookUpWeather)
+    assert again.function.parsed_arguments == wanted
+    result = {"role": "tool", "tool_call_id": call.id, "content": "31 degrees, sun"}
+    params |= {"tool_choice": "none", "max_completion_tokens": 40}
+    reply = chat.create(messages=[*messages, message, result], **params).choices[0]
+    assert reply.message.content and not reply.message.tool_calls
+    print(f"Called {wanted!r} and read its result: {reply.message.content!r}")
+
+
+def check_pictures(chat, model):
+    question = {"type": "text", "text": "What color is this? Reply with one word."}
+
+    def look(color):
+        messages = ask([show(png(64, 64, color * 4096)), question])
+        reply = chat.create(model=model, messages=messages, max_completion_tokens=8)
+        return reply.choices[0].message.content
+
+    try:
+        look(COLORS["red"])
+    except openai.BadRequestError as error:
+        reason = error.body["message"]
+        assert reason.startswith(BLIND), reason
+        print(f"No pictures: {reason}")
+        return
+    for name, color in COLORS.items():
+        said = look(color)
+        assert colors_in(said) == [name], (name, said)
+    print(f"Saw {', '.join(COLORS)}")
 
 
 def check(exe):
@@ -26,44 +120,11 @@ def check(exe):
             http_client=openai.DefaultHttpxClient(trust_env=False),
         ) as client,
     ):
+        print(f"OpenAI SDK {openai.__version__}")
         model = client.models.list().data[0].id
         assert model == "blood-runner"
-        params = {
-            "model": model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": "What is the capital of Brazil? Reply with just its name.",
-                }
-            ],
-            "max_completion_tokens": 14,
-            "temperature": 0,
-        }
-        reply = client.chat.completions.create(**params)
-        with client.chat.completions.create(
-            **params, stream=True, stream_options={"include_usage": True}
-        ) as events:
-            chunks = list(events)
-        visible = "".join(c.delta.content or "" for row in chunks for c in row.choices)
-        assert visible and reply.choices[0].message.content == visible
-        # The second request goes on from what the first one left.
-        first, again = reply.usage, chunks[-1].usage
-        assert first and again and first.total_tokens == again.total_tokens
-        assert first.prompt_tokens_details.cached_tokens == 0
-        assert again.prompt_tokens_details.cached_tokens > 0
-        print(
-            f"OpenAI SDK {openai.__version__} matched {len(chunks)} events and usage for {visible!r}"
-        )
-        params = {
-            "model": model,
-            "messages": [{"role": "user", "content": "Describe Recife as JSON."}],
-            "response_format": Place,
-        }
-        place = client.chat.completions.parse(**params).choices[0].message.parsed
-        with client.chat.completions.stream(**params) as events:
-            streamed = events.get_final_completion().choices[0].message.parsed
-        assert isinstance(place, Place) and place == streamed
-        print(f"Parsed {place!r}")
+        for part in (check_text, check_format, check_tools, check_pictures):
+            part(client.chat.completions, model)
 
 
 if __name__ == "__main__":

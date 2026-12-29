@@ -1,0 +1,465 @@
+namespace brunner
+
+// How the models write a conversation. Each family has learned one form, down
+// to the single space, from the template or the encoder that comes with it.
+@derive(Copy, Eq)
+priv enum Form { Qwen2, Qwen3, Qwen35, Qwen4 }
+
+priv fn chat_form(t: Tokenizer, qwen3: bool) -> Form {
+    if t.qwen4 { .Qwen4 } else if t.trim_chat { .Qwen35 } else if qwen3 { .Qwen3 } else { .Qwen2 }
+}
+
+@derive(Copy, Eq)
+priv enum Role { System, User, Assistant, Tool }
+
+priv enum Content {
+    Text { text: str }
+    Picture { shown: Shown }
+}
+
+priv struct Message {
+    priv role: Role
+    priv parts: Vec<Content>
+    priv calls: Vec<ToolCall> = []
+    // The ID of the call that this is the result of.
+    priv call: str = ""
+}
+
+@derive(std.Json)
+priv struct ToolCall {
+    priv id: str
+    priv name: str
+    // A JSON object as text.
+    priv arguments: str
+}
+
+priv fn text_message(role: Role, text: str) -> Message { Message { role, parts: [.Text { text: text.clone() }] } }
+
+// The words of a message, with a mark where a picture is.
+priv fn message_words(m: Message) -> str {
+    std.text.join(m.parts.map({ part => match part { .Text { text } => text.clone(), .Picture { .. } => "\u{fffc}" } }), "")
+}
+
+priv const QWEN4_EFFORT: str = "Reasoning effort is set to off."
+priv const DEFAULT_SYSTEM: str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+
+// What the models read around the list of tools.
+priv const JSON_TOOLS: str = """
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+"""
+priv const JSON_CALLS: str = """
+
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call>
+"""
+priv const TAG_TOOLS: str = """
+# Tools
+
+You have access to the following functions:
+
+<tools>
+"""
+priv const TAG_CALLS: str = """
+
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT>
+"""
+priv const QWEN4_CALLS: str = """
+</tools>
+
+If you choose to call a function, use exactly this format:
+
+"""
+priv const QWEN4_EXAMPLE: str = """
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+
+"""
+
+// Puts tokens together. Texts that follow each other are tokenized as one,
+// unless there is a token or a cut between them.
+priv struct Writer {
+    priv ids: Vec<u64> = []
+    priv text: str = ""
+    priv pictures: Vec<Shown> = []
+    // With this many tokens the prompt is too long, and the rest does not matter.
+    priv most: u64
+}
+
+priv fn cut(t: Tokenizer, mut w: Writer) needs { TextSystem } fails { Problem } {
+    if w.text.is_empty() { return }
+    if w.ids.len() < w.most { w.ids.append_copy(encode(t, w.text, false)?) }
+    w.text = ""
+}
+
+priv fn put(t: Tokenizer, mut w: Writer, id: u64) needs { TextSystem } fails { Problem } {
+    cut(t, mut w)?
+    w.ids.push(id)
+}
+
+/// Write words of a template. The names of control tokens count only here, so
+/// nothing that a client sends can become one.
+priv fn write(t: Tokenizer, mut w: Writer, text: str) needs { TextSystem } fails { Problem } {
+    let from: u64 = 0
+    while next_special(t, text, from) is .Some(found) {
+        w.text.push(text[from..found.0])
+        put(t, mut w, found.1)?
+        from = found.0+t.pieces[found.1].len()
+    }
+    w.text.push(text[from..text.len()])
+}
+
+priv fn write_parts(t: Tokenizer, form: Form, mut w: Writer, parts: Vec<Content>) needs { TextSystem } fails { Problem } {
+    for part in parts {
+        match part {
+            .Text { text } => { w.text.push(text) }
+            .Picture { shown } => { write_picture(t, mut w, shown)? }
+        }
+        if form == .Qwen4 { cut(t, mut w)? }
+    }
+}
+
+priv fn write_picture(t: Tokenizer, mut w: Writer, shown: Shown) needs { TextSystem } fails { Problem } {
+    let .Some(token) = next_special(t, "<|image_pad|>", 0) else { fail Problem { message: "this model has no tokens for pictures" } }
+    if w.ids.len() >= w.most { return }
+    write(t, mut w, "<|vision_start|>")?
+    let place = shown
+    place.at = w.ids.len()
+    w.pictures.push(place)
+    for _ in 0..shown.rows*shown.cols { w.ids.push(picture_token(token.1, shown.tag)) }
+    write(t, mut w, "<|vision_end|>")?
+}
+
+priv fn open_message(t: Tokenizer, form: Form, mut w: Writer, role: str) needs { TextSystem } fails { Problem } {
+    put(t, mut w, t.start_msg)?
+    w.text.push("$role\n")
+    if form == .Qwen4 { cut(t, mut w)? }
+}
+
+priv fn end_message(t: Tokenizer, mut w: Writer) needs { TextSystem } fails { Problem } {
+    put(t, mut w, t.end_msg)?
+    w.text.push("\n")
+    cut(t, mut w)?
+}
+
+/// Turn a conversation into tokens, up to the start of the reply. This stops as
+/// soon as there are too many.
+priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Message>, most: u64) -> Prompt needs { TextSystem } fails { Problem } {
+    let w = Writer { most }
+    let first = write_rules(t, form, tools, messages, mut w)?
+    let asked = last_question(messages)
+    let system = w.ids.len()
+    let user: u64 = 0
+    for i in first..messages.len() {
+        let m = messages[i]
+        let at = w.ids.len()
+        if at >= most { break }
+        if form == .Qwen35 && m.role is .System && i > 0 { fail Problem { message: "this model takes a system message only at the start" } }
+        if asked == .Some(i) { user = at }
+        if m.role is .Tool && form != .Qwen4 { write_result(t, form, messages, i, mut w)? } else {
+            // Only in its work on the last question, Qwen3.5 still sees that it did not think.
+            write_message(t, form, m, form == .Qwen35 && i >= (asked ?? 0), mut w)?
+        }
+        if m.role is .System && system == at { system = w.ids.len() }
+    }
+    let reply = w.ids.len()
+    open_reply(t, form, mut w, true)?
+    cut(t, mut w)?
+    let seen: u64 = 0
+    for shown in w.pictures { seen = shown.at+shown.rows*shown.cols }
+    Prompt { ids: move w.ids, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, pictures: move w.pictures }
+}
+
+// The last message that the user wrote. Some clients send the results of tools
+// as such messages, too, and these do not count.
+priv fn last_question(messages: Vec<Message>) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..messages.len() {
+        if !(messages[i].role is .User) { continue }
+        let text = trimmed(message_words(messages[i]))
+        if !(text.starts_with("<tool_response>") && text.ends_with("</tool_response>")) { last = .Some(i) }
+    }
+    last
+}
+
+// The models learn only from the order which result belongs to which call. So
+// it is the one of the calls, if the IDs tell it.
+priv fn sort_results(mut messages: Vec<Message>) {
+    let calls: Vec<str> = []
+    let i: u64 = 0
+    while i < messages.len() {
+        if messages[i].role is .Assistant { calls = messages[i].calls.map({ c => c.id.clone() }) }
+        let end = i
+        let places: Vec<u64> = []
+        while end < messages.len() && messages[end].role is .Tool {
+            let call = messages[end].call.clone()
+            if !call.is_empty() { if std.Vec.find_index(calls, { id => id == call }) is .Some(place) { places.push(place) } }
+            end += 1
+        }
+        if places.len() == end-i {
+            for j in 1..places.len() {
+                let k = j
+                while k > 0 && places[k-1] > places[k] {
+                    places.swap(k-1, k)
+                    messages.swap(i+k-1, i+k)
+                    k -= 1
+                }
+            }
+        }
+        i = std.num.max(end, i+1)
+    }
+}
+
+// A conversation without rules gets those of the command line. Qwen2.5 has some
+// of its own.
+priv fn add_system(opts: Options, form: Form, move messages: Vec<Message>) -> Vec<Message> {
+    if !messages.is_empty() && messages[0].role is .System { return move messages }
+    let text = opts.system ?? (if form == .Qwen2 { DEFAULT_SYSTEM } else { "" })
+    if text.is_empty() { return move messages }
+    let all: Vec<Message> = [text_message(.System, text)]
+    all.append_move(move messages)
+    move all
+}
+
+/// The prompt for a new message on the command line, after what was said before.
+/// Its pictures come before its text.
+priv fn user_prompt(t: Tokenizer, opts: Options, said: Vec<Message>, text: str, qwen3: bool, pictures: Vec<Shown> = []) -> Prompt needs { TextSystem } fails { Problem } {
+    if text.is_empty() { fail Problem { message: "prompt must not be empty" } }
+    if opts.raw { return Prompt { ids: encode(t, text, true)? } }
+    let form = chat_form(t, qwen3)
+    let messages = said.clone()
+    messages.push(user_message(text, pictures))
+    chat_prompt(t, form, [], add_system(opts, form, move messages), std.u64.MAX)?
+}
+
+priv fn user_message(text: str, pictures: Vec<Shown>) -> Message {
+    let parts: Vec<Content> = pictures.map({ shown => .Picture { shown } })
+    parts.push(.Text { text: text.clone() })
+    Message { role: .User, parts: move parts }
+}
+
+// Write what comes before the conversation: the tools, how much to think, and
+// for most models the first system message with them. Return how many messages
+// this takes.
+priv fn write_rules(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Message>, mut w: Writer) -> u64 needs { TextSystem } fails { Problem } {
+    if form == .Qwen4 {
+        open_message(t, form, mut w, "system")?
+        w.text.push(QWEN4_EFFORT)
+        cut(t, mut w)?
+        if !tools.is_empty() {
+            for text in ["\n\n", "$JSON_TOOLS\n"] { write(t, mut w, text)?; cut(t, mut w)? }
+            for tool in tools {
+                w.text.push(tool)
+                cut(t, mut w)?
+                w.text.push("\n")
+                cut(t, mut w)?
+            }
+            for text in [QWEN4_CALLS, "<tool_call>\n", QWEN4_EXAMPLE, "</tool_call>"] { write(t, mut w, text)?; cut(t, mut w)? }
+        }
+        end_message(t, mut w)?
+        return 0
+    }
+    if tools.is_empty() { return 0 }
+    let given = !messages.is_empty() && messages[0].role is .System
+    let system = if given { message_words(messages[0]) } else { "" }
+    open_message(t, form, mut w, "system")?
+    if given && form != .Qwen35 { w.text.push("$system\n\n") }
+    write(t, mut w, if form == .Qwen35 { TAG_TOOLS } else { JSON_TOOLS })?
+    for tool in tools { w.text.push("\n$tool") }
+    write(t, mut w, if form == .Qwen35 { TAG_CALLS } else { JSON_CALLS })?
+    let after = trimmed(system)
+    if form == .Qwen35 && !after.is_empty() { w.text.push("\n\n$after") }
+    end_message(t, mut w)?
+    if given { 1 } else { 0 }
+}
+
+priv fn write_message(t: Tokenizer, form: Form, m: Message, recent: bool, mut w: Writer) needs { TextSystem } fails { Problem } {
+    let parts = m.parts.clone()
+    if form == .Qwen35 || form == .Qwen4 && m.role is .Assistant { trim_ends(mut parts) }
+    if m.role is .Assistant {
+        open_reply(t, form, mut w, recent)?
+    } else {
+        open_message(t, form, mut w, match m.role { .System => "system", .Tool => "tool", _ => "user" })?
+    }
+    write_parts(t, form, mut w, parts)?
+    let spoken = std.Vec.find_index(parts, { part => !is_empty_text(part) }).is_some()
+    for i in 0..m.calls.len() {
+        if form != .Qwen4 && (i > 0 || spoken) { w.text.push(if form == .Qwen35 && i == 0 { "\n\n" } else { "\n" }) }
+        write_call(t, form, m.calls[i], mut w)?
+    }
+    if m.role is .Tool { w.text.push("\n") }
+    end_message(t, mut w)?
+}
+
+// The start of a message from the model. These models do not think here. They
+// have learned to see that before a reply, and Qwen4 before each of its messages.
+priv fn open_reply(t: Tokenizer, form: Form, mut w: Writer, shown: bool) needs { TextSystem } fails { Problem } {
+    open_message(t, form, mut w, "assistant")?
+    if form == .Qwen4 { write(t, mut w, "<think></think>")? }
+    else if shown && form != .Qwen2 { write(t, mut w, "<think>\n\n</think>\n\n")? }
+}
+
+// Results that follow each other share a message of the user.
+priv fn write_result(t: Tokenizer, form: Form, messages: Vec<Message>, i: u64, mut w: Writer) needs { TextSystem } fails { Problem } {
+    if i == 0 || !(messages[i-1].role is .Tool) {
+        put(t, mut w, t.start_msg)?
+        w.text.push("user")
+    }
+    let parts = messages[i].parts.clone()
+    if form == .Qwen35 { trim_ends(mut parts) }
+    write(t, mut w, "\n<tool_response>\n")?
+    write_parts(t, form, mut w, parts)?
+    write(t, mut w, "\n</tool_response>")?
+    if i+1 == messages.len() || !(messages[i+1].role is .Tool) { end_message(t, mut w)? }
+}
+
+priv fn write_call(t: Tokenizer, form: Form, call: ToolCall, mut w: Writer) needs { TextSystem } fails { Problem } {
+    let fields = call_fields(call)?
+    let tags = form == .Qwen35 || form == .Qwen4
+    let words = call_words(tags)
+    write(t, mut w, "<tool_call>\n")?
+    if form == .Qwen4 { cut(t, mut w)? }
+    // The line break is there already.
+    w.text.push(words.open[1..words.open.len()])
+    w.text.push("${call.name}${words.named}")
+    if tags {
+        for f in fields { w.text.push("<parameter=${f.0}>\n${tag_value(form, f.1)}\n</parameter>\n") }
+    } else {
+        let list = fields.map({ f => "${std.json.encode(f.0)}: ${spaced_json(f.1)}" })
+        w.text.push("{${std.text.join(list, ", ")}}")
+    }
+    w.text.push(words.tail)
+    write(t, mut w, "</tool_call>")?
+}
+
+// The arguments of a call with their names, each as JSON.
+priv fn call_fields(call: ToolCall) -> Vec<(str, str)> fails { Problem } {
+    let fields: Vec<(str, str)> = []
+    let whole = try {
+        let source = std.json.Cursor.new(call.arguments)
+        if source.next_doc()? is .Some(doc) {
+            let object = doc
+            while object.next_field()? is .Some(f) { fields.push((f.key_str()?, std.text.from_utf8_lossy(f.value.raw()?))) }
+        }
+        source.at_end()
+    } catch { std.json.Bad { .. } => false }
+    if !whole { fail Problem { message: "the arguments of a call of '${call.name}' are no JSON object" } }
+    move fields
+}
+
+// An argument between tags. Texts stand there without quotes, and Qwen3.5 has
+// learned Python's names for some values.
+priv fn tag_value(form: Form, value: str) -> str {
+    if value.starts_with("\"") { return said_text(value[1..value.len()-1]) }
+    if form == .Qwen35 {
+        match value {
+            "true" => { return "True" }
+            "false" => { return "False" }
+            "null" => { return "None" }
+            _ => {}
+        }
+    }
+    spaced_json(value)
+}
+
+/// Valid JSON the way Python writes it, which is how the models have seen it.
+priv fn spaced_json(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len()+raw.len()/8)
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        i += 1
+        if c == '"' {
+            let start = i
+            while raw[i] != '"' { i += if raw[i] == '\\' { 2 } else { 1 } }
+            out.push_str(std.json.encode(said_text(raw[start..i])))
+            i += 1
+        } else if !std.bytes.is_space(c) {
+            out.push_byte(c)
+            if c == ',' || c == ':' { out.push_byte(' ') }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// What the templates' trim takes away, which is Python's idea of white space.
+priv fn is_blank(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || (c >= 0x2000 && c <= 0x200a) || match c {
+        0x85 | 0xa0 | 0x1680 | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 => true
+        _ => false
+    }
+}
+
+priv fn trimmed_start(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if !is_blank(next.c) { break }
+        at += next.len
+    }
+    text[at..text.len()].clone()
+}
+
+priv fn trimmed_end(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let at = text.floor_char_boundary(end-1)
+        if !is_blank(std.text.decode_char(text, at).c) { break }
+        end = at
+    }
+    text[0..end].clone()
+}
+
+priv fn trimmed(text: str) -> str { trimmed_end(trimmed_start(text)) }
+
+priv fn is_empty_text(part: Content) -> bool { if part is .Text { text } { text.is_empty() } else { false } }
+
+// White space goes from both ends of a message, even if it fills whole parts.
+// Pictures stop it.
+priv fn trim_ends(mut parts: Vec<Content>) {
+    for i in 0..parts.len() {
+        let .Text { text } = parts[i] else { break }
+        parts[i] = .Text { text: trimmed_start(text) }
+        if !is_empty_text(parts[i]) { break }
+    }
+    for i in 0..parts.len() {
+        let last = parts.len()-1-i
+        let .Text { text } = parts[last] else { break }
+        parts[last] = .Text { text: trimmed_end(text) }
+        if !is_empty_text(parts[last]) { break }
+    }
+}

@@ -42,15 +42,14 @@ priv const ONE: Amount = Amount { whole: 1 }
 // There has to be an end, because a model can go on with digits for ever.
 priv const FREE_DIGITS: u64 = 40
 
-priv fn read_number(at: std.json.Cursor, whole: bool, path: str) -> Shape fails { Problem, std.json.Bad } {
+priv fn read_number(at: std.json.Cursor, whole: bool, path: str, b: SchemaBuilder) -> Shape fails { Problem, std.json.Bad } {
     let step = if whole { ONE } else { Amount {} }
     if at.opt_field("multipleOf")? is .Some(value) {
         let Signed { size, cut, .. } = read_signed(number_text(value)?, false)
         // The remainders of a step with decimals have to stay within 64 bits.
         if cut || size == (Amount {}) || size.whole > LARGEST.whole || (size.part > 0 && size.whole >= 100) {
-            fail Problem { message: "the step of 'multipleOf' at $path is not supported" }
-        }
-        step = common_step(step, size)?
+            unsupported(b, "the step of 'multipleOf' at $path is not supported")?
+        } else { step = common_step(step, size, b)? }
     }
     let low = read_bound(at, "minimum", "exclusiveMinimum", false)?
     let high = read_bound(at, "maximum", "exclusiveMaximum", true)?
@@ -148,11 +147,12 @@ priv fn is_less(a: Signed, b: Signed) -> bool {
 }
 
 // The multiples of both steps, if one of them is a multiple of the other.
-priv fn common_step(x: Amount, y: Amount) -> Amount fails { Problem } {
+priv fn common_step(x: Amount, y: Amount, b: SchemaBuilder) -> Amount fails { Problem } {
     let none = Amount {}
     if y == none || (x != none && remainder(x, y) == none) { return x }
     if x == none || remainder(y, x) == none { return y }
-    fail Problem { message: "a number has to be a multiple of two steps, which is not supported" }
+    unsupported(b, "a number has to be a multiple of two steps, which is not supported")?
+    x
 }
 
 // What is left of a number after as many steps as fit in it.

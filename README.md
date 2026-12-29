@@ -1,10 +1,10 @@
 # Blood Runner
 
-Blood Runner runs Qwen language models on Macs with Apple Silicon. The largest is Qwen4 35B, a mixture of experts whose files take 32 GB. It runs on a Mac with 24 GB of memory. You can chat in the terminal, send prompts from scripts, or connect an app to the local server, which follows OpenAI's chat API.
+Blood Runner runs Qwen language models on Macs with Apple Silicon. The largest is Qwen4 35B, a mixture of experts whose files take 33 GB. It runs on a Mac with 24 GB of memory. You can chat in the terminal, send prompts from scripts, or connect an app to the local server, which follows OpenAI's chat API. The models can [look at pictures](#pictures), [call the tools](#tools) that an app offers them, and [reply in JSON](#replies-in-json) that follows a schema.
 
 Tokenizer, model, sampling, JSON schemas and server are written in [Blood](https://github.com/anomalyco/blood), with Metal kernels for the GPU. The program does not use Python or another inference library.
 
-It answers one person at a time, in text. For tools, images, several requests at once or other models, use [llama.cpp](https://github.com/ggml-org/llama.cpp).
+It answers one person at a time. For several requests at once or other models, use [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 ## Speed
 
@@ -41,7 +41,7 @@ These four models are tested. Another file of the same families may work with `-
 
 | Name | Model | Size | How to get it |
 | --- | --- | ---: | --- |
-| `qwen4` | Qwen4 35B A3B, [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/b068eeccbecff93347583944ec4d42bca763b8ce/UD-IQ4_XS) | 32 GB | `./tools/get-qwen4.sh` |
+| `qwen4` | Qwen4 35B A3B, [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/b068eeccbecff93347583944ec4d42bca763b8ce/UD-IQ4_XS) | 33 GB | `./tools/get-qwen4.sh` |
 | `qwen3.5` | [Qwen3.5 0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17) | 1.8 GB | `hf download Qwen/Qwen3.5-0.8B --revision 2fc06364715b967f1860aea9cf38778875588b17` |
 | `qwen3` | Qwen3 0.6B, [Unsloth Q4_K_M](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) | 397 MB | `./tools/get-qwen3.sh` |
 | `qwen2.5` | [Qwen2.5 0.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775) | 1 GB | `hf download Qwen/Qwen2.5-0.5B-Instruct --revision 7ae557604adf67be50417f59c2c2f167def9a775` |
@@ -56,14 +56,15 @@ printf 'Reply with OK only.\nWhat is 2 + 2?\n' | ./blood-runner --metal --batch 
 ./blood-runner --tokenize "Olá, mundo!"
 ```
 
-- In `--chat`, a line is a message. `/reset` forgets the conversation and `/exit` closes it. For a prompt with several lines use `--stdin`. `--batch` answers each line on its own, with one JSON object per line.
+- In `--chat`, a line is a message. `/image FILE` shows a picture with the next one, `/reset` forgets the conversation and `/exit` closes it. For a prompt with several lines use `--stdin`. `--batch` answers each line on its own, with one JSON object per line.
 - The most likely token wins by default. `--temperature` turns on random choices, and the same `--seed` repeats them.
+- `--stop TEXT` ends a reply before this text. It can be given several times.
 - `--stats` writes timings to stderr, and `--json` puts them next to the text and the token IDs. The time to the first token includes reading the prompt, but not loading the model.
 - `./blood-runner --help` lists all options.
 
 ## Qwen4 35B
 
-This model needs macOS 26 or later and a GPU with Metal 4. `./tools/get-qwen4.sh` puts its two files where the runner looks for them, in `~/Models/Qwen4-35B-A3B-UD-IQ4_XS`. For another place, pass the path of the first file.
+This model needs macOS 26 or later and a GPU with Metal 4. `./tools/get-qwen4.sh` puts its files where the runner looks for them, in `~/Models/Qwen4-35B-A3B-UD-IQ4_XS`. The model comes in two files, and the third is its [picture encoder](#pictures). For another place, pass the path of the first file.
 
 ```sh
 ./blood-runner --model qwen4 --metal --chat --ctx 8192
@@ -82,6 +83,52 @@ How it fits and what makes it fast:
 - **Leaving room.** Experts fill the memory that Metal recommends for the GPU, except for 1 GiB. If your Mac runs short, close other programs, lower `--ctx` or set a limit with `--resident-layers 16`. That means more loading. `--stats` shows how many experts are held and how many had to be loaded. If another program holds the GPU's memory, a request fails and says so.
 
 The file also has a table of 11.5 GB that the model looks things up in. It stays on disk, and only the rows that a token needs are read.
+
+## Pictures
+
+Qwen4 and Qwen3.5 can look at PNG, JPEG, WebP, GIF and BMP files. This needs `--metal` and macOS 26 or later.
+
+```sh
+./blood-runner --model qwen4 --metal --ctx 8192 --image receipt.jpg "What did I buy, and when?"
+```
+
+`--image` can be given several times. The pictures come before the first message, or with `--batch` before each one. In `--chat`, type `/image ` and drop a file on the terminal window. [An app](#use-it-from-an-app) sends pictures the way OpenAI's clients do, in messages from the user or in the results of tools:
+
+```sh
+{
+  printf '{"messages":[{"role":"user","content":[{"type":"text","text":"What is this?"},'
+  printf '{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,'
+  base64 -i photo.jpg | tr -d '\n'
+  printf '"}}]}]}'
+} | curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' --data-binary @-
+```
+
+- The file has to be in the request. The server loads no web addresses and opens no files for a client.
+- A picture takes one token for every 32 × 32 pixels. Very small ones are enlarged first, to about 64 tokens. Large ones are made smaller, so that they take a quarter of the context at most. With `--ctx 8192` that is 2,048 tokens, enough for about 1,900 × 1,100 pixels. The limit is never below 64 or above 4,096 tokens. For small print, allow more with `--image-tokens`. In a request, `"detail": "low"` allows at most 256.
+- The model reads a picture once. It then counts as part of the conversation, and a question about it later is answered as fast as one about a text.
+- The runner [reads the weights of the encoder from the file](src/metal_vision.blood) for each new picture and does not keep them, so Qwen4's experts have as much memory as before.
+- Photos stand the way the camera was held. Transparent parts become white. Files with more than 50 million pixels are refused, and so are pictures that are more than 200 times as long in one direction as in the other.
+
+## Tools
+
+An app can offer functions to the model, for example to look something up. Every one of the four models has learned to call them. With the server running:
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Do I need an umbrella in Recife today?"}],
+  "tools": [{"type": "function", "function": {
+    "name": "get_weather",
+    "description": "Get the weather of a city today",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+  }}]
+}'
+```
+
+If the model wants a function, the reply has `tool_calls` and the `finish_reason` `tool_calls`. The app runs the function and sends the whole conversation again, with the model's message and then the result in a message with the role `tool`. Libraries for agents do that by themselves.
+
+- The names and the arguments of calls always fit. The runner holds them to the schema of the function in the same way as [replies in JSON](#replies-in-json). If a schema has a rule that it cannot promise, it leaves that rule out, unless the function has `"strict": true`. Then it refuses the request.
+- `tool_choice` can be `auto`, `none`, `required` or the name of one function. `"parallel_tool_calls": false` allows no more than one call in a reply.
+- Whether a call makes sense is up to the model. If a function can do harm, let a person confirm it first.
 
 ## Replies in JSON
 
@@ -110,7 +157,7 @@ The runner [reads the reply byte by byte](src/json_guide.blood) and picks among 
 - A schema with a rule that the runner cannot promise is refused with status 400 and a message that says why. That concerns `not`, `if`, `patternProperties`, `minProperties`, `uniqueItems`, `contains`, `dependentRequired` and their relatives, references to other files, and patterns with word boundaries, back references, look-behind or look-ahead, except `(?!x)` with a single character or class. A schema that takes too much work to read is refused as too large. Keywords that only describe a value change nothing.
 - A pattern means what it means in JavaScript with the `u` flag, as far as it is supported. Strings under a `pattern` or `format` have no `\u` escapes. Where the model makes up a number within limits or in steps, it has up to 19 digits before the point, 16 after it and no exponent.
 - `{"type": "json_object"}` asks for any object. Every schema counts as strict, even if the request says otherwise.
-- The `finish_reason` `stop` says that a reply is whole. With `length`, the output limit or the end of the context came first, and the reply can be incomplete. `--json` says `context` for the second.
+- The `finish_reason` `stop` says that a reply is whole, unless one of the texts in `stop` cut it short. With `length`, the output limit or the end of the context came first, and the reply can be incomplete. `--json` says `context` for the second.
 - Some schemas can lead a reply to a point where nothing fits any more. Then the request fails with status 500 and a message, or with an error event if the reply is streamed. This can happen when a string has a `pattern` or `format` together with a length limit, or more than one of them, because the runner checks each of these rules on its own. It can happen when a pattern asks for a rare character that takes several tokens. It also happens when choices look alike for so long that there are more than 256 ways to read the reply.
 
 ## Use it from an app
@@ -127,8 +174,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"blood-runner","messages":[{"role":"user","content":"What is 2 + 2?"}],"stream":true,"max_tokens":32}'
 ```
 
-- `POST /v1/chat/completions` takes text messages from the system, the user and the assistant, the last one from the user. Send the whole conversation every time. The server goes on from the last point that it still knows, so a follow-up waits for little more than its new part. Qwen3 and Qwen3.5 also read their last reply again. `usage.prompt_tokens_details.cached_tokens` tells how many tokens it did not read again. It remembers one conversation.
-- These settings work: `max_tokens` or `max_completion_tokens`, `temperature`, `top_k`, `seed`, `response_format`, `stream`, `stream_options.include_usage` and `cache_prompt`. Without a limit, a reply can take the rest of the context. A request that asks for more, such as tools, images, stop strings, penalties, several choices or `top_p` below 1, is refused with a message that names the field.
+- `POST /v1/chat/completions` takes messages from the system, the user, the assistant and tools, the last one from the user or a tool. Send the whole conversation every time. The server goes on from the last point that it still knows, so a follow-up waits for little more than its new part. Qwen3 and Qwen3.5 also read their last reply again. `usage.prompt_tokens_details.cached_tokens` tells how many tokens it did not read again. It remembers one conversation.
+- These settings work: `max_tokens` or `max_completion_tokens`, `temperature`, `top_k`, `seed`, `stop`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `stream`, `stream_options.include_usage` and `cache_prompt`. Without a limit, a reply can take the rest of the context. A request that asks for more, such as penalties, several choices, `top_p` below 1 or sound, is refused with a message that says what is not supported.
 - `GET /health` and `GET /v1/models` tell whether it is ready and which names it answers to. `--alias NAMES` gives it other names, for apps that insist on theirs. `--serve 0` picks a free port and prints it.
 - One client is served at a time, and others wait. When a client leaves, its reply stops, but its prompt is read to the end first. Without `stream`, a client that closes its sending side counts as gone too.
 - The server listens on `127.0.0.1` only, refuses requests from web pages and has no password. Every program on this Mac can use it, and so can Docker containers, as `http://host.docker.internal:8080/v1`. Do not make it reachable from the network.
@@ -136,18 +183,19 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ## Limits of the small models
 
 - A Hugging Face folder needs `config.json`, `tokenizer.json` and one safetensors file with BF16, F16 or F32 weights. A GGUF file needs a Qwen2.5 or Qwen3 model with Qwen's tokenizer and weights in F32, F16, Q4_0, Q8_0, Q4_K, Q5_K or Q6_K.
-- Qwen3.5 runs as text only. Its image encoder and its extra prediction block are skipped. Qwen3 answers without a thinking phase.
+- Qwen3.5's extra prediction block is skipped. Qwen3 and Qwen3.5 answer without a thinking phase. Qwen2.5 and Qwen3 cannot see.
 - On the CPU, all weights are expanded to 32-bit floats when they load, which takes four bytes per parameter (2.4 GB for the 397 MB file). On the GPU they keep their format.
 - Weights can take up to 8 GiB, and the context goes up to 32,768 tokens or the limit of the model.
 - Use model files that you trust.
 
 ## Source guide
 
-- [Tokenizer](src/tokenizer.blood), [generation](src/generate.blood) with prompt format and sampling, [chat requests](src/api.blood), [server](src/server.blood), and [what a session remembers](src/resume.blood).
+- [Tokenizer](src/tokenizer.blood), [how each model writes a conversation](src/chat.blood), [generation](src/generate.blood) with sampling, [what a reply may say next](src/reply.blood), [chat requests](src/api.blood), [server](src/server.blood), and [what a session remembers](src/resume.blood).
 - Small models: [on the CPU](src/inference.blood) with [the recurrent part](src/delta.blood) of Qwen3.5, and [on the GPU](src/metal_small.blood) with [kernels](src/shaders_small.blood) that are compiled for the sizes and formats of the model. Where the most likely token wins, the GPU starts on the next one before the program has seen the last.
 - Qwen4: [layout and lookup table](src/qwen4.blood), [memory on the GPU](src/metal_qwen4.blood), [shared kernels](src/shaders_qwen4.blood) and [sparse attention](src/shaders_qsa.blood). Prompts take [one path](src/qwen4_prompt.blood) with [its own kernels](src/shaders_prompt.blood), generated tokens take [another](src/qwen4_step.blood) with [theirs](src/shaders_step.blood). [The CPU keeps the set of experts](src/qwen4_experts.blood), [the GPU asks for them](src/shaders_ask.blood), and [the extra block guesses](src/qwen4_draft.blood).
 - For all of them: [Blood's side of Metal](src/metal.blood), which is a small set of Objective-C calls, [the weights on the GPU](src/metal_model.blood), [the products of prompts](src/shaders_tiles.blood) on the matrix units, and [the choice of the best token](src/shaders.blood).
-- JSON: [a schema](src/json_schema.blood) becomes a set of shapes, with [numbers](src/json_number.blood) and [strings](src/json_text.blood) apart, and [the guide](src/json_guide.blood) holds a reply to it.
+- Pictures: [from the file to pixels](src/picture.blood), [the layout of the encoder](src/vision.blood), [the encoder on the GPU](src/metal_vision.blood) with [its kernels](src/shaders_vision.blood), and [how pictures get into the text models](src/look.blood).
+- JSON: [a schema](src/json_schema.blood) becomes a set of shapes, with [numbers](src/json_number.blood) and [strings](src/json_text.blood) apart, and [the guide](src/json_guide.blood) holds a reply to it. [Tools](src/tools.blood) become shapes, too, and [their calls](src/calls.blood) follow the same guide.
 
 ## Tests
 
@@ -161,10 +209,11 @@ uv run --with openai python tests/sdk.py --model qwen3 --metal
 python3 tests/qwen4_layout.py ~/Models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 ```
 
-[tests/reference.py](tests/reference.py) compares tokens and greedy replies of the small models with Hugging Face Transformers or llama.cpp, if you have them installed:
+[tests/reference.py](tests/reference.py) compares tokens and greedy replies of the small models with Hugging Face Transformers or llama.cpp, if you have them installed. With `--pictures`, the questions are about pictures:
 
 ```sh
 python3 tests/reference.py --hf /path/to/Qwen3.5-0.8B
+python3 tests/reference.py --hf /path/to/Qwen3.5-0.8B --metal --pictures
 python3 tests/reference.py --gguf models/Qwen3-0.6B-Q4_K_M.gguf --llama /path/to/llama.cpp/build/bin
 ```
 

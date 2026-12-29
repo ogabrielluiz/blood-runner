@@ -1,0 +1,366 @@
+namespace brunner
+
+// How many patches go through a layer at once. Each has a row of floats for
+// every step, so this bounds the memory that they take.
+priv const SEE_BATCH: u64 = 1024
+
+priv struct VisionKernels {
+    priv patches: GpuObject
+    priv places: GpuObject
+    priv norm: GpuObject
+    priv keys: GpuObject
+    priv queries: GpuObject
+    priv attend: GpuObject
+    priv gelu: GpuObject
+    priv gelu_exact: GpuObject
+    priv tiles: Vec<TileKernel>
+}
+
+// The small tensors of a layer. The weights of a norm come before its biases.
+@derive(Copy)
+priv struct VisionLayer {
+    priv attention_norm: GpuObject
+    priv q_bias: GpuObject
+    priv k_bias: GpuObject
+    priv v_bias: GpuObject
+    priv out_bias: GpuObject
+    priv mlp_norm: GpuObject
+    priv up_bias: GpuObject
+    priv down_bias: GpuObject
+}
+
+// What stays in memory from the first picture on. The matrices do not, because
+// those of Qwen4 take 870 MB that the text model can use. They come from the
+// file for every new picture, which takes a small part of its time.
+priv struct GpuVision {
+    priv device: GpuObject
+    priv kernel: VisionKernels
+    priv patch: GpuMatrix
+    priv patch_bias: GpuObject
+    priv table: GpuObject
+    priv layers: Vec<VisionLayer>
+    priv norm: GpuObject
+    priv join_bias: GpuObject
+    priv token_bias: GpuObject
+}
+
+// The matrix units read 128 weights of a row at a time.
+priv fn padded(cols: u64) -> u64 { (cols+127)/128*128 }
+
+/// Whether this Mac has what the encoder needs.
+priv fn can_see() -> bool needs { Metal } {
+    let pool = Metal.pool()
+    defer Metal.drain(pool)
+    let .Some(d) = Metal.acquire() else { return false }
+    has_tiles(Metal.autorelease(d))
+}
+
+priv fn vision_kernels(d: GpuObject, s: VisionShape, kind: u32) -> VisionKernels needs { Metal, TextSystem } fails { Problem } {
+    let sizes = "constexpr constant uint WIDTH = ${s.width}, HEADS = ${s.heads}, DIM = ${s.width/s.heads}, SIDE = $LEARNED_SIDE;"
+    let kinds: Vec<u32> = if kind == 0 { [0] } else { [0, kind] }
+    let made = "PROMPT_ATTEND(HEADS, HEADS, DIM, half, false, false, true)\n"
+    for item in kinds { made = "${made}TILES($item)\n" }
+    let lib = gpu_library(d, "$sizes\n$TILE_SHADERS\n$VISION_SHADERS\n$made", .Some(tile_language()?))?
+    VisionKernels {
+        patches: gpu_pipeline(d, lib, "see_patches")?
+        places: gpu_pipeline(d, lib, "see_places")?
+        norm: gpu_pipeline(d, lib, "see_norm")?
+        keys: gpu_pipeline(d, lib, "see_keys")?
+        queries: gpu_pipeline(d, lib, "see_queries")?
+        attend: gpu_pipeline(d, lib, "prompt_attend")?
+        gelu: gpu_pipeline(d, lib, "see_gelu")?
+        gelu_exact: gpu_pipeline(d, lib, "see_gelu_exact")?
+        tiles: tile_kernels(d, lib, kinds)?
+    }
+}
+
+/// Get everything ready that all pictures need.
+priv fn gpu_vision(d: GpuObject, v: Vision) -> GpuVision needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    let s = v.shape
+    let w = s.width
+    let src = Source { data: "", index: v.index.clone(), inspect: false, file: .Some(v.shared) }
+    let layers: Vec<VisionLayer> = []
+    for i in 0..s.layers {
+        let p = "blocks.$i"
+        let qkv = gpu_values(src, "$p.attn.qkv.bias", 3*w, 0)?
+        let up = gpu_values(src, "$p.mlp.linear_fc1.bias", s.hidden, 0)?
+        while up.len() < padded(s.hidden) { up.push(0.0) }
+        layers.push(VisionLayer {
+            attention_norm: vision_norm(d, src, w, "$p.norm1")?
+            q_bias: gpu_floats(d, qkv.view_of()[0..w])?
+            k_bias: gpu_floats(d, qkv.view_of()[w..2*w])?
+            v_bias: gpu_floats(d, qkv.view_of()[2*w..3*w])?
+            out_bias: gpu_vector(d, src, "$p.attn.proj.bias", w)?
+            mlp_norm: vision_norm(d, src, w, "$p.norm2")?
+            up_bias: gpu_floats(d, up)?
+            down_bias: gpu_vector(d, src, "$p.mlp.linear_fc2.bias", w)?
+        })
+    }
+    GpuVision {
+        device: d
+        kernel: vision_kernels(d, s, gpu_code(v.format))?
+        patch: GpuMatrix { data: gpu_floats(d, still_patches(src, w)?)?, kind: 0, rows: w, cols: 768 }
+        patch_bias: gpu_vector(d, src, "patch_embed.proj.bias", w)?
+        table: gpu_floats(d, gpu_values(src, "pos_embed.weight", LEARNED_SIDE*LEARNED_SIDE, w)?)?
+        layers: move layers
+        norm: vision_norm(d, src, w, "merger.norm")?
+        join_bias: gpu_vector(d, src, "merger.linear_fc1.bias", 4*w)?
+        token_bias: gpu_vector(d, src, "merger.linear_fc2.bias", s.out)?
+    }
+}
+
+priv fn vision_norm(d: GpuObject, src: Source, w: u64, name: str) -> GpuObject needs { Metal, std.Unsafe } fails { Problem } {
+    let values = gpu_values(src, "$name.weight", w, 0)?
+    values.append_copy(gpu_values(src, "$name.bias", w, 0)?)
+    gpu_floats(d, values)?
+}
+
+// The encoder reads two frames of a film at once, each with weights of its own.
+// A picture is both of them, so its patches can have the sum.
+priv fn still_patches(src: Source, w: u64) -> Vec<f32> needs { Metal, std.Unsafe } fails { Problem } {
+    let name = "patch_embed.proj.weight"
+    if src.index.tensors.contains("$name.1") {
+        let first = gpu_values(src, name, w, 768)?
+        let second = gpu_values(src, "$name.1", w, 768)?
+        for i in 0..first.len() { first[i] += second[i] }
+        return move first
+    }
+    let both = gpu_values(src, name, w, 1536)?
+    let sums: Vec<f32> = []
+    for plane in 0..3*w { for i in 0..256 { sums.push(both[512*plane+i]+both[512*plane+256+i]) } }
+    move sums
+}
+
+// A picture on its way through the encoder, with the memory for it. All
+// patches have their state, their keys and their values there. The rest is for
+// those that are in a layer.
+priv struct Sight {
+    priv patches: u64
+    priv rows: u64
+    priv cols: u64
+    priv angles: GpuObject
+    priv state: GpuObject
+    priv keys: GpuObject
+    priv values: GpuObject
+    priv normal: GpuObject
+    priv turning: GpuObject
+    priv queries: GpuObject
+    priv seen: GpuObject
+    priv wide: GpuObject
+}
+
+priv fn sight(d: GpuObject, s: VisionShape, rows: u64, cols: u64) -> Sight needs { Metal } fails { Problem } {
+    let w = s.width
+    let n = 4*rows*cols
+    // The matrix units read 64 rows at a time, and four patches make a row in
+    // the end. The attention reads 128 keys and 32 queries at a time.
+    let room = std.num.min(SEE_BATCH, (n+255)/256*256)
+    Sight {
+        patches: n
+        rows
+        cols
+        angles: gpu_floats(d, rotary_table(w/s.heads/2, 10000.0, 2*std.num.max(rows, cols)))?
+        state: gpu_buffer(d, n*w)?
+        keys: gpu_buffer(d, padded(n)*w/2)?
+        values: gpu_buffer(d, padded(n)*w/2)?
+        normal: gpu_buffer(d, room*w)?
+        turning: gpu_buffer(d, room*w)?
+        queries: gpu_buffer(d, (room*s.heads+32)*(w/s.heads))?
+        seen: gpu_buffer(d, room*w)?
+        // Before the first layer, this holds the pixels of the patches.
+        wide: gpu_buffer(d, room*std.num.max(768, std.num.max(w, padded(s.hidden))))?
+    }
+}
+
+// The matrices of a layer in memory.
+priv struct VisionWeights {
+    priv q: GpuMatrix
+    priv k: GpuMatrix
+    priv v: GpuMatrix
+    priv out: GpuMatrix
+    priv up: GpuMatrix
+    priv down: GpuMatrix
+}
+
+priv fn weight_bytes(v: Vision) -> u64 { if v.format is .F32 { 4 } else { 2 } }
+
+// List what to read for a matrix that starts at a place of the buffer. Rows and
+// columns beyond its own fill the last tiles. They stay zero, since nothing
+// else is ever written there.
+priv fn vision_matrix(v: Vision, name: str, rows: u64, cols: u64, to: GpuObject, at: u64, mut pieces: Vec<Piece>) -> GpuMatrix
+    needs { Metal, std.Unsafe } fails { Problem } {
+    let spec = tensor(v.index, name, rows, cols)?
+    let size = weight_bytes(v)
+    let row = cols*size
+    // Threads share the work, so a large matrix is read in parts.
+    let step = if padded(cols) == cols { std.num.max(1, 1048576/row) } else { 1 }
+    let r: u64 = 0
+    while r < rows {
+        let bytes = std.num.min(step, rows-r)*row
+        pieces.push(Piece { at: spec.offset+r*row, bytes, to: gpu_range(to, at+r*padded(cols)*size, bytes)? })
+        r += step
+    }
+    GpuMatrix { data: to, offset: at, kind: gpu_code(v.format), rows, cols: padded(cols) }
+}
+
+priv fn layer_bytes(v: Vision) -> u64 {
+    let w = v.shape.width
+    (4*w*w+2*w*padded(v.shape.hidden))*weight_bytes(v)
+}
+
+priv fn vision_weights(v: Vision, layer: u64, to: GpuObject) -> VisionWeights needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let w = v.shape.width
+    let hidden = v.shape.hidden
+    let size = weight_bytes(v)
+    let p = "blocks.$layer"
+    let pieces: Vec<Piece> = []
+    let qkv = vision_matrix(v, "$p.attn.qkv.weight", 3*w, w, to, 0, mut pieces)?
+    let out = vision_matrix(v, "$p.attn.proj.weight", w, w, to, 3*w*w*size, mut pieces)?
+    let up = vision_matrix(v, "$p.mlp.linear_fc1.weight", hidden, w, to, 4*w*w*size, mut pieces)?
+    let down = vision_matrix(v, "$p.mlp.linear_fc2.weight", w, hidden, to, (4*w+padded(hidden))*w*size, mut pieces)?
+    Reader.copy(v.file, pieces)?
+    up.rows = padded(hidden)
+    let third = [qkv, qkv, qkv]
+    for i in 0..3 {
+        third[i].rows = w
+        third[i].offset = i*w*w*size
+    }
+    VisionWeights { q: third[0], k: third[1], v: third[2], out, up, down }
+}
+
+priv fn see_norm(e: GpuObject, k: VisionKernels, b: Sight, s: VisionShape, norm: GpuObject, first: u64, n: u64) needs { Metal } {
+    Metal.bind(e, b.state, first*s.width*4, 0)
+    Metal.bind(e, norm, 0, 1)
+    Metal.bind(e, b.normal, 0, 2)
+    dispatch(e, k.norm, Args {}, n, 1, 32)
+}
+
+priv fn see_product(e: GpuObject, k: VisionKernels, w: GpuMatrix, input: GpuObject, out: GpuObject, n: u64, to: u64, mode: u32, bias: GpuObject) needs { Metal } {
+    if tile_kernel(k.tiles, w) is .Some(kernel) { encode_tiles(e, kernel, w, input, out, n, to, mode | BIAS, .Some(bias)) }
+}
+
+priv fn see_turn(e: GpuObject, kernel: GpuObject, b: Sight, s: VisionShape, out: GpuObject, to: u64, first: u64, n: u64) needs { Metal } {
+    Metal.bind(e, b.turning, 0, 0)
+    Metal.bind(e, out, to, 1)
+    Metal.bind(e, b.angles, 0, 2)
+    dispatch(e, kernel, Args { a: b.cols.to_u32(), b: first.to_u32(), c: n.to_u32() }, s.heads, n, 32)
+}
+
+priv fn see_activate(e: GpuObject, k: VisionKernels, x: GpuObject, count: u64, exact: bool) needs { Metal } {
+    Metal.bind(e, x, 0, 0)
+    dispatch(e, if exact { k.gelu_exact } else { k.gelu }, Args { a: count.to_u32() }, (count+127)/128, 1, 128)
+}
+
+priv fn see_patches(e: GpuObject, g: GpuVision, b: Sight, s: VisionShape, pixels: GpuObject) needs { Metal } {
+    let first: u64 = 0
+    while first < b.patches {
+        let n = std.num.min(SEE_BATCH, b.patches-first)
+        Metal.bind(e, pixels, 0, 0)
+        Metal.bind(e, b.wide, 0, 1)
+        dispatch(e, g.kernel.patches, Args { a: b.cols.to_u32(), b: first.to_u32() }, n, 1, 128)
+        gpu_then(e)
+        see_product(e, g.kernel, g.patch, b.wide, b.state, n, first*s.width*4, 0, g.patch_bias)
+        gpu_then(e)
+        first += n
+    }
+    Metal.bind(e, g.table, 0, 0)
+    Metal.bind(e, b.state, 0, 1)
+    dispatch(e, g.kernel.places, Args { a: b.cols.to_u32(), b: b.rows.to_u32() }, b.patches, 1, 128)
+}
+
+// Every patch looks at all others, so the keys of all have to be there before
+// the first one goes on.
+priv fn see_layer(e: GpuObject, k: VisionKernels, b: Sight, s: VisionShape, w: VisionWeights, v: VisionLayer) needs { Metal } {
+    let row = s.width*2
+    let first: u64 = 0
+    while first < b.patches {
+        let n = std.num.min(SEE_BATCH, b.patches-first)
+        see_norm(e, k, b, s, v.attention_norm, first, n)
+        gpu_then(e)
+        see_product(e, k, w.k, b.normal, b.turning, n, 0, 0, v.k_bias)
+        see_product(e, k, w.v, b.normal, b.values, n, first*row, HALF, v.v_bias)
+        gpu_then(e)
+        see_turn(e, k.keys, b, s, b.keys, first*row, first, n)
+        gpu_then(e)
+        first += n
+    }
+    first = 0
+    while first < b.patches {
+        let n = std.num.min(SEE_BATCH, b.patches-first)
+        see_norm(e, k, b, s, v.attention_norm, first, n)
+        gpu_then(e)
+        see_product(e, k, w.q, b.normal, b.turning, n, 0, 0, v.q_bias)
+        gpu_then(e)
+        see_turn(e, k.queries, b, s, b.queries, 0, first, n)
+        gpu_then(e)
+        Metal.bind(e, b.queries, 0, 0)
+        Metal.bind(e, b.keys, 0, 1)
+        Metal.bind(e, b.values, 0, 2)
+        Metal.bind(e, b.seen, 0, 6)
+        dispatch(e, k.attend, Args { b: n.to_u32(), d: b.patches.to_u32() }, (n+31)/32, s.heads, 128)
+        gpu_then(e)
+        see_product(e, k, w.out, b.seen, b.state, n, first*s.width*4, ADD, v.out_bias)
+        gpu_then(e)
+        see_norm(e, k, b, s, v.mlp_norm, first, n)
+        gpu_then(e)
+        see_product(e, k, w.up, b.normal, b.wide, n, 0, 0, v.up_bias)
+        gpu_then(e)
+        see_activate(e, k, b.wide, n*w.up.rows, false)
+        gpu_then(e)
+        see_product(e, k, w.down, b.wide, b.state, n, first*s.width*4, ADD, v.down_bias)
+        gpu_then(e)
+        first += n
+    }
+}
+
+// Four patches become one token of the text model.
+priv fn see_tokens(e: GpuObject, g: GpuVision, b: Sight, s: VisionShape, join: GpuMatrix, last: GpuMatrix, out: GpuObject) needs { Metal } {
+    let first: u64 = 0
+    while first < b.patches {
+        let n = std.num.min(SEE_BATCH, b.patches-first)
+        see_norm(e, g.kernel, b, s, g.norm, first, n)
+        gpu_then(e)
+        see_product(e, g.kernel, join, b.normal, b.wide, n/4, 0, 0, g.join_bias)
+        gpu_then(e)
+        see_activate(e, g.kernel, b.wide, n*s.width, true)
+        gpu_then(e)
+        see_product(e, g.kernel, last, b.wide, out, n/4, first/4*s.out*4, 0, g.token_bias)
+        gpu_then(e)
+        first += n
+    }
+}
+
+/// Turn the pixels of a picture, four bytes each, into a row of floats for each
+/// of its tokens. Two layers' weights take turns in memory: while the GPU works
+/// on one layer, the next one comes from the file.
+priv fn see_picture(queue: GpuObject, v: Vision, g: GpuVision, pixels: [u8], rows: u64, cols: u64, mut timing: GpuTiming) -> GpuObject
+    needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let s = v.shape
+    let d = g.device
+    let begun = std.perf.now_ns()
+    let out = gpu_buffer(d, rows*cols*s.out)?
+    with_line(.None, { line =>
+        line.side_by_side = true
+        let b = sight(d, s, rows, cols)?
+        see_patches(line_encoder(mut line, queue)?, g, b, s, gpu_upload(d, pixels)?)
+        line_send(mut line, 0)
+        let turns = [gpu_buffer(d, layer_bytes(v)/4)?, gpu_buffer(d, layer_bytes(v)/4)?]
+        for i in 0..s.layers {
+            line_wait(mut line, mut timing, 1)?
+            let w = vision_weights(v, i, turns[i%2])?
+            see_layer(line_encoder(mut line, queue)?, g.kernel, b, s, w, g.layers[i])
+            line_send(mut line, i+1)
+        }
+        let wide = 4*s.width
+        let pieces: Vec<Piece> = []
+        let memory = gpu_buffer(d, (wide+s.out)*wide*weight_bytes(v)/4)?
+        let join = vision_matrix(v, "merger.linear_fc1.weight", wide, wide, memory, 0, mut pieces)?
+        let last = vision_matrix(v, "merger.linear_fc2.weight", s.out, wide, memory, wide*wide*weight_bytes(v), mut pieces)?
+        Reader.copy(v.file, pieces)?
+        see_tokens(line_encoder(mut line, queue)?, g, b, s, join, last, out)
+        line_send(mut line, 0)
+        line_wait(mut line, mut timing)?
+    })?
+    timing.wall_ns += std.perf.now_ns()-begun
+    out
+}

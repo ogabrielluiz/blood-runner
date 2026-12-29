@@ -18,6 +18,9 @@ priv enum Shape {
     // The fields come in this order. Those before needed cannot all be left
     // out: it is one more than the last field that has to be there.
     Object { fields: Vec<Field>, rest: u64, said: bool, needed: u64 }
+    // A call of a tool: how it starts with each name, in the order of their
+    // bytes, the arguments of these tools, and whether they stand between tags.
+    Calls { heads: Vec<str>, inner: Vec<u64>, tags: bool }
 }
 
 priv struct Field {
@@ -82,6 +85,12 @@ priv struct SchemaBuilder {
     priv known: Map<str, u64> = Map.new()
     priv both: Map<Vec<u64>, u64> = Map.new()
     priv work: u64 = 0
+    // Whether rules that the guide cannot promise are left out.
+    priv lenient: bool = false
+}
+
+priv fn unsupported(b: SchemaBuilder, message: str) fails { Problem } {
+    if !b.lenient { fail Problem { message: message.clone() } }
 }
 
 priv fn schema_builder() -> SchemaBuilder {
@@ -118,7 +127,7 @@ priv fn shape_weight(shape: Shape) -> u64 {
     match shape {
         .Union { choices } => choices.len()
         .Both { parts } => parts.len()
-        .Words { texts } => {
+        .Words { texts } | .Calls { heads: texts, .. } => {
             let weight: u64 = 0
             for text in texts { weight += 1+text.len()/32 }
             weight
@@ -139,6 +148,7 @@ priv fn shape_weight(shape: Shape) -> u64 {
 priv fn read_schema(schema: std.json.Cursor) -> Schema fails { Problem, std.json.Bad } {
     let b = schema_builder()
     let root = read_shape(schema.raw()?, schema, "#", mut b, 0)?
+    mix_shapes(mut b, 0)?
     finish_schema(move b, root)?
 }
 
@@ -194,7 +204,7 @@ priv fn read_rules(at: std.json.Cursor, path: str, mut b: SchemaBuilder) -> Vec<
     while left.next_field()? is .Some(entry) {
         let name = entry.key_str()?
         let missing = entry.value.kind()? is .Null && name != "const"
-        if !missing && listed(REFUSED, name) { fail Problem { message: "the schema uses '$name' at $path, which is not supported" } }
+        if !missing && listed(REFUSED, name) { unsupported(b, "the schema uses '$name' at $path, which is not supported")? }
         if !listed(ENFORCED, name) { continue }
         if met.contains(name) { fail Problem { message: "the schema has '$name' twice at $path" } }
         met.push(name.clone())
@@ -210,11 +220,15 @@ priv fn read_shapes(source: [u8], list: std.json.Cursor, path: str, mut b: Schem
     move shapes
 }
 
+// Whether a reference leads to a place in the schema itself.
+priv fn stays_inside(target: str, b: SchemaBuilder) -> bool fails { Problem } {
+    if target == "#" || target.starts_with("#/") { return true }
+    unsupported(b, "the schema refers to '$target', and only references like '#/$$defs/name' are supported")?
+    false
+}
+
 // The schema that a reference leads to. The search can go through the whole text.
 priv fn find_target(source: [u8], target: str) -> std.json.Cursor fails { Problem, std.json.Bad } {
-    if target != "#" && !target.starts_with("#/") {
-        fail Problem { message: "the schema refers to '$target', and only references like '#/$$defs/name' are supported" }
-    }
     let names: Vec<str> = []
     for step in target.split("/") {
         // Some tools write a name as in a web address, with %20 for a space.
@@ -238,6 +252,7 @@ priv fn find_target(source: [u8], target: str) -> std.json.Cursor fails { Proble
 priv fn read_reference(source: [u8], target: str, mut b: SchemaBuilder, depth: u64) -> u64 fails { Problem, std.json.Bad } {
     if b.known.lookup(target) is .Some(known) { return known }
     charge_work(mut b, 0, source.len())?
+    if !stays_inside(target, b)? { return ANYTHING }
     let found = find_target(source, target)?
     let place = add_shape(mut b, .Union { choices: [] })?
     b.known.insert(target.clone(), place)
@@ -284,7 +299,7 @@ priv fn read_types(source: [u8], at: std.json.Cursor, rules: Vec<str>, path: str
         let shape = match t {
             "null" => Shape.Words { texts: ["null"] }
             "boolean" => Shape.Words { texts: ["false", "true"] }
-            "integer" | "number" => read_number(at, t == "integer", path)?
+            "integer" | "number" => read_number(at, t == "integer", path, b)?
             "string" => read_text(at, path, mut b)?
             "array" => read_list(source, at, path, mut b, depth)?
             _ => read_object(source, at, path, mut b, depth)?
@@ -319,7 +334,7 @@ priv fn read_constant(value: std.json.Cursor, mut b: SchemaBuilder) -> u64 fails
 }
 
 priv fn read_list(source: [u8], at: std.json.Cursor, path: str, mut b: SchemaBuilder, depth: u64) -> Shape fails { Problem, std.json.Bad } {
-    if at.bool_or("uniqueItems", false)? { fail Problem { message: "the schema uses 'uniqueItems' at $path, which is not supported" } }
+    if at.bool_or("uniqueItems", false)? { unsupported(b, "the schema uses 'uniqueItems' at $path, which is not supported")? }
     let least = at.u64_or("minItems", 0)?
     let first: Vec<u64> = []
     let after = at.opt_field("items")?
@@ -374,12 +389,14 @@ priv fn read_names(source: [u8], names: std.json.Cursor, path: str, mut b: Schem
     let rules = read_rules(at, "$path/propertyNames", mut b)?
     if rules.len() == 1 && rules[0] == "$$ref" {
         charge_work(mut b, 0, source.len())?
-        at = find_target(source, at.field("$$ref")?.as_str()?)?
+        let target = at.field("$$ref")?.as_str()?
+        if !stays_inside(target, b)? { return ANYTHING }
+        at = find_target(source, target)?
         rules = read_rules(at, "$path/propertyNames", mut b)?
     }
     for rule in rules {
         if rule == "enum" || (rule == "type" && at.field(rule)?.as_str()? == "string") { continue }
-        fail Problem { message: "the schema uses '$rule' for property names at $path, which is not supported" }
+        unsupported(b, "the schema uses '$rule' for property names at $path, which is not supported")?
     }
     if !rules.contains("enum") { return ANYTHING }
     let fields: Vec<Field> = []
@@ -441,7 +458,7 @@ priv fn mix(mut b: SchemaBuilder, x: Shape, y: Shape) -> Shape fails { Problem }
             .Text { least: std.num.max(least, more), most: std.num.min(most, less), patterns: move all }
         }
         (.Number { step, limits }, .Number { step: also, limits: others }) => {
-            let each = common_step(step, also)?
+            let each = common_step(step, also, b)?
             let either = if limits.is_some() { limits } else { others }
             let .Some(a) = either else { return .Number { step: each, limits: .None } }
             let c = others ?? a
@@ -501,15 +518,26 @@ priv fn word_fits(mut b: SchemaBuilder, text: str, shape: Shape) -> bool fails {
     }
 }
 
-// Work out the mixes, drop what has no value that ends, and give every union
-// its choices directly. After this a value can always go on or end, except for
-// strings whose rules do not go together. Nobody checks that here.
+// Work out the mixes from a place on. New ones can come up on the way.
+priv fn mix_shapes(mut b: SchemaBuilder, from: u64) fails { Problem } {
+    let mixes: Vec<(u64, Shape)> = []
+    let i = from
+    while i < b.shapes.len() {
+        let parts: Vec<u64> = if b.shapes[i] is .Both { parts } { parts.clone() } else { [] }
+        if !parts.is_empty() { mixes.push((i, mix_parts(mut b, parts)?)) }
+        i += 1
+    }
+    for mix in mixes { b.shapes[mix.0] = mix.1.clone() }
+}
+
+// Drop what has no value that ends, and give every union its choices directly.
+// The mixes are worked out by now. After this a value can always go on or end,
+// except for strings whose rules do not go together. Nobody checks that here.
 priv fn finish_schema(move b: SchemaBuilder, root: u64) -> Schema fails { Problem } {
     let mixed: Vec<Shape> = []
-    while mixed.len() < b.shapes.len() {
-        charge_work(mut b, shape_weight(b.shapes[mixed.len()]), 0)?
-        let shape = b.shapes[mixed.len()].clone()
-        mixed.push(if shape is .Both { parts } { mix_parts(mut b, parts)? } else { shape })
+    for i in 0..b.shapes.len() {
+        charge_work(mut b, shape_weight(b.shapes[i]), 0)?
+        mixed.push(b.shapes[i].clone())
     }
     let ends: Vec<bool> = Vec.filled(mixed.len(), false)
     let changed = true
@@ -521,7 +549,13 @@ priv fn finish_schema(move b: SchemaBuilder, root: u64) -> Schema fails { Proble
             changed = true
         }
     }
-    if !ends[root] { fail Problem { message: "no value fits the schema" } }
+    if !ends[root] {
+        let tool = ""
+        if mixed[root] is .Calls { heads, inner, tags } {
+            if std.Vec.find_index(inner, { i => !ends[i] }) is .Some(i) { tool = "the tool '${called_name(heads[i], tags)}': " }
+        }
+        fail Problem { message: "${tool}no value fits the schema" }
+    }
     for i in 0..mixed.len() {
         let shape = finished_shape(mut b, mixed, i, ends)?
         charge_work(mut b, shape_weight(shape), 0)?
@@ -546,6 +580,10 @@ priv fn shape_ends(shape: Shape, ends: Vec<bool>) -> bool {
         }
         .Object { fields, .. } => {
             for f in fields { if f.needed && !ends[f.shape] { return false } }
+            true
+        }
+        .Calls { inner, .. } => {
+            for i in inner { if !ends[i] { return false } }
             true
         }
     }

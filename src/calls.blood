@@ -1,0 +1,383 @@
+namespace brunner
+
+// The text of a call. Older models write it as JSON, newer ones with tags:
+//
+//   {"name": "weather", "arguments": {"city": "Rome", "days": 3}}
+//
+//   <function=weather>
+//   <parameter=city>
+//   Rome
+//   </parameter>
+//   <parameter=days>
+//   3
+//   </parameter>
+//   </function>
+//
+// Between tags, a text has no quotes and no escapes. All other values are JSON.
+
+priv const PARAMETER: str = "<parameter="
+priv const CLOSING_TAG: str = "\n</parameter>\n"
+// Without its last line break, this ends a text for sure.
+priv const CLOSED: u64 = 13
+
+// What comes before the name of a tool, after it, and after its arguments.
+priv struct CallWords {
+    priv open: str
+    priv named: str
+    priv tail: str
+}
+
+priv fn call_words(tags: bool) -> CallWords {
+    if tags { CallWords { open: "\n<function=", named: ">\n", tail: "</function>\n" } }
+    else { CallWords { open: "\n{\"name\": \"", named: "\", \"arguments\": ", tail: "}\n" } }
+}
+
+// The name of the tool at this place is there.
+priv fn open_call(s: Schema, mut g: Guide, r: Reading, index: u64) {
+    let .Calls { inner, tags, .. } = s.shapes[r.shape] else { return }
+    if tags { start_tags(s, mut g, inner[index]) } else { keep(mut g, moved(r, .Framed { index })) }
+}
+
+// From here to the end of the call, each shape that the arguments can have is
+// read on its own. So the readings that are left tell which one they have.
+priv fn start_tags(s: Schema, mut g: Guide, shape: u64) {
+    match s.shapes[shape] {
+        .Union { choices } => { for choice in choices { start_tags(s, mut g, choice) } }
+        .Object { .. } => await_tag(mut g, Reading { shape, parent: .None, start: g.said.len(), place: .Start })
+        _ => {}
+    }
+}
+
+priv fn await_tag(mut g: Guide, r: Reading) { keep(mut g, moved(r, .Tag { start: g.said.len() })) }
+
+// Whether some bytes are the tag of a parameter with this name, or its start.
+priv fn begins_tag(name: [u8], tag: [u8]) -> bool {
+    let from = PARAMETER.len()
+    if tag.len() <= from { return std.bytes.starts_with(PARAMETER, tag) }
+    if !std.bytes.starts_with(tag, PARAMETER) { return false }
+    let after = tag[from..tag.len()]
+    let n = std.num.min(after.len(), name.len())
+    std.bytes.eq(after[0..n], name[0..n]) && std.bytes.starts_with(">\n", after[n..after.len()])
+}
+
+priv fn is_given(g: Guide, r: Reading, name: [u8]) -> bool {
+    for start in r.given {
+        let end = start+PARAMETER.len()+name.len()+2
+        if end <= g.said.len() && begins_tag(name, g.said.view_of()[start..end]) { return true }
+    }
+    false
+}
+
+priv fn read_tag(s: Schema, mut g: Guide, r: Reading, start: u64) {
+    let .Object { fields, rest, .. } = s.shapes[r.shape] else { return }
+    let size = g.said.len()-start
+    let last = call_words(true).tail
+    // The call can end if all parameters are there that have to be.
+    let goes_on = std.bytes.starts_with(last, g.said.view_of()[start..g.said.len()])
+    for f in fields { if goes_on && f.needed && !is_given(g, r, f.name) { goes_on = false } }
+    if goes_on && size == last.len() { keep(mut g, moved(r, .End)); return }
+    if rest != NOTHING && size < PARAMETER.len() && begins_tag([], g.said.view_of()[start..g.said.len()]) { goes_on = true }
+    for i in 0..fields.len() {
+        let name = std.bytes.of_str(fields[i].name)
+        if fields[i].shape == NOTHING || !begins_tag(name, g.said.view_of()[start..g.said.len()]) || is_given(g, r, name) { continue }
+        if size == PARAMETER.len()+name.len()+2 { open_value(mut g, r, start, i); return }
+        goes_on = true
+    }
+    if goes_on { keep(mut g, moved(r, .Tag { start })) }
+    if rest != NOTHING && size == PARAMETER.len() && begins_tag([], g.said.view_of()[start..g.said.len()]) {
+        keep(mut g, moved(r, .OtherTag { letters: Letters { start: g.said.len()-1 } }))
+    }
+}
+
+priv fn read_other_tag(s: Schema, mut g: Guide, r: Reading, letters: Letters, b: u8) {
+    let .Object { fields, .. } = s.shapes[r.shape] else { return }
+    let l = letters
+    if l.count > 0 && g.said[g.said.len()-2] == '>' {
+        if b == '\n' { open_value(mut g, r, l.start+1-PARAMETER.len(), fields.len()) }
+        return
+    }
+    if b == '>' {
+        let name = g.said.slice(l.start+1, g.said.len()-1)
+        if name.is_empty() || !(l.letter is .Whole) || field_named(fields, name).is_some() || is_given(g, r, name) { return }
+    } else if b < ' ' || b == '<' || !read_plain_letter(mut l, b) { return }
+    keep(mut g, moved(r, .OtherTag { letters: l }))
+}
+
+priv fn open_value(mut g: Guide, r: Reading, start: u64, index: u64) {
+    let next = moved(r, .Framed { index })
+    next.given.push(start)
+    keep(mut g, move next)
+}
+
+priv fn start_framed(s: Schema, mut g: Guide, r: Reading, index: u64, b: u8) {
+    match s.shapes[r.shape] {
+        .Calls { inner, .. } => start_inner(s, mut g, r, inner[index], b)
+        .Object { fields, rest, .. } => {
+            let shape = if index < fields.len() { fields[index].shape } else { rest }
+            g.parents.push(r.clone())
+            let parent = g.parents.len()-1
+            // A quote belongs to a text here.
+            if b != '"' { start_value(s, mut g, shape, .Some(parent), b) }
+            start_plain(s, mut g, shape, parent, b)
+        }
+        _ => {}
+    }
+}
+
+// The line break of the opening tag can be the first byte of the closing tag as
+// well. The text between them is empty then.
+priv fn start_plain(s: Schema, mut g: Guide, shape: u64, parent: u64, b: u8) {
+    match s.shapes[shape] {
+        .Union { choices } => { for choice in choices { start_plain(s, mut g, choice, parent, b) } }
+        .Text { .. } | .Words { .. } => {
+            let start = g.said.len()-2
+            read_plain(s, mut g, Reading { shape, parent: .Some(parent), start, place: .Start }, Letters { start }, 1, b)
+        }
+        _ => {}
+    }
+}
+
+// A text ends with the first closing tag. As long as it could not end where such
+// a tag seems to start, the tag gets no further than its first bytes. Without
+// this, a model that wants to end a text too early would leave them in it.
+priv fn read_plain(s: Schema, mut g: Guide, r: Reading, letters: Letters, seen: u64, b: u8) {
+    let l = letters
+    if !read_plain_letter(mut l, b) { return }
+    // The scanners of patterns have a use of their own for the first two bytes.
+    if b < 2 && s.shapes[r.shape] is .Text { patterns, .. } && !patterns.is_empty() { return }
+    let closing = if CLOSING_TAG.byte(seen) == b { seen+1 } else if b == '\n' { 1 } else { 0 }
+    let from = l.start+1
+    let to = std.num.max(from, g.said.len()-closing)
+    let (least, most) = if s.shapes[r.shape] is .Text { least, most, .. } { (least, most) } else { (0u64, std.u64.MAX) }
+    let count = if l.count > closing { l.count-closing } else { 0 }
+    let ends = closing > 0 && count >= least && count <= most && plain_fits(s, r.shape, g.said.view_of()[from..to], true)
+    if closing == CLOSED {
+        if ends { if r.parent is .Some(i) { keep(mut g, moved(g.parents[i], .Tail { at: CLOSED })) } }
+        return
+    }
+    let whole = l.letter is .Whole
+    let size = l.count+if whole { 0 } else { 1 }
+    // A pattern has to wait for a whole character, but a list of texts does not.
+    let clear = whole || s.shapes[r.shape] is .Words { .. }
+    let goes_on = closing < 3 && size <= most && (!clear || plain_fits(s, r.shape, g.said.view_of()[from..g.said.len()], size == most))
+    if ends || goes_on { keep(mut g, moved(r, .Plain { letters: l, seen: closing })) }
+}
+
+priv fn read_plain_letter(mut l: Letters, b: u8) -> bool {
+    if l.letter is .Whole && b < 0x80 { l.count += 1; return true }
+    read_letter(mut l, b)
+}
+
+// Whether a text without quotes fits a shape. One that is not whole yet fits if
+// it can be the start of a text that does.
+priv fn plain_fits(s: Schema, shape: u64, text: [u8], whole: bool) -> bool {
+    match s.shapes[shape] {
+        .Words { texts } => {
+            let json = std.bytes.Bytes.new()
+            json.push_byte('"')
+            push_escaped(mut json, text)
+            if whole { json.push_byte('"') }
+            let from: u64 = 0
+            let to = texts.len()
+            while from < to {
+                let middle = (from+to)/2
+                if std.bytes.cmp(std.bytes.of_str(texts[middle]), json) is .Less { from = middle+1 } else { to = middle }
+            }
+            from < texts.len() && std.bytes.starts_with(texts[from], json) && (!whole || texts[from].len() == json.len())
+        }
+        .Text { patterns, .. } => patterns.is_empty() || patterns_fit(s.patterns, patterns, std.text.from_utf8_lossy(text), whole)
+        _ => false
+    }
+}
+
+// Bytes of a text as JSON has them between quotes.
+priv fn push_escaped(mut out: std.bytes.Bytes, text: [u8]) {
+    for b in text {
+        if b < ' ' || b == '"' || b == '\\' {
+            let one = std.json.encode(std.text.from_utf8_lossy([b]))
+            out.push_str(one[1..one.len()-1])
+        } else { out.push_byte(b) }
+    }
+}
+
+priv fn read_tail(s: Schema, mut g: Guide, r: Reading, at: u64, b: u8) {
+    let call = s.shapes[r.shape] is .Calls { .. }
+    let tail = if call { call_words(false).tail } else { CLOSING_TAG }
+    if tail.byte(at) != b { return }
+    if at+1 < tail.len() { keep(mut g, moved(r, .Tail { at: at+1 })) }
+    else if call { keep(mut g, moved(r, .End)) }
+    else { await_tag(mut g, r) }
+}
+
+/// A call that a reply makes.
+priv struct Call {
+    priv id: str
+    priv name: str = ""
+    // This holds its text so far.
+    priv guide: Guide
+    // The shape of its arguments once this is certain, and how much of its text
+    // they have.
+    priv shape: Option<u64> = .None
+    priv read: u64 = 0
+    priv arguments: std.bytes.Bytes
+    // What stands between the present tags.
+    priv value: Option<TagValue> = .None
+    // How much the caller knows of it.
+    priv told: bool = false
+    priv sent: u64 = 0
+}
+
+@derive(Copy)
+priv enum TagValue {
+    Text
+    Json
+    // This depends on the value: it is JSON if it fits the shape that way.
+    Either { shape: u64 }
+}
+
+priv fn new_call(s: Schema, id: str) -> Call { Call { id: id.clone(), guide: guide(s.root), arguments: std.bytes.Bytes.new() } }
+
+/// Go on with a token that fits, and bring the arguments up to date.
+priv fn call_take(s: Schema, mut c: Call, piece: [u8]) fails { Problem } {
+    guide_take(s, mut c.guide, piece)?
+    let .Calls { heads, tags, .. } = s.shapes[s.root] else { return }
+    if c.name.is_empty() {
+        let .Some(i) = std.Vec.find_index(heads, { head => std.bytes.starts_with(c.guide.said, head) }) else { return }
+        c.name = called_name(heads[i], tags)
+        c.read = heads[i].len()
+    }
+    write_arguments(s, mut c, guide_done(c.guide))
+}
+
+/// Bring the arguments up to date. With tags, any parameter can tell which of
+/// several shapes they have, and what the others are depends on that: 5 is a
+/// number in one shape and a text in another. So nothing is certain until one
+/// shape is left. When the call or the reply ends, the first one counts.
+priv fn write_arguments(s: Schema, mut c: Call, ended: bool) {
+    let .Calls { tags, .. } = s.shapes[s.root] else { return }
+    if c.name.is_empty() { return }
+    if tags {
+        if c.shape.is_none() { c.shape = shape_left(c.guide, ended) }
+        while read_part(s, mut c) {}
+        return
+    }
+    // The bytes that end the call are no part of them.
+    let tail: u64 = 0
+    for r in c.guide.open { tail = match r.place { .Tail { at } => at, .End => call_words(tags).tail.len(), _ => 0 } }
+    let to = c.guide.said.len()-tail
+    c.arguments.push_bytes(c.guide.said.view_of()[c.read..to])
+    c.read = to
+}
+
+// The shape of the arguments in all readings of a call, or in the first one.
+priv fn shape_left(g: Guide, first: bool) -> Option<u64> {
+    let left: Option<u64> = .None
+    for r in g.open {
+        let (shape, parent) = (r.shape, r.parent)
+        while parent is .Some(i) { shape = g.parents[i].shape; parent = g.parents[i].parent }
+        if left is .Some(other) { if shape != other { return .None } }
+        left = .Some(shape)
+        if first { return left }
+    }
+    left
+}
+
+// How far the arguments go in whole characters. A reply can end within one.
+priv fn arguments_end(c: Call) -> u64 { std.bytes.utf8_safe_prefix_len(c.arguments, c.arguments.len()) }
+
+priv fn call_news(mut c: Call, index: u64, mut news: Vec<Output>) {
+    if !c.told && !c.name.is_empty() {
+        news.push(.Call { index, id: c.id.clone(), name: c.name.clone() })
+        c.told = true
+    }
+    let end = arguments_end(c)
+    if end > c.sent {
+        news.push(.Arguments { index, text: std.text.from_utf8_lossy(c.arguments.view_of()[c.sent..end]) })
+        c.sent = end
+    }
+}
+
+// Turn the next tag, or what is certain of a value, into JSON. Whether more can
+// follow at once.
+priv fn read_part(s: Schema, mut c: Call) -> bool {
+    let .Some(shape) = c.shape else { return false }
+    let said = c.guide.said.view_of()
+    let .Some(value) = c.value else {
+        let end = std.bytes.find_byte(said, c.read, said.len(), '\n')
+        if end == said.len() { return false }
+        let tag = said[c.read..end]
+        c.read = end+1
+        c.arguments.push_str(if c.arguments.is_empty() { "{" } else if std.bytes.starts_with(tag, PARAMETER) { ", " } else { "" })
+        if !std.bytes.starts_with(tag, PARAMETER) { c.arguments.push_byte('}'); return false }
+        let name = tag[PARAMETER.len()..tag.len()-1]
+        c.arguments.push_byte('"')
+        push_escaped(mut c.arguments, name)
+        c.arguments.push_str("\": ")
+        let kind = value_kind(s, shape, name)
+        if kind is .Text { c.arguments.push_byte('"') }
+        c.value = .Some(kind)
+        return true
+    }
+    // The closing tag can share the line break of the opening one.
+    let end = std.bytes.find(said, c.read-1, said.len(), CLOSING_TAG)
+    let whole = end < said.len()
+    let to = std.num.max(c.read, if whole { end } else { certain_end(said) })
+    let text = said[c.read..to]
+    match value {
+        .Text => push_escaped(mut c.arguments, text)
+        .Json => c.arguments.push_bytes(text)
+        .Either { shape } => {
+            if !whole { return false }
+            if is_json(s, shape, text) { c.arguments.push_bytes(text) } else {
+                c.arguments.push_byte('"')
+                push_escaped(mut c.arguments, text)
+                c.arguments.push_byte('"')
+            }
+        }
+    }
+    c.read = to
+    if !whole { return false }
+    if value is .Text { c.arguments.push_byte('"') }
+    c.read = end+CLOSING_TAG.len()
+    c.value = .None
+    true
+}
+
+// How much of a text between tags is certain. The rest can be the start of its
+// closing tag.
+priv fn certain_end(said: [u8]) -> u64 {
+    for n in 1..CLOSING_TAG.len() { if std.bytes.ends_with(said, CLOSING_TAG[0..n]) { return said.len()-n } }
+    said.len()
+}
+
+priv fn value_kind(s: Schema, arguments: u64, name: [u8]) -> TagValue {
+    let .Object { fields, rest, .. } = s.shapes[arguments] else { return .Json }
+    let shape = if field_named(fields, name) is .Some(i) { fields[i].shape } else { rest }
+    if !holds_text(s, shape) { .Json } else if holds_other(s, shape) { .Either { shape } } else { .Text }
+}
+
+priv fn holds_text(s: Schema, shape: u64) -> bool {
+    match s.shapes[shape] {
+        .Union { choices } => std.Vec.find_index(choices, { choice => holds_text(s, choice) }).is_some()
+        .Words { texts } => std.Vec.find_index(texts, { text => text.starts_with("\"") }).is_some()
+        .Text { .. } => true
+        _ => false
+    }
+}
+
+priv fn holds_other(s: Schema, shape: u64) -> bool {
+    match s.shapes[shape] {
+        .Union { choices } => std.Vec.find_index(choices, { choice => holds_other(s, choice) }).is_some()
+        .Words { texts } => std.Vec.find_index(texts, { text => !text.starts_with("\"") }).is_some()
+        .Text { .. } => false
+        _ => true
+    }
+}
+
+// Whether a text is JSON that fits a shape, other than one more text.
+priv fn is_json(s: Schema, shape: u64, text: [u8]) -> bool {
+    if text.is_empty() || text[0] == '"' { return false }
+    let g = guide(shape)
+    guide_take(s, mut g, text) catch { Problem { .. } => { return false } }
+    guide_done(g)
+}

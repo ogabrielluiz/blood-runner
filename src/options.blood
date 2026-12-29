@@ -16,7 +16,8 @@ Blood Runner • Local Qwen inference
   --tokenize         Print token IDs for the unformatted text
   --tokenize-chat    Print the full token IDs for a first user turn
   --batch            Run independent prompts from stdin, one JSON reply per line
-  --chat             Keep a conversation in memory. Use /reset or /exit on their own lines
+  --chat             Keep a conversation in memory. A line is a message, except for
+                     /image FILE, /reset and /exit
   --serve PORT       Serve /v1/chat/completions on 127.0.0.1 (0 picks a free port)
   --alias NAMES      Model names for --serve to answer to, separated by commas
                      (default blood-runner)
@@ -24,6 +25,13 @@ Blood Runner • Local Qwen inference
   --system TEXT      Override the system message
   --raw              Plain continuation, no chat formatting
   --schema FILE      Keep every reply to the JSON schema in this file
+  --stop TEXT        End a reply before this text. Can be given several times
+  --image FILE       Show the model a picture with the first message, or with each
+                     one of --batch. Can be given several times
+  --image-tokens N   Most tokens for a picture, 64 to 4096. Defaults to a quarter of
+                     the context
+  --mmproj FILE      The picture encoder of Qwen4. Defaults to mmproj-F16.gguf in the
+                     folder of the model
   -n, --max-tokens N Maximum sampled tokens per turn. Defaults to 128, or with
                      --serve or --schema to the rest of the context
   --ctx N            Total session capacity in tokens (default 2048)
@@ -63,6 +71,14 @@ priv struct Options {
     priv help: bool = false
     priv schema_file: Option<str> = .None
     priv schema: Option<Schema> = .None
+    priv calls: Option<CallRules> = .None
+    priv stop: Vec<str> = []
+    // The files of pictures for the first message.
+    priv images: Vec<str> = []
+    priv image_tokens: Option<u64> = .None
+    priv mmproj: Option<str> = .None
+    // Why the model cannot see pictures, or nothing if it can.
+    priv blind: str = "this model reads only texts"
     priv limit: u64 = 128
     priv capacity: u64 = 2048
     priv resident: Option<u64> = .None
@@ -111,7 +127,7 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
             "--no-draft" => { opts.draft = false }
             "--stats" => { opts.stats = true }
             "--json" => { opts.json = true }
-            "--model" | "--serve" | "--alias" | "--schema" | "--resident-layers" | "--system" | "--temperature" | "--ctx" | "--max-tokens" | "-n" | "--top-k" | "--seed" => {
+            "--model" | "--serve" | "--alias" | "--schema" | "--stop" | "--image" | "--image-tokens" | "--mmproj" | "--resident-layers" | "--system" | "--temperature" | "--ctx" | "--max-tokens" | "-n" | "--top-k" | "--seed" => {
                 if i == args.len() { fail Problem { message: "$flag requires a value" } }
                 let arg = args[i]
                 i += 1
@@ -132,6 +148,25 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
                     "--schema" => {
                         if arg.is_empty() { fail Problem { message: "--schema expects a file" } }
                         opts.schema_file = .Some(arg.clone())
+                    }
+                    "--stop" => {
+                        if arg.is_empty() { fail Problem { message: "--stop expects a text" } }
+                        opts.stop.push(arg.clone())
+                    }
+                    "--image" => {
+                        if arg.is_empty() { fail Problem { message: "--image expects a file" } }
+                        opts.images.push(arg.clone())
+                    }
+                    "--image-tokens" => {
+                        let most = number(flag, arg)?
+                        if most < LEAST_PICTURE || most > MOST_PICTURE {
+                            fail Problem { message: "--image-tokens must be between $LEAST_PICTURE and $MOST_PICTURE" }
+                        }
+                        opts.image_tokens = .Some(most)
+                    }
+                    "--mmproj" => {
+                        if arg.is_empty() { fail Problem { message: "--mmproj expects a file" } }
+                        opts.mmproj = .Some(arg.clone())
                     }
                     "--model" => { opts.dir = arg.clone() }
                     "--system" => { opts.system = .Some(arg.clone()) }
@@ -169,8 +204,11 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
     if opts.batch && (opts.list || opts.stdin || opts.chat || opts.port.is_some() || opts.tokenize.is_some() || opts.inspect || seen_prompt) {
         fail Problem { message: "--batch takes independent prompts on stdin" }
     }
-    if formatted && (opts.list || opts.port.is_some() || opts.tokenize.is_some() || opts.inspect) {
-        fail Problem { message: "--schema is for replies on the command line. With --serve, requests bring their own" }
+    let pictures = !opts.images.is_empty()
+    for flag in [("--schema", formatted), ("--stop", !opts.stop.is_empty()), ("--image", pictures)] {
+        if flag.1 && (opts.list || opts.port.is_some() || opts.tokenize.is_some() || opts.inspect) {
+            fail Problem { message: "${flag.0} is for replies on the command line. With --serve, requests bring their own" }
+        }
     }
     if renamed && opts.port.is_none() { fail Problem { message: "--alias is for --serve" } }
     if opts.list {
@@ -193,6 +231,7 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
     if opts.system.is_some() && (opts.raw || opts.tokenize is .Some(.Plain) || opts.inspect) {
         fail Problem { message: "--system requires chat formatting" }
     }
+    if opts.raw && pictures { fail Problem { message: "--image requires chat formatting" } }
     if opts.stdin && seen_prompt { fail Problem { message: "choose --stdin or a prompt argument" } }
     if !seen_prompt && !opts.stdin && !opts.batch && !opts.chat && !opts.inspect && !opts.port.is_some() {
         fail Problem { message: "provide a prompt, --stdin, --chat or --serve" }

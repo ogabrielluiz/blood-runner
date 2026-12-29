@@ -142,13 +142,15 @@ priv fn matrix_shape(j: std.json.Cursor, name: str, auxiliary: bool) -> (u64, u6
 }
 
 /// Validate all descriptors before allocating model buffers. Offsets in a
-/// safetensors file start at the end of the padded JSON header.
-priv fn index_weights(data: [u8], hybrid: bool = false) -> Index fails { Problem, std.json.Bad } {
+/// safetensors file start at the end of the padded JSON header. The data can be
+/// the whole file or only its header, with the size of the file.
+priv fn index_weights(data: [u8], hybrid: bool = false, file_size: Option<u64> = .None) -> Index fails { Problem, std.json.Bad } {
     if data.len() < 8 { fail Problem { message: "truncated safetensors file" } }
     let size = std.bytes.load_u64_le(data, 0)
     if size < 2 || size > 16777216 || size > data.len() - 8 {
         fail Problem { message: "invalid safetensors header length" }
     }
+    let whole = file_size ?? data.len()
     let base = 8 + size
     let header = std.json.Cursor.new(data[8..base])
     let tensors: Map<str, Tensor> = Map.new()
@@ -174,7 +176,7 @@ priv fn index_weights(data: [u8], hybrid: bool = false) -> Index fails { Problem
         let bounds = byte_range(spec.field("data_offsets")?)?
         let stride: u64 = if format is .F32 { 4 } else { 2 }
         if shape.0 == 0 || shape.0 > 524288 || shape.1 > 524288 ||
-            bounds.0 >= bounds.1 || bounds.1 > data.len() - base ||
+            bounds.0 >= bounds.1 || bounds.1 > whole - base ||
             bounds.1 - bounds.0 != stride * shape.0 * std.num.max(1, shape.1) {
             fail Problem { message: "invalid shape or byte range for $name" }
         }
@@ -189,7 +191,7 @@ priv fn index_weights(data: [u8], hybrid: bool = false) -> Index fails { Problem
         if t.offset != cursor { fail Problem { message: "gap or overlap in model weights" } }
         cursor = t.end
     }
-    if cursor != data.len() || elements == 0 {
+    if cursor != whole || elements == 0 {
         fail Problem { message: "unexpected payload size in model.safetensors" }
     }
     Index { tensors: move tensors, elements }

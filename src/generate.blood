@@ -1,61 +1,5 @@
 namespace brunner
 
-priv const QWEN4_EFFORT: str = "Reasoning effort is set to off."
-priv const DEFAULT_SYSTEM: str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
-
-priv fn add_text(t: Tokenizer, mut ids: Vec<u64>, text: str) needs { TextSystem } fails { Problem } {
-    let extra = encode(t, text, false)?
-    for id in extra { ids.push(id) }
-}
-
-priv fn message(t: Tokenizer, mut ids: Vec<u64>, role: str, content: str) needs { TextSystem } fails { Problem } {
-    if t.qwen4 && role == "assistant" {
-        assistant_prefix(t, mut ids, true)?
-        add_text(t, mut ids, content.trim())?
-        ids.push(t.end_msg)
-        add_text(t, mut ids, "\n")?
-        return
-    }
-    ids.push(t.start_msg)
-    let body = if t.trim_chat { content.trim() } else { content }
-    add_text(t, mut ids, "$role\n$body")?
-    ids.push(t.end_msg)
-    add_text(t, mut ids, "\n")?
-}
-
-/// Only this function supplies role delimiters. A user typing a delimiter
-/// in ordinary chat cannot inject a control token.
-///
-/// Finished messages come first, in the form that the model's template gives
-/// to the past.
-priv fn user_prompt(t: Tokenizer, opts: Options, finished: Vec<u64>, text: str, qwen3: bool) -> Prompt needs { TextSystem } fails { Problem } {
-    if text.is_empty() { fail Problem { message: "prompt must not be empty" } }
-    if opts.raw { return Prompt { ids: encode(t, text, true)? } }
-    let ids = finished.clone()
-    if ids.is_empty() { system_prefix(t, mut ids, opts, qwen3)? }
-    let user = ids.len()
-    message(t, mut ids, "user", text)?
-    let reply = ids.len()
-    assistant_prefix(t, mut ids, qwen3)?
-    Prompt { ids: move ids, marks: prompt_marks(0, user, reply), reply }
-}
-
-priv fn system_prefix(t: Tokenizer, mut ids: Vec<u64>, opts: Options, qwen3: bool) needs { TextSystem } fails { Problem } {
-    if t.qwen4 { message(t, mut ids, "system", QWEN4_EFFORT)? }
-    if opts.system is .Some(system) {
-        if !system.is_empty() { message(t, mut ids, "system", system)? }
-    } else if !qwen3 { message(t, mut ids, "system", DEFAULT_SYSTEM)? }
-}
-
-priv fn assistant_prefix(t: Tokenizer, mut ids: Vec<u64>, qwen3: bool) needs { TextSystem } fails { Problem } {
-    ids.push(t.start_msg)
-    add_text(t, mut ids, "assistant\n")?
-    if qwen3 {
-        let prefix = encode(t, if t.qwen4 { "<think></think>" } else { "<think>\n\n</think>\n\n" }, true)?
-        for id in prefix { ids.push(id) }
-    }
-}
-
 priv fn is_greedy(opts: Options) -> bool { opts.temperature == 0.0 || opts.top_k == 1 }
 
 // The best tokens that fit, at most k of them, from the best one down.
@@ -99,23 +43,20 @@ priv fn sample(logits: [f32], opts: Options, mut rng: std.rand.Rng, fits: u64 ->
 
 priv fn is_end(t: Tokenizer, id: u64) -> bool { id == t.end_msg || id == t.end_text }
 
-priv fn token_fits(t: Tokenizer, schema: Option<Schema>, mut g: Guide, id: u64) -> bool {
-    let .Some(s) = schema else { return true }
-    if is_end(t, id) { guide_done(g) } else { guide_fits(s, mut g, t.pieces[id]) && !t.special.contains(id) }
-}
-
-priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, mut rng: std.rand.Rng, mut g: Guide) -> u64
+priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, mut rng: std.rand.Rng, mut r: Reply) -> u64
     needs { Metal, std.Unsafe } fails { Problem } {
     if state.best is .Some(best) {
-        if token_fits(t, opts.schema, mut g, best.token) { return best.token }
+        if reply_fits(t, opts, mut r, best.token) { return best.token }
         fetch_scores(mut state)
     }
-    sample(state.logits, opts, mut rng, { id => token_fits(t, opts.schema, mut g, id) })?
+    sample(state.logits, opts, mut rng, { id => reply_fits(t, opts, mut r, id) })?
 }
 
 @derive(std.Json)
 priv struct Completion {
     priv text: str
+    @std.Json(omit_empty)
+    priv tool_calls: Vec<ToolCall> = []
     priv input_ids: Vec<u64>
     priv output_ids: Vec<u64>
     priv stop_id: Option<u64>
@@ -131,27 +72,53 @@ priv struct Completion {
 priv struct Conversation {
     priv state: Session
     priv rng: std.rand.Rng
-    priv finished: Vec<u64> = []
+    priv said: Vec<Message> = []
+    // The files of all its pictures, and those that go with the next message.
+    priv pictures: Vec<Picture> = []
+    priv shown: Vec<Shown> = []
 }
 
 priv fn restart(mut chat: Conversation, opts: Options) {
     forget(mut chat.state)
-    chat.finished.clear()
+    chat.said.clear()
+    chat.pictures.clear()
+    chat.shown.clear()
     chat.rng = std.rand.seeded(opts.seed)
+}
+
+/// Show the model a picture with the next message.
+priv fn show_file(mut chat: Conversation, opts: Options, path: str) -> Shown needs { std.sys.Fs } fails { Problem } {
+    if !opts.blind.is_empty() { fail Problem { message: opts.blind.clone() } }
+    if path.is_empty() { fail Problem { message: "name the file of a picture, as in /image photo.jpg" } }
+    let file = std.sys.Fs.read_regular_bounded(path, MOST_FILE) catch {
+        std.sys.IoError { .. } => { fail Problem { message: "cannot read '$path'" } }
+    }
+    let shown = add_picture(mut chat.pictures, file.into_vec(), most_picture(opts))?
+    chat.shown.push(shown)
+    shown
+}
+
+/// Show the model the pictures that the command line names.
+priv fn show_files(mut chat: Conversation, opts: Options) needs { std.sys.Fs } fails { Problem } {
+    for path in opts.images { let _ = show_file(mut chat, opts, path)? }
 }
 
 priv fn turn(engine: Engine, t: Tokenizer, opts: Options, mut chat: Conversation, text: str, load_ms: f64) needs { std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.sys.IoError } {
     let started = std.perf.now_ns()
-    let prompt = user_prompt(t, opts, chat.finished, text, engine.model.config.qk_norm)?
-    let reply = generate(engine, t, opts, mut chat.state, mut chat.rng, prompt, started, load_ms, { part =>
-        if !opts.json { std.sys.Stdio.write_out(part)? }
+    // If this fails, the next message can do without its pictures.
+    let shown = std.mem.take(mut chat.shown)
+    errdefer chat.pictures.truncate(chat.pictures.len()-shown.len())
+    let prompt = user_prompt(t, opts, chat.said, text, engine.model.config.qk_norm, shown)?
+    if prompt.ids.len() < chat.state.capacity { open_pictures(mut chat.pictures, prompt.pictures, known_tokens(chat.state, prompt.ids))? }
+    let reply = generate(engine, t, opts, mut chat.state, mut chat.rng, prompt, chat.pictures, started, load_ms, { news =>
+        for part in news { if part is .Text { text: more } { if !opts.json { std.sys.Stdio.write_out(more)? } } }
     })?
-    if opts.chat {
-        chat.finished = prompt.ids.slice(0, prompt.reply)
-        message(t, mut chat.finished, "assistant", reply.text)?
-    }
     if opts.json { std.sys.Stdio.write_out(std.json.encode(reply))? }
     std.sys.Stdio.write_out("\n")?
+    if opts.chat {
+        chat.said.push(user_message(text, shown))
+        chat.said.push(text_message(.Assistant, reply.text))
+    }
     if opts.stats { print_stats(reply, chat.state) }
 }
 
@@ -166,9 +133,9 @@ priv fn print_stats(reply: Completion, state: Session) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("${reply.input_ids.len()} input, ${reply.cached_tokens} cached, ${sampled_count(reply)} sampled • ${reply.ttft_ms.to_u64()} ms first token • $speed tok/s • ${reply.finish_reason}")
 }
 
-// Every token hands its text to emit, which can be empty.
+// Every token hands its news to emit. There can be none.
 priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session, mut rng: std.rand.Rng,
-    prompt: Prompt, started: u64, load_ms: f64, emit: str -> () fails E
+    prompt: Prompt, pictures: Vec<Picture>, started: u64, load_ms: f64, emit: Vec<Output> -> () fails E
 ) -> Completion needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, E } {
     state.timing = GpuTiming {}
     state.greedy = is_greedy(opts)
@@ -178,20 +145,17 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
     let budget = std.num.min(opts.limit, state.capacity - prompt.ids.len())
     // The last token of the reply does not run.
     state.lead.until = prompt.ids.len()+budget-1
-    let cached = read_prompt(engine, mut state, prompt)?
+    let cached = read_prompt(engine, mut state, prompt, pictures)?
     state.prefill = state.timing
     state.timing = GpuTiming {}
     let output: Vec<u64> = []
-    let bytes = std.bytes.Bytes.new()
     let stop_id: Option<u64> = .None
     let first: u64 = 0
     let last: u64 = 0
-    let emitted: u64 = 0
     let step: Vec<u64> = [0]
-    let g = guide()
-    let whole = false
+    let r = new_reply(opts, started)
     for i in 0..budget {
-        let id = next_token(t, opts, mut state, mut rng, mut g) catch {
+        let id = next_token(t, opts, mut state, mut rng, mut r) catch {
             // After scores that are no numbers, nothing in the state is sound.
             Problem { message } => { forget(mut state); fail Problem { message } }
         }
@@ -201,35 +165,27 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
             stop_id = .Some(id)
             break
         }
-        if t.pieces[id].is_empty() { fail Problem { message: "generated unmapped token $id" } }
-        if opts.schema is .Some(schema) {
-            guide_take(schema, mut g, t.pieces[id])?
-            whole = guide_closed(g)
-        }
+        reply_take(t, opts, mut r, id)?
         output.push(id)
-        bytes.push_bytes(t.pieces[id])
-        // A UTF-8 scalar can span several BPE tokens.
-        let tail = bytes.view_of()[emitted..bytes.len()]
-        let part = if std.bytes.is_valid_utf8(tail) { std.text.from_utf8_lossy(tail) } else { "" }
-        emitted += part.len()
-        emit(part)?
-        if whole { break }
+        emit(reply_news(mut r, opts, false))?
+        if r.done { break }
         if i+1 < budget {
             step[0] = id
             forward(engine, mut state, step)?
         }
     }
+    let rest = reply_news(mut r, opts, true)
+    if !rest.is_empty() { emit(rest)? }
     let stopped = stop_id.is_some()
-    let finish = if stopped || whole { "stop" } else if budget < opts.limit { "context" } else { "length" }
+    let finish = if stopped || r.done { if r.calls.is_empty() { "stop" } else { "tool_calls" } } else if budget < opts.limit { "context" } else { "length" }
     let count = output.len() + if stopped { 1 } else { 0 }
     let elapsed = last - first
     let ttft_ms = (first-started).to_f64() / 1000000.0
     let tps: f64 = if elapsed == 0 || count < 2 { 0.0 } else { (count-1).to_f64() * 1000000000.0 / elapsed.to_f64() }
-    let text = std.text.from_utf8_lossy(bytes.view_of())
-    if emitted < bytes.len() { emit(std.text.from_utf8_lossy(bytes.view_of()[emitted..bytes.len()]))? }
     Completion {
-        text: move text
-        input_ids: prompt.ids.slice(cached, prompt.ids.len())
+        text: reply_text(r)
+        tool_calls: reply_calls(r)
+        input_ids: prompt.ids.slice(cached, prompt.ids.len()).map({ id => plain(id) })
         output_ids: move output
         stop_id
         finish_reason: move finish

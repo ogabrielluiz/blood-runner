@@ -1,0 +1,99 @@
+namespace brunner
+
+// How pictures get into the text model: what the encoder made of them takes the
+// place of their tokens, and their tokens stand in rows and columns.
+
+// Where the token with this index stands: in time, down and across. All tokens
+// of a picture share their time. The text goes on behind its longer side.
+priv fn token_place(pictures: Vec<Shown>, index: u64) -> (u64, u64, u64) {
+    let saved: u64 = 0
+    for p in pictures {
+        if index < p.at { break }
+        let start = p.at-saved
+        let i = index-p.at
+        if i < p.rows*p.cols { return (start, start+i/p.cols, start+i%p.cols) }
+        saved += p.rows*p.cols-std.num.max(p.rows, p.cols)
+    }
+    (index-saved, index-saved, index-saved)
+}
+
+// The rows of the rotary table for the tokens from one index to another. Time,
+// down and across take turns with the frequencies.
+priv fn turned_rows(table: [f32], width: u64, pictures: Vec<Shown>, from: u64, to: u64) -> Vec<f32> {
+    let rows: Vec<f32> = Vec.with_capacity((to-from)*width)
+    let half = width/2
+    for i in from..to {
+        let place = token_place(pictures, i)
+        let own: [u64; 3] = [place.0*width, place.1*width, place.2*width]
+        for j in 0..half { rows.push(table[own[j%3]+j]) }
+        for j in 0..half { rows.push(table[own[j%3]+half+j]) }
+    }
+    move rows
+}
+
+// Write the angles for the tokens of a prompt with these pictures, unless the
+// ones from the last prompt still fit. What the model has read stays valid, since
+// nothing changes before the first picture that differs.
+priv fn place_pictures(mut s: Session, c: Config, pictures: Vec<Shown>) needs { Metal, std.Unsafe } fails { Problem } {
+    let same: u64 = 0
+    while same < std.num.min(pictures.len(), s.shown.len()) && pictures[same] == s.shown[same] { same += 1 }
+    let from = s.capacity
+    if same < pictures.len() { from = pictures[same].at }
+    if same < s.shown.len() { from = std.num.min(from, s.shown[same].at) }
+    if from == s.capacity { return }
+    let .Some(g) = s.gpu else { fail Problem { message: "pictures need --metal" } }
+    // A step that started early may still read the old ones.
+    let _ = small_take(g, c, mut s.lead, s.pos, .None)?
+    let width = rotary_width(c)
+    if s.rotary.is_empty() { s.rotary = rotary_table(width, c.theta, s.capacity) }
+    gpu_write_floats(g.rotary, 4*from*width, turned_rows(s.rotary, width, pictures, from, s.capacity))?
+    s.shown = pictures.clone()
+}
+
+// What the encoder made of a picture: a row of floats for each of its tokens,
+// the first of which is at this place of the prompt.
+@derive(Copy)
+priv struct Seen {
+    priv at: u64
+    priv count: u64
+    priv rows: GpuObject
+}
+
+// The state holds the embeddings of n tokens from pos on. Those of pictures give
+// way to what the encoder made of them.
+priv fn embed_seen(e: GpuObject, g: GpuSession, seen: Vec<Seen>, pos: u64, n: u64, width: u64) needs { Metal } {
+    for p in seen {
+        let first = std.num.max(pos, p.at)
+        let end = std.num.min(pos+n, p.at+p.count)
+        if first >= end { continue }
+        gpu_then(e)
+        gpu_copy(e, g.kernel.copy, p.rows, g.state, (first-p.at)*width, (end-first)*width, .Some((first-pos)*width))
+    }
+}
+
+/// Let the encoder look at the pictures of a prompt that go on after so many
+/// tokens. The rest the model has already read.
+priv fn see_new(engine: Engine, mut s: Session, shown: Vec<Shown>, pictures: Vec<Picture>, from: u64) -> Vec<Seen>
+    needs { Metal, TextSystem, Reader, std.Unsafe } fails { Problem } {
+    let seen: Vec<Seen> = []
+    for place in shown {
+        let count = place.rows*place.cols
+        if place.at+count <= from { continue }
+        let .Some(g) = s.gpu else { fail Problem { message: "pictures need --metal" } }
+        let .Some(v) = engine.vision else { fail Problem { message: "this model has no picture encoder" } }
+        let .Some(eyes) = s.eyes else { fail Problem { message: "the picture encoder is not ready" } }
+        let p = pictures[place.index]
+        if p.pixels.len() != 4*count*TOKEN_SIDE*TOKEN_SIDE { fail Problem { message: "a picture was not opened" } }
+        seen.push(Seen { at: place.at, count, rows: see_picture(g.queue, v, eyes, p.pixels, place.rows, place.cols, mut s.timing)? })
+    }
+    move seen
+}
+
+// This stays in the pool of the caller, for all pictures to come.
+priv fn open_eyes(engine: Engine, mut s: Session) needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    if s.eyes.is_some() { return }
+    let .Some(v) = engine.vision else { return }
+    s.eyes = .Some(gpu_vision(owned_gpu(Metal.acquire(), "find a GPU on this Mac")?, v)?)
+}
+
+priv fn close_eyes(engine: Engine) needs { Disk, std.sys.Fs } { if engine.vision is .Some(v) { close_vision(v) } }

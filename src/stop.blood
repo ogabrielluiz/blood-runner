@@ -1,0 +1,33 @@
+namespace brunner
+
+// How many bytes the texts of a request can have together. Every byte of its
+// reply is compared with all of them.
+priv const MOST_STOPS: u64 = 65536
+
+/// A text that ends a reply. It is looked for byte by byte, because tokens can
+/// cut it anywhere.
+priv struct Stop {
+    priv text: str
+    // For each number of bytes that are there: how many are left if the first
+    // one does not count and the others have to be a start of the text, too.
+    priv back: Vec<u64>
+    priv seen: u64 = 0
+}
+
+priv fn stop_at(text: str) -> Stop {
+    let back: Vec<u64> = [0, 0]
+    let n: u64 = 0
+    for i in 1..text.len() {
+        while n > 0 && text.byte(i) != text.byte(n) { n = back[n] }
+        if text.byte(i) == text.byte(n) { n += 1 }
+        back.push(n)
+    }
+    Stop { text: text.clone(), back: move back }
+}
+
+/// Read the next byte of the reply. Whether it ends with the whole text now.
+priv fn stop_byte(mut s: Stop, b: u8) -> bool {
+    while s.seen == s.text.len() || (s.seen > 0 && s.text.byte(s.seen) != b) { s.seen = s.back[s.seen] }
+    if s.text.byte(s.seen) == b { s.seen += 1 }
+    s.seen == s.text.len()
+}

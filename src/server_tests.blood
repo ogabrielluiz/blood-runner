@@ -1,0 +1,44 @@
+namespace brunner
+
+// Send a request over a real connection and return the whole answer.
+priv fn served(engine: Engine, t: Tokenizer, opts: Options, mut s: Session, body: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError } {
+    let listener = http.listen(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    send_bytes(client, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        handle_one(fd, listener, port, engine, t, opts, mut s)?
+    }
+    let answer = std.bytes.Bytes.new()
+    while std.sys.Net.recv(client, mut answer)? > 0 {}
+    std.text.from_utf8_lossy(answer.view_of())
+}
+
+test "a picture that cannot be read is refused before the reply begins" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        with_seer({ engine, t, f, _dir =>
+            let s = seer_session(engine, f)?
+            let opts = Options { capacity: 512, blind: "" }
+            let file = image.png_encode(test_picture(64, 64, false))?
+            let whole = about_picture("data:image/png;base64,${std.enc.base64_str(file.view_of(), .Standard)}", [], 2)
+            // The damage is in the middle, so only opening the file shows it.
+            file[file.len()/2] ^= 255
+            let broken = about_picture("data:image/png;base64,${std.enc.base64_str(file.view_of(), .Standard)}", [], 2)
+            for request in [broken.replace("{\"max_tokens\"", "{\"stream\":true,\"max_tokens\""), broken] {
+                let refused = served(engine, t, opts, mut s, request)?
+                assert refused.starts_with("HTTP/1.1 400 ") && refused.contains("a picture cannot be read")
+            }
+            let seen = served(engine, t, opts, mut s, whole)?
+            assert seen.starts_with("HTTP/1.1 200 ") && seen.contains("\"completion_tokens\":")
+            // Without an encoder, the answer says what is missing.
+            let blind = served(engine, t, Options { capacity: 512, blind: "this model reads only texts" }, mut s, whole)?
+            assert blind.starts_with("HTTP/1.1 400 ") && blind.contains("this model reads only texts")
+        })?
+    }
+}

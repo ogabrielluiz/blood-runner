@@ -36,6 +36,11 @@ priv fn placed(copies: Vec<u64>, marks: Vec<u64>, from: u64) -> Vec<u64> {
 test "copies go where the next request may part, the shortest prefix leaves first" {
     assert prompt_marks(13, 13, 53) == [13, 13, 53]
     assert prompt_marks(13, 40, 1053) == [13, 40, 797, 1053]
+    // The end of a picture is a better place than one inside it, since another
+    // question about it may follow.
+    assert prompt_marks(13, 40, 1100, 1064) == [13, 40, 1064, 1100]
+    assert prompt_marks(13, 40, 2000, 1064) == [13, 40, 1064, 1744, 2000]
+    assert prompt_marks(13, 1200, 2000, 1064) == [13, 1200, 1744, 2000]
     // A short first message keeps only the start of the reply.
     assert placed([0, 0, 0], prompt_marks(13, 13, 53), 0) == [53, 0, 0]
     // Later on the last three user messages stay within reach.
@@ -348,17 +353,15 @@ test "the command line and the server write a conversation the same way" {
             let opts = Options { chat: true, capacity: 512, system: .Some(RULES) }
             let first = user_prompt(t, opts, [], FIRST, qwen3)?
             let alone = api_prompt(talk([("system", RULES), ("user", FIRST)]), t, opts, qwen3)?
-            assert first.ids == alone.prompt.ids
-            let finished = first.ids.slice(0, first.reply)
-            message(t, mut finished, "assistant", "Yes.")?
-            let second = user_prompt(t, opts, finished, SECOND, qwen3)?
+            assert first.ids == alone.prompt.ids && first.marks == alone.prompt.marks
+            let said: Vec<Message> = [text_message(.User, FIRST), text_message(.Assistant, "Yes.")]
+            let second = user_prompt(t, opts, said, SECOND, qwen3)?
             let whole = api_prompt(talk([("system", RULES), ("user", FIRST), ("assistant", "Yes."), ("user", SECOND)]), t, opts, qwen3)?
-            assert second.ids == whole.prompt.ids
-            assert second.marks[1..3] == whole.prompt.marks[1..3]
+            assert second.ids == whole.prompt.ids && second.marks == whole.prompt.marks
             // What the model has read after its reply: the prompt and the reply
             // itself. Only the template of Qwen3 and Qwen3.5 changes the past.
             let live = first.ids.clone()
-            add_text(t, mut live, "Yes.")?
+            live.append_copy(encode(t, "Yes.", false)?)
             let kept = shared_prefix(live, second.ids)
             assert kept == if kind == 1 { first.reply+11 } else { live.len() }
         }

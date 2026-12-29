@@ -1,0 +1,82 @@
+namespace brunner
+
+// Kernels for the picture encoder, compiled for its WIDTH, its HEADS and the
+// DIM of each. Patches of 16 × 16 pixels come in groups of four, which become
+// one token in the end.
+priv const VISION_SHADERS: str = """
+// The column and the row of a patch. The picture has so many tokens a row.
+inline uint2 patch_place(uint i, uint cols) { return uint2(i/4%cols*2+i%2, i/4/cols*2+i%4/2); }
+
+// The red, green and blue planes of a patch, each value between -1 and 1.
+kernel void see_patches(device const uchar4 *pixels [[buffer(0)]], device float *out [[buffer(1)]], constant uint *p [[buffer(5)]],
+                        uint i [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint2 corner = patch_place(p[1]+i, p[0])*16;
+    for (uint k = tid; k < 256; k += 128) {
+        const float3 v = float3(pixels[(corner.y+k/16)*p[0]*32+corner.x+k%16].rgb)/127.5f-1.0f;
+        UNROLL for (uint c = 0; c < 3; ++c) out[i*768+c*256+k] = v[c];
+    }
+}
+
+// Add what the encoder has learned for the place of each patch. Its square of
+// places lies over the whole picture, with the corners on the corner patches.
+kernel void see_places(device const float *table [[buffer(0)]], device float *state [[buffer(1)]], constant uint *p [[buffer(5)]],
+                       uint i [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const float2 at = float2(patch_place(i, p[0])*(SIDE-1))/float2(uint2(p[0], p[1])*2-1);
+    const uint2 a = min(uint2(at), SIDE-1), b = min(a+1, SIDE-1);
+    const float2 part = at-float2(a);
+    for (uint j = tid; j < WIDTH; j += 128) {
+        const float up = mix(table[(a.y*SIDE+a.x)*WIDTH+j], table[(a.y*SIDE+b.x)*WIDTH+j], part.x);
+        const float down = mix(table[(b.y*SIDE+a.x)*WIDTH+j], table[(b.y*SIDE+b.x)*WIDTH+j], part.x);
+        state[i*WIDTH+j] += mix(up, down, part.y);
+    }
+}
+
+// Bring a patch to mean 0 and spread 1, then scale and shift each channel.
+kernel void see_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device float *out [[buffer(2)]],
+                     uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    x += t*WIDTH;
+    float sum = 0.0f, square = 0.0f;
+    for (uint j = lane; j < WIDTH; j += 32) sum += x[j];
+    const float mean = simd_sum(sum)/WIDTH;
+    for (uint j = lane; j < WIDTH; j += 32) square += (x[j]-mean)*(x[j]-mean);
+    const float scale = rsqrt(simd_sum(square)/WIDTH+1e-6f);
+    for (uint j = lane; j < WIDTH; j += 32) out[t*WIDTH+j] = (x[j]-mean)*scale*w[j]+w[WIDTH+j];
+}
+
+// Turn the heads of p[2] patches from the one at p[1] on. The row of a patch
+// turns the first quarter of a head together with the third, and its column
+// the other two. Keys stay in the order of the patches, in half floats.
+// Queries go together by heads, which is how the attention reads them.
+template <typename T, bool QUERY>
+kernel void see_turn(device const float *x [[buffer(0)]], device T *out [[buffer(1)]], device const float *angles [[buffer(2)]],
+                     constant uint *p [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    const uint head = group.x, t = group.y;
+    const uint2 place = patch_place(p[1]+t, p[0]);
+    x += (t*HEADS+head)*DIM;
+    out += (QUERY ? head*p[2]+t : t*HEADS+head)*DIM;
+    for (uint i = lane; i < DIM/2; i += 32) {
+        device const float *angle = angles+(i < DIM/4 ? place.y : place.x)*(DIM/2)+i%(DIM/4);
+        const float c = angle[0], s = angle[DIM/4], a = x[i], b = x[DIM/2+i];
+        out[i] = T(a*c-b*s);
+        out[DIM/2+i] = T(b*c+a*s);
+    }
+}
+template [[host_name("see_keys")]] kernel void see_turn<half, false>(device const float *, device half *, device const float *, constant uint *, uint2, uint);
+template [[host_name("see_queries")]] kernel void see_turn<float, true>(device const float *, device float *, device const float *, constant uint *, uint2, uint);
+
+// The usual short form of GELU. Metal's fast tanh is no number for large ones.
+kernel void see_gelu(device float *x [[buffer(0)]], constant uint *p [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p[0]) return;
+    const float v = x[i];
+    x[i] = 0.5f*v*(1.0f+tanh(clamp(0.7978845608f*(v+0.044715f*v*v*v), -10.0f, 10.0f)));
+}
+
+// GELU itself. The share below zero is formula 7.1.26 of Abramowitz and Stegun,
+// which is off by less than 1e-7.
+kernel void see_gelu_exact(device float *x [[buffer(0)]], constant uint *p [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p[0]) return;
+    const float v = x[i], z = abs(v)*0.7071067812f, t = 1.0f/(1.0f+0.3275911f*z);
+    const float rest = 0.5f*exp(-z*z)*t*(0.254829592f+t*(-0.284496736f+t*(1.421413741f+t*(-1.453152027f+t*1.061405429f))));
+    x[i] = v > 0.0f ? v-v*rest : v*rest;
+}
+"""

@@ -1,0 +1,250 @@
+namespace brunner
+
+// The picture encoder turns pixels into what the text model reads in place of
+// a picture's tokens. Qwen3.5 has it in the same file as everything else. For
+// Qwen4 it comes in a file of its own, in the form that llama.cpp uses.
+@derive(Copy, Eq)
+priv struct VisionShape {
+    priv layers: u64
+    priv width: u64
+    priv heads: u64
+    // The width within a feedforward layer.
+    priv hidden: u64
+    // The width of the text model.
+    priv out: u64
+}
+
+priv struct Vision {
+    priv shape: VisionShape
+    // All its matrices have the same one.
+    priv format: Format
+    // The names are those of Hugging Face's files.
+    priv index: Index
+    priv shared: ModelFile
+    // It stays open, because the matrices come from there for every picture.
+    priv file: i32
+}
+
+// The encoder has learned positions for a square of so many patches a side,
+// which it stretches over every picture.
+priv const LEARNED_SIDE: u64 = 48
+
+priv const TEXTS_ONLY: str = "this model reads only texts"
+priv const STRANGE_ENCODER: str = "it is not one of Qwen3.5 or Qwen4"
+
+/// The picture encoder of a model. Without one the model still reads texts, and
+/// the settings say why it is blind. Someone who asks for pictures at the start
+/// learns it at once.
+priv fn find_vision(model: str, c: Config, mut opts: Options) -> Option<Vision> needs { std.sys.Fs, Disk, Metal } fails { Problem, std.sys.IoError, std.json.Bad } {
+    opts.blind = ""
+    let v = open_vision(model, c, opts) catch {
+        Problem { message } => {
+            if !opts.images.is_empty() || opts.mmproj.is_some() { fail Problem { message } }
+            opts.blind = message
+            return .None
+        }
+        _ => ?
+    }
+    .Some(move v)
+}
+
+/// Open the picture encoder of a model, or fail and say why there is none.
+priv fn open_vision(model: str, c: Config, opts: Options) -> Vision needs { std.sys.Fs, Disk, Metal } fails { Problem, std.sys.IoError, std.json.Bad } {
+    let found = vision_file(model, c, opts)?
+    if !opts.metal { fail Problem { message: "pictures need --metal" } }
+    if !can_see() { fail Problem { message: "pictures need Metal 4, which came with macOS 26" } }
+    let v = read_vision(found.0, found.1) catch {
+        Problem { message } => { fail bad_encoder(found.0, message) }
+        std.sys.IoError { .. } => { fail bad_encoder(found.0, "it cannot be read") }
+        std.json.Bad { .. } => { fail bad_encoder(found.0, STRANGE_ENCODER) }
+    }
+    // The angles for rows and columns are those of 64 channels.
+    if v.shape.out != c.width || rotary_width(c) != 64 {
+        close_vision(v)
+        fail bad_encoder(found.0, "it is for another model")
+    }
+    move v
+}
+
+priv fn bad_encoder(path: str, reason: str) -> Problem {
+    Problem { message: "cannot use the picture encoder in ${std.path.file_name(path) ?? path}: $reason" }
+}
+
+// The file with the encoder, and the text of config.json if it is the model's own.
+priv fn vision_file(model: str, c: Config, opts: Options) -> (str, Option<str>) needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.json.Bad } {
+    if opts.mmproj is .Some(path) {
+        if !std.sys.Fs.exists(path)? { fail Problem { message: "there is no file at '$path'" } }
+        return (path.clone(), .None)
+    }
+    if c.qwen4 {
+        let path = std.path.join(std.path.parent(model) ?? ".", "mmproj-F16.gguf")
+        if !std.sys.Fs.exists(path)? {
+            fail Problem { message: "for pictures, this model needs the file mmproj-F16.gguf in its folder. Get it with tools/get-qwen4.sh, or give its place with --mmproj" }
+        }
+        return (move path, .None)
+    }
+    if model.ends_with(".gguf") { fail Problem { message: TEXTS_ONLY } }
+    let config = std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(std.path.join(model, "config.json"), 1048576)?.view_of())
+    if std.json.Cursor.new(config).opt_field("vision_config")?.is_none() { fail Problem { message: TEXTS_ONLY } }
+    (hf_weight_file(model)?, .Some(move config))
+}
+
+priv fn read_vision(path: str, config: Option<str> = .None) -> Vision needs { std.sys.Fs, Disk } fails { Problem, std.sys.IoError, std.json.Bad } {
+    let file = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    let v = if config is .Some(text) { hf_vision(file, text)? } else { clip_vision(file)? }
+    let _ = std.os.into_raw(move file)
+    v
+}
+
+/// Read what a file of its own says about an encoder.
+priv fn clip_vision(file: std.os.Fd) -> Vision needs { std.sys.Fs, Disk } fails { Problem, std.sys.IoError } {
+    let head = gg_head(file)?
+    let data = head.bytes.view_of()
+    let info = gg_header(data, head.size)?
+    if (gguf.get_str(data, "general.architecture") ?? "") != "clip" ||
+        (gguf.get_str(data, "clip.projector_type") ?? "") != "qwen3vl_merger" || !(gguf.get_bool(data, "clip.use_gelu") ?? false) ||
+        gg_number(data, "clip.vision.patch_size")? != 16 || gg_number(data, "clip.vision.spatial_merge_size")? != 2 {
+        fail Problem { message: STRANGE_ENCODER }
+    }
+    let shape = VisionShape {
+        layers: gg_number(data, "clip.vision.block_count")?
+        width: gg_number(data, "clip.vision.embedding_length")?
+        heads: gg_number(data, "clip.vision.attention.head_count")?
+        hidden: gg_number(data, "clip.vision.feed_forward_length")?
+        out: gg_number(data, "clip.vision.projection_dim")?
+    }
+    let tensors: Map<str, Tensor> = Map.new()
+    let iter = gguf.TensorIter.new(info)
+    while iter.next(data) is .Some(item) {
+        let .Some(span) = gguf.tensor_data_span(info, item) else { fail Problem { message: "invalid tensor offsets" } }
+        let .Some(name) = item.name.to_str(data) else { fail Problem { message: "invalid GGUF tensor name" } }
+        let format: Format = match item.elem_type {
+            0 => .F32
+            1 => .F16
+            30 => .BF16
+            _ => { fail Problem { message: "its weights must have 16 or 32 bits" } }
+        }
+        let flat = item.n_dims == 1
+        let rows = item.dims[if flat { 0 } else { item.n_dims.to_u64()-1 }]
+        let cols: u64 = if flat { 0 } else { 1 }
+        if !flat { for i in 0..item.n_dims.to_u64()-1 { cols *= item.dims[i] } }
+        tensors.insert(clip_name(name), Tensor { offset: span.offset, end: span.offset+span.len, format, rows, cols })
+    }
+    new_vision(shape, move tensors, true, file, head.size)?
+}
+
+// The name in Hugging Face's files, or the same one if there is none.
+priv fn clip_name(name: str) -> str {
+    let parts = name.split(".")
+    let known = match name {
+        "v.patch_embd.weight" => "patch_embed.proj.weight"
+        "v.patch_embd.weight.1" => "patch_embed.proj.weight.1"
+        "v.patch_embd.bias" => "patch_embed.proj.bias"
+        "v.position_embd.weight" => "pos_embed.weight"
+        "v.post_ln.weight" => "merger.norm.weight"
+        "v.post_ln.bias" => "merger.norm.bias"
+        "mm.0.weight" => "merger.linear_fc1.weight"
+        "mm.0.bias" => "merger.linear_fc1.bias"
+        "mm.2.weight" => "merger.linear_fc2.weight"
+        "mm.2.bias" => "merger.linear_fc2.bias"
+        _ => ""
+    }
+    if !known.is_empty() { return known.clone() }
+    if parts.len() != 5 || parts[0] != "v" || parts[1] != "blk" { return name.clone() }
+    let local = match parts[3] {
+        "ln1" => "norm1"
+        "ln2" => "norm2"
+        "attn_qkv" => "attn.qkv"
+        "attn_out" => "attn.proj"
+        "ffn_up" => "mlp.linear_fc1"
+        "ffn_down" => "mlp.linear_fc2"
+        _ => { return name.clone() }
+    }
+    "blocks.${parts[2]}.$local.${parts[4]}"
+}
+
+/// Read what a model's own file and its config.json say about an encoder.
+priv fn hf_vision(file: std.os.Fd, config: str) -> Vision needs { std.sys.Fs, Disk } fails { Problem, std.sys.IoError, std.json.Bad } {
+    let root = std.json.Cursor.new(config)
+    let j = root.field("vision_config")?
+    let rope = root.field("text_config")?.field("rope_parameters")?
+    if j.field("patch_size")?.as_u64()? != 16 || j.field("spatial_merge_size")?.as_u64()? != 2 || j.field("temporal_patch_size")?.as_u64()? != 2 ||
+        j.field("hidden_act")?.as_str()? != "gelu_pytorch_tanh" ||
+        !rope.field("mrope_interleaved")?.as_bool()? || spaced_json(rope.field("mrope_section")?.raw()?) != "[11, 11, 10]" {
+        fail Problem { message: STRANGE_ENCODER }
+    }
+    let shape = VisionShape {
+        layers: j.field("depth")?.as_u64()?
+        width: j.field("hidden_size")?.as_u64()?
+        heads: j.field("num_heads")?.as_u64()?
+        hidden: j.field("intermediate_size")?.as_u64()?
+        out: j.field("out_hidden_size")?.as_u64()?
+    }
+    let size = std.sys.Fs.stat_fd(file)?.len
+    let length = std.bytes.load_u64_le(std.sys.Fs.read_exact_at(file, 0, 8)?, 0)
+    let head = std.sys.Fs.read_exact_at(file, 0, 8+std.num.min(length, 16777216))?
+    let index = index_weights(head, true, .Some(size))?
+    let tensors: Map<str, Tensor> = Map.new()
+    for name in index.tensors.keys() {
+        if !name.starts_with("model.visual.") { continue }
+        if index.tensors.lookup(name) is .Some(tensor) { tensors.insert(name[13..].clone(), tensor) }
+    }
+    new_vision(shape, move tensors, false, file, size)?
+}
+
+// Every tensor of an encoder with its rows and columns. A vector has none of
+// these. The weights for the two frames of a film can be apart.
+priv fn vision_layout(s: VisionShape, apart: bool) -> Vec<(str, u64, u64)> {
+    let w = s.width
+    let all: Vec<(str, u64, u64)> = [
+        ("patch_embed.proj.weight", w, if apart { 768 } else { 1536 }), ("patch_embed.proj.bias", w, 0)
+        ("pos_embed.weight", LEARNED_SIDE*LEARNED_SIDE, w)
+    ]
+    if apart { all.push(("patch_embed.proj.weight.1", w, 768)) }
+    let norms: Vec<str> = ["merger.norm"]
+    let matrices: Vec<(str, u64, u64)> = [("merger.linear_fc1", 4*w, 4*w), ("merger.linear_fc2", s.out, 4*w)]
+    for i in 0..s.layers {
+        norms.push("blocks.$i.norm1")
+        norms.push("blocks.$i.norm2")
+        matrices.push(("blocks.$i.attn.qkv", 3*w, w))
+        matrices.push(("blocks.$i.attn.proj", w, w))
+        matrices.push(("blocks.$i.mlp.linear_fc1", s.hidden, w))
+        matrices.push(("blocks.$i.mlp.linear_fc2", w, s.hidden))
+    }
+    for name in norms {
+        all.push(("$name.weight", w, 0))
+        all.push(("$name.bias", w, 0))
+    }
+    for item in matrices {
+        all.push(("${item.0}.weight", item.1, item.2))
+        all.push(("${item.0}.bias", item.1, 0))
+    }
+    move all
+}
+
+priv fn new_vision(s: VisionShape, move tensors: Map<str, Tensor>, apart: bool, file: std.os.Fd, size: u64) -> Vision needs { Disk } fails { Problem } {
+    if s.layers == 0 || s.layers > 64 || s.width == 0 || s.width > 4096 || s.width%128 != 0 || s.heads == 0 || s.width%s.heads != 0 ||
+        s.width/s.heads%4 != 0 || s.width/s.heads < 8 || s.hidden == 0 || s.hidden > 16384 || s.out == 0 || s.out > 16384 {
+        fail Problem { message: "it has a size that is not supported" }
+    }
+    let index = Index { tensors: move tensors, elements: 0 }
+    let left = index.tensors.clone()
+    let format = tensor(index, "merger.linear_fc1.weight", 4*s.width, 4*s.width)?.format
+    for item in vision_layout(s, apart) {
+        let found = tensor(index, item.0, item.1, item.2)?
+        let single = item.0.starts_with("pos_embed") || item.0.starts_with("patch_embed")
+        if item.2 > 0 && !single && gpu_code(found.format) != gpu_code(format) {
+            fail Problem { message: "its matrices have several formats" }
+        }
+        let _ = left.remove(item.0)
+    }
+    for name in left.keys() { fail Problem { message: "unexpected tensor $name" } }
+    let raw = file.borrow().raw_fd()
+    Vision { shape: s, format, index: move index, shared: share_file(raw, size)?, file: raw }
+}
+
+priv fn close_vision(v: Vision) needs { Disk, std.sys.Fs } {
+    let _ = Disk.unmap(v.shared.start, v.shared.size)
+    std.sys.Fs.close_quiet(std.os.from_raw(v.file))
+}

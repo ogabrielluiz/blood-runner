@@ -153,7 +153,7 @@ priv fn q4_finish(mut line: GpuLine, q: GpuQwen4, mut ring: ExpertRing, file: i3
 // A single token has a path of its own, if the file has the usual formats.
 // Return the row of the scores after the last token.
 priv fn q4_forward(g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, mut history: Vec<u64>, pos: u64, count: u64,
-    saves: Vec<Save>, mut ahead: Ahead, mut ring: ExpertRing, mut timing: GpuTiming) -> u64 needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    saves: Vec<Save>, seen: Vec<Seen>, mut ahead: Ahead, mut ring: ExpertRing, mut timing: GpuTiming) -> u64 needs { Metal, Reader, std.Unsafe } fails { Problem } {
     let started = std.perf.now_ns()
     let step: Option<GpuStep> = if count == 1 && saves.is_empty() { q.step } else { .None }
     if step.is_some() && draft_judge(mut ahead, history[pos]) {
@@ -179,7 +179,7 @@ priv fn q4_forward(g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, mut
         }
     } else {
         draft_settle(g, q, c, files, history, pos, mut ahead, mut timing)?
-        q4_prompt(g, q, c, files, history, pos, count, saves, mut ahead, mut ring, mut timing)?
+        q4_prompt(g, q, c, files, history, pos, count, saves, seen, mut ahead, mut ring, mut timing)?
     }
     timing.wall_ns += std.perf.now_ns()-started
     0

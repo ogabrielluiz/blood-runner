@@ -80,7 +80,7 @@ test "a request can have its texts in lists and settings that are off" {
             let got: Option<Vec<u64>> = try api_ids("user", "[$part]")
             std.test.assert_msg(got.is_none(), part)
         }
-        for name in ["tools", "logprobs", "metadata"] {
+        for name in ["functions", "logprobs", "metadata"] {
             for off in ["null", "false", "[]", "{}", "[ ]", "{\n}"] { std.test.assert_eq_str(name, request_error(",\"$name\":$off"), "") }
             for on in ["true", "[1]", "{\"a\":1}", "0", "\"\""] {
                 std.test.assert_eq_str(name, request_error(",\"$name\":$on"), "unsupported request field '$name'")

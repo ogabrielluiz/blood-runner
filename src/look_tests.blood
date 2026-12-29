@@ -1,0 +1,452 @@
+namespace brunner
+
+priv fn shown_at(at: u64, rows: u64, cols: u64, tag: u64 = 1, index: u64 = 0) -> Shown { Shown { index, rows, cols, tag, at } }
+
+// Three words, a picture, two words, a picture, a word, a picture and two words.
+priv fn three_pictures() -> Vec<Shown> { [shown_at(3, 2, 3), shown_at(11, 4, 2, 2, 1), shown_at(20, 1, 5)] }
+
+test "the tokens of a picture stand in rows and columns, and the text goes on behind its longer side" {
+    let places: Vec<(u64, u64, u64)> = []
+    for i in 0..27 { places.push(token_place(three_pictures(), i)) }
+    // These are from Qwen's own code.
+    assert places.map({ p => p.0 }) == [0, 1, 2, 3, 3, 3, 3, 3, 3, 6, 7, 8, 8, 8, 8, 8, 8, 8, 8, 12, 13, 13, 13, 13, 13, 18, 19]
+    assert places.map({ p => p.1 }) == [0, 1, 2, 3, 3, 3, 4, 4, 4, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 13, 13, 13, 13, 13, 18, 19]
+    assert places.map({ p => p.2 }) == [0, 1, 2, 3, 4, 5, 3, 4, 5, 6, 7, 8, 9, 8, 9, 8, 9, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19]
+}
+
+test "a token's angles come from its place in time, down and across in turn" {
+    let table = rotary_table(64, 10000000.0, 40)
+    let from: u64 = 5
+    let rows = turned_rows(table, 64, three_pictures(), from, 40)
+    assert rows.len() == 35*64
+    for i in from..40 {
+        let place = token_place(three_pictures(), i)
+        let own: [u64; 3] = [place.0, place.1, place.2]
+        for j in 0..64 {
+            // The cosines come first, then the sines.
+            assert rows[(i-from)*64+j] == table[own[j%32%3]*64+j]
+        }
+    }
+    // Without pictures, everything is as in the table.
+    assert turned_rows(table, 64, [], 7, 40) == table.slice(7*64, 40*64)
+}
+
+// So many words, a picture, so many words, and so on. All tokens of pictures
+// have the same ID.
+priv fn mixed_prompt(words: [u64], pictures: Vec<Shown>, vocab: u64) -> Prompt {
+    let p = Prompt { ids: [] }
+    for i in 0..words.len() {
+        for _ in 0..words[i] { p.ids.push((13*p.ids.len()+p.ids.len()/7+5)%vocab) }
+        if i == pictures.len() { break }
+        let shown = pictures[i]
+        shown.at = p.ids.len()
+        p.pictures.push(shown)
+        for _ in 0..shown.rows*shown.cols { p.ids.push(picture_token(7, shown.tag)) }
+    }
+    move p
+}
+
+// Read a prompt with plain code. What the encoder made of the pictures is an
+// addition to the vocabulary, and every token turns by the angles of its place.
+// Return the scores after the last token.
+priv fn plain_read(model: Model, p: Prompt, pictures: Vec<Vec<f32>>) -> Vec<f32> needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+    let c = model.config
+    let larger = model.clone()
+    let ids = p.ids.clone()
+    let places: Vec<[u64; 3]> = []
+    let next: u64 = 0
+    for i in 0..p.pictures.len() {
+        let shown = p.pictures[i]
+        while places.len() < shown.at { places.push([next, next, next]); next += 1 }
+        for r in 0..shown.rows { for k in 0..shown.cols {
+            ids[places.len()] = larger.config.vocab+r*shown.cols+k
+            places.push([next, next+r, next+k])
+        } }
+        next += std.num.max(shown.rows, shown.cols)
+        larger.embedding.append_copy(pictures[i])
+        larger.classifier.append_copy(Vec.filled(pictures[i].len(), 0.0))
+        larger.config.vocab += shown.rows*shown.cols
+    }
+    while places.len() < ids.len() { places.push([next, next, next]); next += 1 }
+    let s = session(larger.config, c.limit)?
+    let width = rotary_width(c)
+    for i in 0..ids.len() {
+        for j in 0..width/2 {
+            let speed = 1.0/std.f64.pow(c.theta.to_f64(), (2*j).to_f64()/width.to_f64())
+            let turn = std.f64.sin_cos(places[i][j%3].to_f64()*speed)
+            s.rotary[i*width+j] = turn.1.to_f32()
+            s.rotary[i*width+width/2+j] = turn.0.to_f32()
+        }
+    }
+    forward(Engine { model: move larger }, mut s, ids)?
+    s.logits.slice(0, c.vocab)
+}
+
+test "a small model reads pictures like plain code" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let d = owned_gpu(found, "find a GPU")?
+        // The second picture goes over the end of the first 256 tokens, and the
+        // last two share a batch.
+        let pictures: Vec<Shown> = [shown_at(0, 3, 4), shown_at(0, 15, 18, 2), shown_at(0, 1, 9, 3), shown_at(0, 8, 2, 4)]
+        for kind in 0..3 {
+            let c = talk_config(kind)
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let p = mixed_prompt([5, 1, 40, 0, 3], pictures, 250)
+            let rows: Vec<Vec<f32>> = []
+            for i in 0..pictures.len() {
+                let rng = std.rand.seeded(i)
+                rows.push(eighths(mut rng, pictures[i].rows*pictures[i].cols*c.width, 0.25))
+            }
+            let expected = plain_read(engine.model, p, rows)?
+            for tiles in [true, false] {
+                let s = session(c, 512, true)?
+                s.gpu = .Some(gpu_session(src.clone(), c, 512, COPIES, false, tiles)?)
+                let seen: Vec<Seen> = []
+                for i in 0..rows.len() { seen.push(Seen { at: p.pictures[i].at, count: rows[i].len()/c.width, rows: gpu_floats(d, rows[i])? }) }
+                place_pictures(mut s, c, p.pictures)?
+                forward(engine, mut s, p.ids, [], seen)?
+                assert max_difference(s.logits, expected) < UNITS_GAP
+            }
+        }
+    }
+}
+
+// The embeddings of these tokens, unpacked by the model's own kernel.
+priv fn word_rows(engine: Engine, s: Session, ids: [u64]) -> GpuObject needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+    let .Some(q) = g.qwen4 else { fail Problem { message: "no Qwen4 state" } }
+    let .Some(files) = engine.files else { fail Problem { message: "no weight files" } }
+    let pieces: Vec<Piece> = []
+    let rows: Vec<u32> = []
+    for i in 0..ids.len() {
+        pieces.push(q4_piece(g.token, ids[i], i)?)
+        rows.push(i.to_u32())
+    }
+    Reader.copy(files.weights, pieces)?
+    let out = gpu_buffer(q.device, ids.len()*2048)?
+    let work = gpu_command(g.queue)?
+    gpu_embed(work.1, g.kernel.embed, g.token.data, g.token.kind, out, rows, 2048)
+    complete_gpu(work.0, work.1)?
+    out
+}
+
+// Everything that a prompt leaves behind: scores, states, caches, and then the
+// scores and guesses of the next three tokens.
+priv fn traces(engine: Engine, mut s: Session, ids: [u64], seen: Vec<Seen>) -> (Vec<Vec<f32>>, Vec<u64>)
+    needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+    forward(engine, mut s, ids, [], seen)?
+    let found: Vec<Vec<f32>> = [s.logits.clone()]
+    let m = live_moment(s)?
+    for part in [move m.memory, move m.ring, move m.lookup, move m.left] { found.push(part.clone()) }
+    let guesses: Vec<u64> = []
+    for id in [7u64, 300, 41] {
+        forward(engine, mut s, [id])?
+        found.push(s.logits.clone())
+        guesses.push(s.ahead.guess ?? 512)
+    }
+    add_caches(s, mut found)?
+    (move found, move guesses)
+}
+
+@tag("slow")
+test "a small Qwen4 reads a picture like words with the same embeddings, angles and lookups" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let c = engine.model.config
+            let .Some(files) = engine.files else { fail Problem { message: "no weight files" } }
+            // Without its factors, the hash finds the same rows for all tokens.
+            let alike = Engine { model: engine.model.clone(), files: .Some(files.clone()) }
+            if alike.files is .Some(own) {
+                let ple = own.ple.clone()
+                ple.multipliers = [0, 0, 0]
+                alike.files = .Some(Qwen4Files { weights: own.weights, rows: own.rows, ple: move ple })
+            }
+            // The second picture goes over the end of the first 4,096 tokens.
+            let p = mixed_prompt([9, 3880, 40], [shown_at(0, 2, 3), shown_at(0, 20, 20, 2)], 512)
+            let table = rotary_table(rotary_width(c), c.theta, s.capacity)
+            for same in [false, true] {
+                let reader = if same { engine } else { alike }
+                // The words that stand where the pictures are. The real lookups
+                // depend on the ID, so there they are the one of a picture.
+                let words = p.ids.clone()
+                let other = small_tokens(p.ids.len(), 41)
+                for shown in p.pictures {
+                    for i in shown.at..shown.at+shown.rows*shown.cols { words[i] = if same { 7 } else { other[i] } }
+                }
+                let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+                forget(mut s)
+                forward(reader, mut s, words)?
+                let straight = s.logits.clone()
+                forget(mut s)
+                gpu_write_floats(g.rotary, 0, turned_rows(table, rotary_width(c), p.pictures, 0, s.capacity))?
+                let expected = traces(reader, mut s, words, [])?
+                assert difference(straight, expected.0[0]).count > 0
+                gpu_write_floats(g.rotary, 0, table)?
+                s.shown = []
+
+                let seen: Vec<Seen> = []
+                for shown in p.pictures {
+                    let count = shown.rows*shown.cols
+                    seen.push(Seen { at: shown.at, count, rows: word_rows(engine, s, words.view_of()[shown.at..shown.at+count])? })
+                }
+                forget(mut s)
+                place_pictures(mut s, c, p.pictures)?
+                let found = traces(reader, mut s, p.ids, seen)?
+                assert found.0.len() == expected.0.len() && found.1 == expected.1
+                for i in 0..found.0.len() { assert difference(found.0[i], expected.0[i]).count == 0 }
+                forget(mut s)
+                place_pictures(mut s, c, [])?
+            }
+        })?
+    }
+}
+
+// Put an encoder with random weights into a file.
+priv fn with_encoder(v: PlainVision, work: str -> () fails E) needs { std.sys.Host } fails { std.sys.IoError, std.NotFound, E } {
+    std.test.with_temp_dir("brunner", |dir| {
+        let path = "$dir/encoder"
+        std.sys.Fs.write_atomic(path, clip_file(clip_settings(v.shape), clip_tensors(v)?).view_of())?
+        work(path)?
+    })?
+}
+
+priv fn opened_picture(rows: u64, cols: u64, tag: u64) -> Picture {
+    Picture { data: [], turn: 1, rows, cols, tag, pixels: some_pixels(rows, cols, tag) }
+}
+
+test "a small model sees new pictures, remembers those it knows and forgets those that are gone" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        let v = plain_vision(VisionShape { layers: 1, width: 128, heads: 2, hidden: 208, out: 128 }, 3)
+        with_encoder(v, { path =>
+            let pool = Metal.pool()
+            defer Metal.drain(pool)
+            for kind in 0..3 {
+                let c = talk_config(kind)
+                let f = talk_fixture(c)?
+                let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+                let engine = Engine { model: model_from_source(src, c)?, vision: .Some(read_vision(path)?) }
+                defer close_eyes(engine)
+                let s = session(c, 512, true)?
+                s.gpu = .Some(gpu_session(move src, c, 512)?)
+                let sizes: Vec<Shown> = [shown_at(0, 3, 5, 1, 0), shown_at(0, 4, 2, 2, 1), shown_at(0, 3, 5, 3, 2)]
+                let first = mixed_prompt([90, 80], [sizes[0]], 250)
+                first.marks = [80, 105, 183]
+                let more = mixed_prompt([90, 100, 12], [sizes[0], sizes[1]], 250)
+                more.marks = [80, 213, 223]
+                let words = mixed_prompt([200], [], 250)
+                words.marks = [80, 198]
+                let other = mixed_prompt([90, 80], [sizes[2]], 250)
+                other.marks = [80, 105, 183]
+                // Each prompt with the pictures that are new in it and with what
+                // is known of it: with recurrent layers only up to a copy.
+                let steps: Vec<(Prompt, Vec<u64>, u64, u64)> = [
+                    (first.clone(), [0], 0, 0), (first.clone(), [], 183, 183), (move more, [1], 185, 185)
+                    (first.clone(), [], 183, 183), (move words, [], 90, 80), (first.clone(), [0], 90, 80)
+                    (move other, [2], 90, 80), (move first, [0], 90, 80)
+                ]
+                for step in steps {
+                    let pictures: Vec<Picture> = []
+                    let rows: Vec<Vec<f32>> = []
+                    for i in 0..3 {
+                        let p = opened_picture(sizes[i].rows, sizes[i].cols, sizes[i].tag)
+                        for shown in step.0.pictures { if shown.index == i { rows.push(plain_see(v, p.pixels, p.rows, p.cols)?) } }
+                        if !step.1.contains(i) { p.pixels = [] }
+                        pictures.push(move p)
+                    }
+                    let known = read_prompt(engine, mut s, step.0, pictures)?
+                    assert known == if kind == 2 { step.3 } else { step.2 }
+                    assert max_difference(s.logits, plain_read(engine.model, step.0, rows)?) < UNITS_GAP
+                }
+            }
+        })?
+    }
+}
+
+@tag("slow")
+test "a small Qwen4 goes on after a picture as if it had read everything" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        with_small({ engine, _broken, s =>
+            with_encoder(plain_vision(VisionShape { layers: 1, width: 128, heads: 2, hidden: 208, out: 2048 }, 3), { path =>
+                let seer = Engine { model: engine.model.clone(), files: engine.files.clone(), vision: .Some(read_vision(path)?) }
+                defer close_eyes(seer)
+                let pictures: Vec<Picture> = [opened_picture(3, 5, 1), opened_picture(9, 40, 2), opened_picture(3, 5, 3)]
+                let sizes: Vec<Shown> = [shown_at(0, 3, 5, 1, 0), shown_at(0, 9, 40, 2, 1), shown_at(0, 3, 5, 3, 2)]
+                let first = mixed_prompt([200, 90], [sizes[0]], 512)
+                first.marks = [100, 215, 300]
+                assert read_prompt(seer, mut s, first, pictures)? == 0
+                // Another question about the picture, and then one more picture.
+                let more = mixed_prompt([200, 1, 30], [sizes[0], sizes[1]], 512)
+                for i in 215..more.ids.len() { if more.ids[i] < 512 { more.ids[i] = (more.ids[i]+1)%512 } }
+                assert reads_differ(seer, mut s, more.ids, [100, 215, 576, 600], 215, more.pictures, pictures)? == 0
+                // Another picture in the place of the first.
+                let other = mixed_prompt([200, 90], [sizes[2]], 512)
+                assert reads_differ(seer, mut s, other.ids, [100, 215, 300], 100, other.pictures, pictures)? == 0
+                // No picture at all.
+                let words = mixed_prompt([400], [], 512)
+                assert reads_differ(seer, mut s, words.ids, [100, 390], 100)? == 0
+            })?
+        })?
+    }
+}
+
+priv fn small_eyes() -> PlainVision { plain_vision(VisionShape { layers: 1, width: 128, heads: 2, hidden: 208, out: 128 }, 3) }
+
+// A small Qwen3.5 that can see, with random weights, and a folder for files.
+priv fn with_seer(work: (Engine, Tokenizer, Fixture, str) -> () fails E)
+    needs { std.sys.Host, std.Unsafe, Disk, Metal, TextSystem } fails { Problem, std.sys.IoError, std.NotFound, std.json.Bad, E } {
+    with_encoder(small_eyes(), { path =>
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let t = form_tokenizer(.Qwen35)?
+        let c = talk_config(2)
+        c.vocab = t.pieces.len()
+        let f = talk_fixture(c)?
+        let engine = Engine { model: model_from_source(fixture_source(f), c)?, vision: .Some(read_vision(path)?) }
+        defer close_eyes(engine)
+        work(engine, t, f, std.path.parent(path)?)?
+    })?
+}
+
+priv fn fixture_source(f: Fixture) -> Source { Source { data: f.data.view_of(), index: f.index.clone(), inspect: false } }
+
+priv fn seer_session(engine: Engine, f: Fixture, copies: u64 = COPIES) -> Session needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    let c = engine.model.config
+    let s = session(c, 512, true, copies)?
+    s.gpu = .Some(gpu_session(fixture_source(f), c, 512, copies)?)
+    move s
+}
+
+priv fn about_picture(url: str, said: [(str, str)], limit: u64) -> str {
+    let list = "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"$url\"}},{\"type\":\"text\",\"text\":\"What is it?\"}]}"
+    for m in said { list = "$list,{\"role\":\"${m.0}\",\"content\":${std.json.encode(m.1)}}" }
+    "{\"max_tokens\":$limit,\"messages\":[$list]}"
+}
+
+test "a request about a picture opens it once and is answered from what the model sees" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        with_seer({ engine, t, f, _dir =>
+            let s = seer_session(engine, f)?
+            let opts = Options { capacity: 512, blind: "" }
+            let png = image.png_encode(test_picture(300, 200, false))?
+            let url = "data:image/png;base64,${std.enc.base64_str(png.view_of(), .Standard)}"
+
+            let first = api_prompt(about_picture(url, [], 1), t, opts, true)?
+            assert first.pictures.len() == 1 && first.pictures[0].pixels.is_empty()
+            open_new(mut first, s)?
+            let reply = api_reply(engine, t, first, mut s, 0, { _ => })?
+            assert reply.cached_tokens == 0 && reply.output_ids.len() == 1
+            // Nobody else has to know how the session tells pictures apart.
+            for id in reply.input_ids { assert id < engine.model.config.vocab }
+            fetch_scores(mut s)
+            let rows = plain_see(small_eyes(), picture_pixels(first.pictures[0])?, first.pictures[0].rows, first.pictures[0].cols)?
+            assert max_difference(s.logits, plain_read(engine.model, first.prompt, [rows.clone()])?) < UNITS_GAP
+
+            // The next question, for which the model remembers the picture.
+            let next = api_prompt(about_picture(url, [("assistant", "A cat."), ("user", "Are you sure?")], 1), t, opts, true)?
+            open_new(mut next, s)?
+            assert next.pictures.len() == 1 && next.pictures[0].pixels.is_empty()
+            let more = api_reply(engine, t, next, mut s, 0, { _ => })?
+            assert more.cached_tokens > next.pictures[0].rows*next.pictures[0].cols
+            fetch_scores(mut s)
+            assert max_difference(s.logits, plain_read(engine.model, next.prompt, [move rows])?) < UNITS_GAP
+
+            // A client can ask to read everything again.
+            let again = api_prompt(about_picture(url, [], 1).replace("{\"max_tokens\"", "{\"cache_prompt\":false,\"max_tokens\""), t, opts, true)?
+            open_new(mut again, s)?
+            assert !again.pictures[0].pixels.is_empty()
+            assert api_reply(engine, t, again, mut s, 0, { _ => })?.cached_tokens == 0
+
+            // The damage is in the middle, so only opening the file shows it.
+            let pos = s.pos
+            let bytes = png.view_of().to_vec()
+            bytes[bytes.len()/2] ^= 255
+            let broken = api_prompt(about_picture("data:image/png;base64,${std.enc.base64_str(bytes, .Standard)}", [], 1), t, opts, true)?
+            let reason = try { open_new(mut broken, s)?; "" } catch { Problem { message } => message }
+            std.test.assert_eq_str("broken", reason, "a picture cannot be read. It must be a PNG, JPEG, WebP, GIF or BMP file")
+            assert s.pos == pos
+        })?
+    }
+}
+
+// What the model read for every reply of the command line, and how many tokens
+// it knew already.
+priv fn lines_read(t: Tokenizer) -> Vec<(str, u64)> needs { std.sys.Stdio.CaptureControl } fails { std.Malformed, std.json.Bad } {
+    let found: Vec<(str, u64)> = []
+    for line in std.sys.Stdio.Capture.stdout_text()?.split("\n") {
+        if line.is_empty() { continue }
+        let j = std.json.Cursor.new(line)
+        let ids: Vec<u64> = []
+        let left = j.field("input_ids")?
+        while left.next_elem()? is .Some(id) { ids.push(id.as_u64()?) }
+        found.push((shown(t, ids), j.field("cached_tokens")?.as_u64()?))
+    }
+    std.sys.Stdio.Capture.clear_stdout()
+    move found
+}
+
+test "the command line shows pictures with a prompt, in a chat and with every prompt of a batch" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        provide { std.sys.Stdio.Capture } { with_seer({ engine, t, f, dir =>
+            std.sys.Fs.write_atomic("$dir/one two.png", image.png_encode(test_picture(300, 200, false))?.view_of())?
+            std.sys.Fs.write_atomic("$dir/tall.png", image.png_encode(test_picture(100, 500, false))?.view_of())?
+            let start = "«im_start»user\n«vision_start»«image_pad 70»«vision_end»"
+            let end = "«im_end»\n«im_start»assistant\n«think»\n\n«/think»\n\n"
+            let opts = Options { capacity: 512, metal: true, json: true, limit: 1, blind: "", images: ["$dir/one two.png"] }
+            for mode in 0..3 {
+                opts.chat = mode == 1
+                opts.batch = mode == 2
+                if mode == 1 { std.sys.Stdio.Capture.feed_text("What is it?\n/image $dir/tall.png\nAnd this?\n/reset\nHello\n") }
+                if mode == 2 { std.sys.Stdio.Capture.feed_text("What is it?\nWhich color?\n") }
+                let chat = Conversation { state: seer_session(engine, f, if mode == 1 { COPIES } else { 0 })?, rng: std.rand.seeded(1) }
+                show_files(mut chat, opts)?
+                execute(engine, move chat, t, opts, "What is it?", 0)?
+                let read = lines_read(t)?
+                std.test.assert_eq_str("first", read[0].0, "${start}What is it?$end")
+                assert read[0].1 == 0 && read.len() == [1u64, 3, 2][mode]
+                if mode == 1 {
+                    // The model goes on behind the first picture. After a reset
+                    // there is none.
+                    assert read[1].1 == 77 && read[1].0.ends_with("«im_end»\n«im_start»user\n«vision_start»«image_pad 72»«vision_end»And this?$end")
+                    assert !std.text.contains(read[1].0, "«image_pad 70»")
+                    assert read[2].1 == 0 && read[2].0 == "«im_start»user\nHello$end"
+                }
+                if mode == 2 { assert read[1].1 == 0 && read[1].0 == "${start}Which color?$end" }
+            }
+
+            // A person can try again after a mistake.
+            opts = Options { capacity: 512, metal: true, chat: true, limit: 1, blind: "" }
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("/image\n/image $dir/none.png\n/image '$dir/tall.png' \nWhat is it?\n/exit\n")
+            let chat = Conversation { state: seer_session(engine, f)?, rng: std.rand.seeded(1) }
+            execute(engine, move chat, t, opts, "", 0)?
+            let said = std.sys.Stdio.Capture.stderr_text()?
+            for part in ["/image photo.jpg", "cannot read '$dir/none.png'", "72 tokens"] { assert std.text.contains(said, part) }
+
+            // A message that is refused takes its pictures with it, but not
+            // those from before.
+            chat = Conversation { state: seer_session(engine, f)?, rng: std.rand.seeded(1) }
+            let _ = show_file(mut chat, opts, "$dir/one two.png")?
+            turn(engine, t, opts, mut chat, "What is it?", 0.0)?
+            let damaged = image.png_encode(test_picture(100, 500, false))?.view_of().to_vec()
+            damaged[damaged.len()/2] ^= 255
+            std.sys.Fs.write_atomic("$dir/damaged.png", damaged.view_of())?
+            for case in [("tall.png", "a ".repeat(600), "does not fit"), ("damaged.png", "a ".repeat(600), "does not fit"), ("damaged.png", "And this?", "cannot be read")] {
+                let _ = show_file(mut chat, opts, "$dir/${case.0}")?
+                assert chat.pictures.len() == 2
+                let reason = try { turn(engine, t, opts, mut chat, case.1, 0.0)?; "" } catch { Problem { message } => message, _ => ? }
+                assert std.text.contains(reason, case.2)
+                assert chat.pictures.len() == 1 && chat.shown.is_empty() && chat.said.len() == 2
+            }
+        })? }
+    }
+}

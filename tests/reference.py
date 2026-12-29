@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -41,6 +42,10 @@ MESSAGES = [
     + "Reply with only the secret word.",
     "Return the Python expression for the squares of the numbers 1 through 5.",
 ]
+
+
+# The most tokens that a picture may take in the comparison.
+PICTURE_TOKENS = 1024
 
 
 def command(args, text=None):
@@ -182,6 +187,154 @@ def hf_reference(exe, model_path, metal=False, incremental=False):
     )
 
 
+def draw_pictures(folder):
+    """One picture keeps its size, one is made smaller and one larger."""
+    from PIL import Image, ImageDraw
+
+    shapes = Image.new("RGB", (416, 288), "white")
+    pen = ImageDraw.Draw(shapes)
+    pen.rectangle((20, 30, 150, 140), fill="red")
+    pen.ellipse((230, 20, 390, 180), fill="blue")
+    pen.text((30, 200), "Blood Runner 42", fill="black", font_size=48)
+
+    ramp = Image.linear_gradient("L").resize((1900, 1100))
+    sky = Image.merge("RGB", (ramp, ramp.rotate(180), Image.new("L", ramp.size, 200)))
+    ImageDraw.Draw(sky).ellipse((1300, 150, 1650, 500), fill="yellow")
+
+    sign = Image.new("RGB", (150, 61), "darkgreen")
+    ImageDraw.Draw(sign).text((12, 4), "EXIT", fill="white", font_size=46)
+
+    paths = {}
+    for name, picture in (("shapes", shapes), ("sky", sky), ("sign", sign)):
+        paths[name] = Path(folder) / f"{name}.png"
+        picture.save(paths[name])
+    return paths
+
+
+def fit_picture(processor, path):
+    """Resize with Pillow, as Qwen's first processor and the runner do.
+
+    Transformers now uses torchvision. It rounds a few pixels differently, which
+    is enough to change a reply where two tokens are almost equally likely.
+    """
+    from PIL import Image
+
+    picture = Image.open(path).convert("RGB")
+    fitted = processor.image_processor(images=[picture], return_tensors="pt")
+    _, rows, cols = fitted["image_grid_thw"][0].tolist()
+    return picture.resize((16 * cols, 16 * rows), Image.Resampling.BICUBIC)
+
+
+def picture_reference(exe, model_path, photos):
+    """The same comparison for messages with pictures."""
+    import torch
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    with tempfile.TemporaryDirectory() as folder:
+        drawn = draw_pictures(folder)
+        talks = [
+            [
+                (["shapes"], "Which shapes and which text do you see?"),
+                ([], "What color is the circle?"),
+                (["sign"], "And what does this sign say?"),
+            ],
+            [(["sky"], "Describe this picture in one sentence.")],
+            [(["sign", "shapes"], "What is different between these two pictures?")],
+            *([([photo], "Describe this picture.")] for photo in photos),
+        ]
+        lines = []
+        for talk in talks:
+            lines.append("/reset")
+            for pictures, text in talk:
+                lines += [f"/image {drawn.get(name, name)}" for name in pictures]
+                lines.append(text)
+        limits = ("--ctx", 8192, "--image-tokens", PICTURE_TOKENS)
+        output = command(
+            [exe, "--model", model_path, "--metal", *limits]
+            + ["--chat", "--json", "-n", CAP],
+            "\n".join(lines) + "\n",
+        )
+        turns = [json.loads(line) for line in output.splitlines()]
+        assert len(turns) == sum(map(len, talks))
+
+        processor = AutoProcessor.from_pretrained(
+            model_path, local_files_only=True, trust_remote_code=False
+        )
+        processor.image_processor.size = {
+            "shortest_edge": 64 * 32 * 32,
+            "longest_edge": PICTURE_TOKENS * 32 * 32,
+        }
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_path,
+            dtype=torch.float32,
+            attn_implementation="eager",
+            local_files_only=True,
+            trust_remote_code=False,
+        ).eval()
+        tokenizer = processor.tokenizer
+        stop_ids = {
+            tokenizer.convert_tokens_to_ids(s) for s in ("<|endoftext|>", "<|im_end|>")
+        }
+        total = 0
+        for talk in talks:
+            history, cached = [], []
+            for pictures, text in talk:
+                turn = turns.pop(0)
+                shown = [
+                    {
+                        "type": "image",
+                        "image": fit_picture(processor, drawn.get(name, name)),
+                    }
+                    for name in pictures
+                ]
+                history.append(
+                    {
+                        "role": "user",
+                        "content": [*shown, {"type": "text", "text": text}],
+                    }
+                )
+                inputs = processor.apply_chat_template(
+                    history,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                    tokenize=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                )
+                ids = inputs["input_ids"][0].tolist()
+                prefix = turn["cached_tokens"]
+                assert (prefix > 0) == (len(history) > 1)
+                equal("prompt", cached[:prefix] + turn["input_ids"], ids)
+                reply = turn["output_ids"]
+                stop = turn["stop_id"]
+                count = len(reply) + int(stop is not None)
+                assert count == CAP or stop in stop_ids
+                # Pictures come before the reply, so it only adds plain text.
+                extra = torch.tensor([reply[: count - 1]], dtype=torch.long)
+                for name, value in (
+                    ("input_ids", extra),
+                    ("attention_mask", torch.ones_like(extra)),
+                    ("mm_token_type_ids", torch.zeros_like(extra)),
+                ):
+                    inputs[name] = torch.cat((inputs[name], value), 1)
+                with torch.inference_mode():
+                    logits = model(**inputs, use_cache=False, logits_to_keep=count)
+                choices = logits.logits[0].argmax(-1).tolist()
+                equal("reply", reply + [stop] * (stop is not None), choices)
+                cached = ids + (reply if stop is not None else reply[:-1])
+                history.append(
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": turn["text"]}],
+                    }
+                )
+                total += count
+                print(
+                    f"Matched {len(ids)} input tokens and {turn['text']!r}", flush=True
+                )
+    print(f"Matched {total} greedy decisions about pictures")
+
+
 def gguf_reference(exe, model, runtime, metal=False):
     args = [exe, "--model", model, *(["--metal"] if metal else [])]
     common = ["--offline", "-m", model, "--no-escape"]
@@ -247,6 +400,14 @@ if __name__ == "__main__":
         "--hf", type=Path, help="local Qwen2.5-0.5B-Instruct or Qwen3.5-0.8B snapshot"
     )
     parser.add_argument(
+        "--pictures",
+        action="store_true",
+        help="compare replies about pictures, with Qwen3.5 and --metal",
+    )
+    parser.add_argument(
+        "--photo", type=Path, action="append", default=[], help="one more picture"
+    )
+    parser.add_argument(
         "--gguf", type=Path, help="local Unsloth Qwen3-0.6B-Q4_K_M.gguf"
     )
     parser.add_argument(
@@ -257,7 +418,12 @@ if __name__ == "__main__":
         parser.error("pass --hf and/or --gguf")
     if a.gguf and not a.llama:
         parser.error("--gguf requires --llama")
-    if a.hf:
+    if a.pictures and not (a.hf and a.metal):
+        parser.error("--pictures requires --hf and --metal")
+    if a.pictures:
+        photos = [photo.resolve() for photo in a.photo]
+        picture_reference(a.bin.resolve(), a.hf.resolve(), photos)
+    elif a.hf:
         hf_reference(a.bin.resolve(), a.hf.resolve(), a.metal, a.incremental)
     if a.gguf:
         gguf_reference(a.bin.resolve(), a.gguf.resolve(), a.llama.resolve(), a.metal)

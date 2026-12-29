@@ -34,6 +34,10 @@ priv struct Session {
     priv history: Vec<u64> = []
     priv rewinds: bool
     priv copies: Vec<u64> = []
+    // The pictures of the last prompt. The GPU's table of angles is for them.
+    priv shown: Vec<Shown> = []
+    // What all pictures need, from the first one on.
+    priv eyes: Option<GpuVision> = .None
     priv saved: Vec<Recurrent> = []
     priv recurrent: Recurrent
     priv delta: DeltaBuffers
@@ -170,23 +174,24 @@ priv fn block(c: Config, layer: Layer, index: u64, mut s: Session, n: u64) needs
 /// copies of the recurrent state on the way. On the CPU, prompts and single
 /// tokens share one causal path, and only the final row of the final chunk
 /// needs a vocabulary projection. A failure forgets the conversation.
-priv fn forward(engine: Engine, mut s: Session, ids: [u64], saves: Vec<Save> = []) needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+priv fn forward(engine: Engine, mut s: Session, ids: [u64], saves: Vec<Save> = [], seen: Vec<Seen> = []) needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
     let model = engine.model
     let c = model.config
     if ids.is_empty() || ids.len() > s.capacity - s.pos {
         fail Problem { message: "empty input or exhausted context" }
     }
     for id in ids {
-        if id >= c.vocab { fail Problem { message: "token $id is outside the vocabulary" } }
+        // Only the GPU can read pictures.
+        if (if s.gpu.is_some() { plain(id) } else { id }) >= c.vocab { fail Problem { message: "token $id is outside the vocabulary" } }
     }
     errdefer forget(mut s)
     for save in saves { s.copies[save.place] = 0 }
     for i in 0..ids.len() { s.history[s.pos+i] = ids[i] }
-    run_tokens(engine, mut s, ids, saves)?
+    run_tokens(engine, mut s, ids, saves, seen)?
     for save in saves { s.copies[save.place] = save.at }
 }
 
-priv fn run_tokens(engine: Engine, mut s: Session, ids: [u64], saves: Vec<Save>) needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+priv fn run_tokens(engine: Engine, mut s: Session, ids: [u64], saves: Vec<Save>, seen: Vec<Seen>) needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
     let model = engine.model
     let c = model.config
     if s.gpu is .Some(gpu) {
@@ -197,9 +202,9 @@ priv fn run_tokens(engine: Engine, mut s: Session, ids: [u64], saves: Vec<Save>)
         s.best = .None
         if gpu.qwen4 is .Some(q) {
             let .Some(files) = engine.files else { fail Problem { message: "missing Qwen4 weight files" } }
-            row = q4_forward(gpu, q, c, files, mut s.history, s.pos, ids.len(), saves, mut s.ahead, mut s.experts, mut s.timing)?
+            row = q4_forward(gpu, q, c, files, mut s.history, s.pos, ids.len(), saves, seen, mut s.ahead, mut s.experts, mut s.timing)?
         } else if gpu.small is .Some(small) {
-            row = small_forward(gpu, small, c, mut s.lead, s.pos, ids, saves, s.greedy, mut s.timing)?
+            row = small_forward(gpu, small, c, mut s.lead, s.pos, ids, saves, seen, s.greedy, mut s.timing)?
         }
         let token = gpu_token(gpu, c.vocab, row)?
         if s.greedy { s.best = .Some(Best { token, row }) } else { gpu_row(gpu.logits, row, mut s.logits) }

@@ -29,6 +29,17 @@ priv enum Place {
     Word { low: u64, high: u64, at: u64 }
     Text { letters: Letters }
     Number { digits: Digits }
+    // The places in a call that JSON does not have. First, a tag that started
+    // at this place in the reply. It is a parameter's or ends the call. Then one
+    // with a name that the schema does not list.
+    Tag { start: u64 }
+    OtherTag { letters: Letters }
+    // Before or in something that ends with a certain text: arguments in JSON,
+    // or the value between two tags. Then comes this text.
+    Framed { index: u64 }
+    Tail { at: u64 }
+    // In a text without quotes that has so many bytes of its closing tag.
+    Plain { letters: Letters, seen: u64 }
 }
 
 // One way to read the reply so far.
@@ -40,6 +51,8 @@ priv struct Reading {
     // Where the value starts in the reply.
     priv start: u64
     priv place: Place
+    // Where the tags of the parameters start that a call has so far.
+    priv given: Vec<u64> = []
 }
 
 priv struct Guide {
@@ -74,9 +87,11 @@ priv const FULL_GAP: u64 = 42
 // Many choices that begin alike would make each byte slow.
 priv const MOST_READINGS: u64 = 256
 
-priv fn guide() -> Guide {
-    Guide { open: [Reading { shape: 0, parent: .None, start: 0, place: .Start }], starts: Vec.filled(512, .None) }
+priv fn guide(shape: u64) -> Guide {
+    Guide { open: [Reading { shape, parent: .None, start: 0, place: .Start }], starts: Vec.filled(512, .None) }
 }
+
+priv fn moved(r: Reading, place: Place) -> Reading { Reading { place, ..r.clone() } }
 
 /// Whether the reply is a whole value as it stands.
 priv fn guide_done(g: Guide) -> bool {
@@ -133,7 +148,7 @@ priv fn guide_tries(s: Schema, mut g: Guide, piece: [u8], whole: bool) -> bool {
 }
 
 priv fn cuts_pattern(s: Schema, r: Reading) -> bool {
-    let .Text { letters } = r.place else { return false }
+    let letters = match r.place { .Text { letters } | .Plain { letters, .. } => letters, _ => { return false } }
     let .Text { patterns, .. } = s.shapes[r.shape] else { return false }
     !patterns.is_empty() && !(letters.letter is .Whole)
 }
@@ -174,8 +189,10 @@ priv fn next_gap(gap: u64, b: u8) -> Option<u64> {
 // Where a reading stands after white space, if some can come here.
 priv fn in_gap(s: Schema, r: Reading) -> Option<Reading> {
     match r.place {
-        .End | .Open | .Comma { .. } | .Value { .. } | .Closing => .Some(r.clone())
-        .After { next } => if may_close(s.shapes[r.shape], next) { .Some(Reading { place: .Closing, ..r }) } else { .None }
+        .Open | .Comma { .. } | .Value { .. } | .Closing => .Some(r.clone())
+        .After { next } => if may_close(s.shapes[r.shape], next) { .Some(moved(r, .Closing)) } else { .None }
+        // After a call comes a token of its own.
+        .End => if s.shapes[s.root] is .Calls { .. } { .None } else { .Some(r.clone()) }
         _ => .None
     }
 }
@@ -205,7 +222,7 @@ priv fn read_byte(s: Schema, mut g: Guide, r: Reading, b: u8) {
     let shape = s.shapes[r.shape]
     let closes = b == if shape is .List { .. } { ']' } else { '}' }
     match r.place {
-        .Start => start_value(s, mut g, s.root, .None, b)
+        .Start => start_value(s, mut g, r.shape, .None, b)
         .End => {}
         .Open => {
             if closes { if may_close(shape, 0) { end_value(mut g, r.parent) } } else { start_part(s, mut g, r, 0, b) }
@@ -218,31 +235,31 @@ priv fn read_byte(s: Schema, mut g: Guide, r: Reading, b: u8) {
             if b == '"' && l.letter is .Whole {
                 let name = said_text(g.said.view_of()[l.start+1..g.said.len()-1])
                 if field_named(fields, name).is_none() && !has_field(g.said.view_of()[r.start..g.said.len()], name) {
-                    keep(mut g, Reading { place: .Colon { index: fields.len() }, ..r })
+                    keep(mut g, moved(r, .Colon { index: fields.len() }))
                 }
-            } else if read_letter(mut l, b) { keep(mut g, Reading { place: .OtherName { letters: l }, ..r }) }
+            } else if read_letter(mut l, b) { keep(mut g, moved(r, .OtherName { letters: l })) }
         }
-        .Colon { index } => { if b == ':' { keep(mut g, Reading { place: .Value { index }, ..r }) } }
+        .Colon { index } => { if b == ':' { keep(mut g, moved(r, .Value { index })) } }
         .Value { index } => {
             let .Object { fields, rest, .. } = shape else { return }
             start_inner(s, mut g, r, if index < fields.len() { fields[index].shape } else { rest }, b)
         }
         .After { next } => {
             if closes { if may_close(shape, next) { end_value(mut g, r.parent) } }
-            else if b == ',' && may_go_on(shape, next) { keep(mut g, Reading { place: .Comma { next }, ..r }) }
+            else if b == ',' && may_go_on(shape, next) { keep(mut g, moved(r, .Comma { next })) }
         }
         .Closing => { if closes { end_value(mut g, r.parent) } }
         .Word { low, high, at } => {
-            let .Words { texts } = shape else { return }
+            let texts = match shape { .Words { texts } => texts, .Calls { heads, .. } => heads, _ => { return } }
             // The texts are in order, so those that go on with this byte are
             // next to each other. The shortest comes first.
             let from = first_text(texts, low, high, at, b.to_u64())
             let to = first_text(texts, from, high, at, b.to_u64()+1)
             if from < to && texts[from].len() == at+1 {
-                end_value(mut g, r.parent)
+                if shape is .Calls { .. } { open_call(s, mut g, r, from) } else { end_value(mut g, r.parent) }
                 from += 1
             }
-            if from < to { keep(mut g, Reading { place: .Word { low: from, high: to, at: at+1 }, ..r }) }
+            if from < to { keep(mut g, moved(r, .Word { low: from, high: to, at: at+1 })) }
         }
         .Text { letters } => read_text_byte(s, mut g, r, letters, b)
         .Number { digits } => {
@@ -253,8 +270,13 @@ priv fn read_byte(s: Schema, mut g: Guide, r: Reading, b: u8) {
             if !read_digit(mut d, b, whole, free) { return }
             let .Some(span) = side(limits, d.minus) else { return }
             if d.at is .Whole | .Part | .PowerDigits && meets(span, step, d.size, d.size) { end_value(mut g, r.parent) }
-            if number_goes_on(d, whole, free, span, step) { keep(mut g, Reading { place: .Number { digits: d }, ..r }) }
+            if number_goes_on(d, whole, free, span, step) { keep(mut g, moved(r, .Number { digits: d })) }
         }
+        .Tag { start } => read_tag(s, mut g, r, start)
+        .OtherTag { letters } => read_other_tag(s, mut g, r, letters, b)
+        .Framed { index } => start_framed(s, mut g, r, index, b)
+        .Tail { at } => read_tail(s, mut g, r, at, b)
+        .Plain { letters, seen } => read_plain(s, mut g, r, letters, seen, b)
     }
 }
 
@@ -273,9 +295,9 @@ priv fn start_value(s: Schema, mut g: Guide, shape: u64, parent: Option<u64>, b:
     let r = Reading { shape, parent, start: g.said.len()-1, place: .Open }
     match s.shapes[shape] {
         .Union { choices } => { for choice in choices { start_value(s, mut g, choice, parent, b) } }
-        .Words { texts } => read_byte(s, mut g, Reading { place: .Word { low: 0, high: texts.len(), at: 0 }, ..r }, b)
-        .Number { .. } => read_byte(s, mut g, Reading { place: .Number { digits: Digits {} }, ..r }, b)
-        .Text { .. } => { if b == '"' { keep(mut g, Reading { place: .Text { letters: Letters { start: r.start } }, ..r }) } }
+        .Words { texts } | .Calls { heads: texts, .. } => read_byte(s, mut g, moved(r, .Word { low: 0, high: texts.len(), at: 0 }), b)
+        .Number { .. } => read_byte(s, mut g, moved(r, .Number { digits: Digits {} }), b)
+        .Text { .. } => { if b == '"' { keep(mut g, moved(r, .Text { letters: Letters { start: r.start } })) } }
         .List { .. } => { if b == '[' { keep(mut g, r) } }
         .Object { .. } => { if b == '{' { keep(mut g, r) } }
         .Both { .. } => {}
@@ -293,13 +315,13 @@ priv fn start_part(s: Schema, mut g: Guide, r: Reading, next: u64, b: u8) {
     match s.shapes[r.shape] {
         .List { first, rest, most, .. } => {
             if next >= most { return }
-            start_inner(s, mut g, Reading { place: .Value { index: next }, ..r }, if next < first.len() { first[next] } else { rest }, b)
+            start_inner(s, mut g, moved(r, .Value { index: next }), if next < first.len() { first[next] } else { rest }, b)
         }
         .Object { rest, needed, .. } => {
             if b != '"' { return }
             let start = g.said.len()-1
             read_name(s, mut g, r, next, start)
-            if rest != NOTHING && next >= needed { keep(mut g, Reading { place: .OtherName { letters: Letters { start } }, ..r }) }
+            if rest != NOTHING && next >= needed { keep(mut g, moved(r, .OtherName { letters: Letters { start } })) }
         }
         _ => {}
     }
@@ -313,7 +335,7 @@ priv fn read_name(s: Schema, mut g: Guide, r: Reading, next: u64, start: u64) {
     for i in std.num.min(next, fields.len())..fields.len() {
         if fields[i].shape != NOTHING && std.bytes.starts_with(std.bytes.of_str(fields[i].text), said) {
             let place = if said.len() == fields[i].text.len() { Place.Colon { index: i } } else { Place.Name { next: i, start } }
-            keep(mut g, Reading { place, ..r })
+            keep(mut g, moved(r, place))
             return
         }
         if fields[i].needed { return }
@@ -326,7 +348,11 @@ priv fn end_value(mut g: Guide, parent: Option<u64>) {
         return
     }
     let around = g.parents[i]
-    if around.place is .Value { index } { keep(mut g, Reading { place: .After { next: index+1 }, ..around }) }
+    match around.place {
+        .Value { index } => keep(mut g, moved(around, .After { next: index+1 }))
+        .Framed { .. } => keep(mut g, moved(around, .Tail { at: 0 }))
+        _ => {}
+    }
 }
 
 // Whether the part of an object that is there has a field with this name.
@@ -358,5 +384,5 @@ priv fn read_text_byte(s: Schema, mut g: Guide, r: Reading, letters: Letters, b:
             if !patterns_fit(s.patterns, patterns, text, ends || l.count == most) { return }
         }
     }
-    if ends { end_value(mut g, r.parent) } else { keep(mut g, Reading { place: .Text { letters: l }, ..r }) }
+    if ends { end_value(mut g, r.parent) } else { keep(mut g, moved(r, .Text { letters: l })) }
 }

@@ -4,6 +4,7 @@ priv struct ApiPrompt {
     priv model: str
     priv options: Options
     priv prompt: Prompt
+    priv pictures: Vec<Picture>
     priv fresh: bool
     priv stream: bool
     priv include_usage: bool
@@ -20,7 +21,7 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     let supported: Vec<str> = [
         "model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_k",
         "stream", "stream_options", "seed", "n", "user", "top_p", "frequency_penalty", "presence_penalty", "cache_prompt",
-        "response_format", "reasoning_effort",
+        "response_format", "reasoning_effort", "stop", "tools", "tool_choice", "parallel_tool_calls",
     ]
     let fields = j
     while true {
@@ -51,42 +52,28 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     let stream = j.bool_or("stream", false)?
     let usage = if j.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
     if j.opt_field("response_format")? is .Some(format) { opts.schema = read_format(format)? }
-    let messages = j.field("messages")?
-    let ids: Vec<u64> = []
-    let system: u64 = 0
-    let user: u64 = 0
-    let first = true
-    let ends_with_user = false
-    while true {
-        let .Some(m) = messages.next_elem()? else { break }
-        let said = m.field("role")?.as_str()?
-        // A newer name for the same role.
-        let role = if said == "developer" { "system" } else { said }
-        let content = message_text(m.field("content")?)?
-        if (role != "user" && role != "assistant" && !(first && role == "system")) ||
-            m.opt_field("tool_calls")?.is_some() {
-            fail Problem { message: "expected text user/assistant messages and an optional initial system message" }
-        }
-        if first && role != "system" {
-            system_prefix(t, mut ids, opts, qwen3)?
-            system = ids.len()
-        }
-        if first && role == "system" && t.qwen4 { message(t, mut ids, "system", QWEN4_EFFORT)? }
-        if role == "user" { user = ids.len() }
-        message(t, mut ids, role, content)?
-        if role == "system" { system = ids.len() }
-        first = false
-        ends_with_user = role == "user"
-        if ids.len() >= opts.capacity { fail too_long(opts) }
+    if j.opt_field("stop")? is .Some(stop) {
+        opts.stop = if stop.kind()? is .Str { [stop.as_str()?] } else { read_strings(stop)? }
+        let size: u64 = 0
+        for text in opts.stop { size += text.len() }
+        if size > MOST_STOPS { fail Problem { message: "the texts to stop at are longer than ${MOST_STOPS/1024} KiB together" } }
     }
-    if !ends_with_user { fail Problem { message: "last message must be from the user" } }
-    let reply = ids.len()
-    assistant_prefix(t, mut ids, qwen3)?
-    if ids.len() >= opts.capacity { fail too_long(opts) }
+    let pictures: Vec<Picture> = []
+    let messages = read_messages(j.field("messages")?, base, mut pictures)?
+    if messages.is_empty() || messages[messages.len()-1].role is .System | .Assistant {
+        fail Problem { message: "the last message must be from the user or a tool" }
+    }
+    let form = chat_form(t, qwen3)
+    let tools = read_tools(t, form, j)?
+    opts.calls = move tools.rules
+    sort_results(mut messages)
+    let prompt = chat_prompt(t, form, tools.shown, add_system(opts, form, move messages), opts.capacity)?
+    if prompt.ids.len() >= opts.capacity { fail too_long(opts) }
     ApiPrompt {
         model
         options: move opts
-        prompt: Prompt { ids: move ids, marks: prompt_marks(system, user, reply), reply }
+        prompt: move prompt
+        pictures: move pictures
         fresh: !j.bool_or("cache_prompt", true)?
         stream
         include_usage: usage
@@ -105,18 +92,78 @@ priv fn is_off(value: std.json.Cursor) -> bool fails { std.json.Bad } {
     }
 }
 
-// A message is one text or a list of texts, which the models' own templates
-// put together without anything between them.
-priv fn message_text(content: std.json.Cursor) -> str fails { Problem, std.json.Bad } {
-    if !(content.kind()? is .Array) { return content.as_str()? }
-    let text = ""
+priv fn read_messages(list: std.json.Cursor, opts: Options, mut pictures: Vec<Picture>) -> Vec<Message> fails { Problem, std.json.Bad } {
+    let messages: Vec<Message> = []
+    let left = list
+    while left.next_elem()? is .Some(m) { messages.push(read_message(m, opts, mut pictures)?) }
+    move messages
+}
+
+priv fn read_message(m: std.json.Cursor, opts: Options, mut pictures: Vec<Picture>) -> Message fails { Problem, std.json.Bad } {
+    let name = m.field("role")?.as_str()?
+    let role = match name {
+        // A newer name for the same role.
+        "system" | "developer" => Role.System
+        "user" => Role.User
+        "assistant" => Role.Assistant
+        "tool" => Role.Tool
+        _ => { fail Problem { message: "unknown role '$name'" } }
+    }
+    if m.opt_field("function_call")?.is_some() { fail Problem { message: "a message has a 'function_call'. Use 'tool_calls'" } }
+    let calls: Vec<ToolCall> = []
+    if m.opt_field("tool_calls")? is .Some(list) {
+        if !(role is .Assistant) { fail Problem { message: "a message with the role '$name' has tool calls" } }
+        let left = list
+        while left.next_elem()? is .Some(call) { calls.push(read_call(call)?) }
+    }
+    let parts: Vec<Content> = []
+    if m.opt_field("content")? is .Some(content) { parts = message_parts(content, role, opts, mut pictures)? }
+    else if !(role is .Assistant) { fail Problem { message: "a message with the role '$name' has no content" } }
+    Message { role, parts: move parts, calls: move calls, call: m.str_or("tool_call_id", "")? }
+}
+
+// A message is one text or a list of texts and pictures.
+priv fn message_parts(content: std.json.Cursor, role: Role, opts: Options, mut pictures: Vec<Picture>) -> Vec<Content> fails { Problem, std.json.Bad } {
+    if !(content.kind()? is .Array) { return [.Text { text: content.as_str()? }] }
+    let parts: Vec<Content> = []
     let left = content
     while left.next_elem()? is .Some(part) {
         let kind = part.field("type")?.as_str()?
-        if kind != "text" { fail Problem { message: "a message has a part of the type '$kind', and only text is supported" } }
-        text.push(part.field("text")?.as_str()?)
+        match kind {
+            "text" => { parts.push(.Text { text: part.field("text")?.as_str()? }) }
+            "image_url" => {
+                if role is .System | .Assistant { fail Problem { message: "only messages of the user and of tools can have pictures" } }
+                parts.push(.Picture { shown: message_picture(part.field("image_url")?, opts, mut pictures)? })
+            }
+            _ => { fail Problem { message: "a message has a part of the type '$kind', and only texts and pictures are supported" } }
+        }
     }
-    text
+    move parts
+}
+
+priv fn message_picture(source: std.json.Cursor, opts: Options, mut pictures: Vec<Picture>) -> Shown fails { Problem, std.json.Bad } {
+    let detail = source.str_or("detail", "auto")?
+    let most = match detail {
+        "auto" | "high" => most_picture(opts)
+        // OpenAI's own models take a small version for this, too.
+        "low" => std.num.min(most_picture(opts), 256)
+        _ => { fail Problem { message: "unknown picture detail '$detail'" } }
+    }
+    if !opts.blind.is_empty() { fail Problem { message: opts.blind.clone() } }
+    add_picture(mut pictures, read_data_url(source.field("url")?.as_str()?)?, most)?
+}
+
+// A call that the model made before. Its arguments are a JSON object, mostly as
+// a text that has one.
+priv fn read_call(call: std.json.Cursor) -> ToolCall fails { Problem, std.json.Bad } {
+    let kind = call.str_or("type", "function")?
+    if kind != "function" { fail Problem { message: "a tool call has the type '$kind', and only 'function' is supported" } }
+    let function = call.field("function")?
+    let arguments = ""
+    if function.opt_field("arguments")? is .Some(given) {
+        arguments = if given.kind()? is .Str { given.as_str()? } else { std.text.from_utf8_lossy(given.raw()?) }
+    }
+    ToolCall { id: call.str_or("id", "")?, name: function.field("name")?.as_str()?, arguments: move arguments }
 }
 
 // Clients look for these words, to try again with less.
@@ -141,12 +188,19 @@ priv fn read_format(format: std.json.Cursor) -> Option<Schema> fails { Problem, 
     .Some(any_object()?)
 }
 
+/// Open the pictures of a request that the model has not seen yet. A file that
+/// is broken shows it here at the latest, before the reply begins.
+priv fn open_new(mut request: ApiPrompt, s: Session) fails { Problem } {
+    let from = if request.fresh { 0 } else { known_tokens(s, request.prompt.ids) }
+    open_pictures(mut request.pictures, request.prompt.pictures, from)?
+}
+
 /// Answer a request. Its settings and its seed count for this reply only.
-priv fn api_reply(engine: Engine, t: Tokenizer, request: ApiPrompt, mut s: Session, started: u64, emit: str -> () fails E) -> Completion
+priv fn api_reply(engine: Engine, t: Tokenizer, request: ApiPrompt, mut s: Session, started: u64, emit: Vec<Output> -> () fails E) -> Completion
     needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, E } {
     if request.fresh { forget(mut s) }
     let rng = std.rand.seeded(request.options.seed)
-    generate(engine, t, request.options, mut s, mut rng, request.prompt, started, 0.0, emit)?
+    generate(engine, t, request.options, mut s, mut rng, request.prompt, request.pictures, started, 0.0, emit)?
 }
 
 priv fn api_usage(reply: Completion) -> str {
@@ -154,4 +208,24 @@ priv fn api_usage(reply: Completion) -> str {
     let input = cached+reply.input_ids.len()
     let output = sampled_count(reply)
     "{\"prompt_tokens\":$input,\"completion_tokens\":$output,\"total_tokens\":${input+output},\"prompt_tokens_details\":{\"cached_tokens\":$cached}}"
+}
+
+/// A new part of a reply for a client that reads along.
+priv fn api_delta(part: Output) -> str {
+    match part {
+        .Text { text } => "{\"content\":${std.json.encode(text)}}"
+        .Call { index, id, name } => "{\"tool_calls\":[{\"index\":$index,${api_call(id, name, "")}}]}"
+        .Arguments { index, text } => "{\"tool_calls\":[{\"index\":$index,\"function\":{\"arguments\":${std.json.encode(text)}}}]}"
+    }
+}
+
+priv fn api_message(text: str, calls: Vec<ToolCall>) -> str {
+    if calls.is_empty() { return "{\"role\":\"assistant\",\"content\":${std.json.encode(text)}}" }
+    let list = calls.map({ c => "{${api_call(c.id, c.name, c.arguments)}}" })
+    let content = if text.is_empty() { "null" } else { std.json.encode(text) }
+    "{\"role\":\"assistant\",\"content\":$content,\"tool_calls\":[${std.text.join(list, ",")}]}"
+}
+
+priv fn api_call(id: str, name: str, arguments: str) -> str {
+    "\"id\":\"$id\",\"type\":\"function\",\"function\":{\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(arguments)}}"
 }

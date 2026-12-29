@@ -25,7 +25,7 @@ priv fn read_text(at: std.json.Cursor, path: str, mut b: SchemaBuilder) -> Shape
     let patterns: Vec<u64> = []
     for source in [at.opt_str("pattern")? ?? "", format_pattern(at.opt_str("format")? ?? "")] {
         if source.is_empty() { continue }
-        let rule = read_pattern(source, path, mut b)?
+        let rule = read_pattern(source, path, mut b) catch { Problem { message } => { unsupported(b, message)?; continue } }
         least = std.num.max(least, rule.least)
         most = std.num.min(most, rule.most)
         if !patterns.contains(rule.scanner) { patterns.push(rule.scanner) }

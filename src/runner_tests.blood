@@ -29,6 +29,21 @@ test "a reply can take the rest of the context where it has to be whole" {
     assert (try parse_options(["--schema", "a.json", "--inspect"])).is_err()
 }
 
+test "pictures go with a message, and never with other kinds of input" {
+    let opts = parse_options(["--image", "a.png", "--image", "b.jpg", "--image-tokens", "64", "--mmproj", "m.gguf", "What is this?"])?
+    assert opts.images == ["a.png", "b.jpg"] && opts.image_tokens == .Some(64) && opts.mmproj == .Some("m.gguf")
+    for mode in ["--chat", "--batch", "--stdin"] { assert parse_options([mode.clone(), "--image", "a.png"])?.images.len() == 1 }
+    let ways: Vec<Vec<str>> = [["--raw", "hello"], ["--tokenize", "hello"], ["--tokenize-chat", "hello"], ["--inspect"], ["--list-models"], ["--serve", "0"]]
+    for way in ways {
+        let args: Vec<str> = ["--image", "a.png"]
+        for arg in way { args.push(arg.clone()) }
+        assert (try parse_options(args)).is_err()
+    }
+    assert parse_options(["--serve", "0", "--image-tokens", "4096", "--mmproj", "m.gguf"])?.image_tokens == .Some(4096)
+    for count in ["63", "4097", "many"] { assert (try parse_options(["--image-tokens", count.clone(), "hello"])).is_err() }
+    for flag in ["--image", "--mmproj"] { assert (try parse_options([flag.clone(), "", "hello"])).is_err() }
+}
+
 test "sampling stays in the top k and reproduces a fixed seed" {
     let opts = Options { temperature: 0.8, top_k: 2 }
     let a = std.rand.seeded(13)

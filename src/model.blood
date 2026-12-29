@@ -40,6 +40,7 @@ priv struct Model {
 priv struct Engine {
     priv model: Model
     priv files: Option<Qwen4Files> = .None
+    priv vision: Option<Vision> = .None
 }
 
 priv struct Source {

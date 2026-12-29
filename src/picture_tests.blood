@@ -1,0 +1,204 @@
+namespace brunner
+
+priv fn size_problem(w: u64, h: u64) -> str {
+    try { let _ = picture_size(w, h, 4096)?; "" } catch { Problem { message } => message }
+}
+priv fn file_problem(move data: Vec<u8>) -> str {
+    try { let _ = picture_pixels(read_picture(move data, 4096)?)?; "" } catch { Problem { message } => message }
+}
+priv fn url_problem(url: str) -> str {
+    try { let _ = read_data_url(url)?; "" } catch { Problem { message } => message }
+}
+
+// Colors that change from pixel to pixel, partly clear if wanted.
+priv fn test_picture(w: u32, h: u32, clear: bool) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        for value in [x*7+y*13, x*x+y, x*y, if clear { x*2+y } else { 255 }] { pixels.push((value%256).to_u8()) }
+    } }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn hex_sha256(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn push_number(mut b: std.bytes.Bytes, v: u64, bytes: u64, little: bool) {
+    for i in 0..bytes { b.push_byte((v>>8*(if little { i } else { bytes-1-i })&255).to_u8()) }
+}
+
+// A JPEG says how its camera was held in a small table that is a TIFF file.
+priv fn camera_photo(photo: image.Image, turn: u64, little: bool) -> Vec<u8> fails { image.Error } {
+    let table = std.bytes.Bytes.new()
+    table.push_str(if little { "II" } else { "MM" })
+    for item in [(42u64, 2u64), (8, 4), (2, 2)] { push_number(mut table, item.0, item.1, little) }
+    // The name of the maker comes first.
+    for item in [(0x010fu64, 2u64), (2, 2), (4, 4)] { push_number(mut table, item.0, item.1, little) }
+    table.push_str("abc\u{0}")
+    for item in [(0x0112u64, 2u64), (3, 2), (1, 4), (turn, 2), (0, 2), (0, 4)] { push_number(mut table, item.0, item.1, little) }
+    let file = image.jpeg_encode(photo, 95)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file.view_of()[0..2])
+    push_number(mut out, 0xffe1, 2, false)
+    push_number(mut out, table.len()+8, 2, false)
+    out.push_str("Exif\u{0}\u{0}")
+    out.push_bytes(table.view_of())
+    out.push_bytes(file.view_of()[2..file.len()])
+    out.into_vec()
+}
+
+test "a picture takes the tokens that Qwen's own processor gives it" {
+    // Width, height and limit, then the rows and columns of that processor.
+    let cases: Vec<[u64; 5]> = [
+        [640, 480, 4096, 15, 20], [4032, 3024, 4096, 55, 73], [4032, 3024, 1024, 27, 36], [256, 256, 4096, 8, 8]
+        [1, 1, 4096, 8, 8], [1, 200, 4096, 114, 1], [200, 1, 4096, 1, 114], [3456, 2234, 2048, 36, 56]
+        [48, 80, 4096, 11, 7], [1040, 1008, 4096, 32, 32], [1136, 1168, 1024, 32, 31], [8000, 40, 4096, 1, 250]
+        [100, 1000, 64, 25, 2], [12000, 60, 256, 1, 226], [1920, 1080, 256, 12, 21], [2048, 2048, 4096, 64, 64]
+        [2049, 2047, 4096, 64, 64], [2080, 2080, 4096, 64, 64], [270, 250, 4096, 8, 8]
+    ]
+    for c in cases { assert picture_size(c[0], c[1], c[2])? == (c[3], c[4]) }
+    for size in [(201u64, 1u64), (1, 201), (4000, 19)] { assert size_problem(size.0, size.1).contains("200 times") }
+}
+
+test "no picture takes more tokens than the limit" {
+    // Width, height and limit, then the rows and columns.
+    let cases: Vec<[u64; 5]> = [
+        // Qwen's processor makes these larger, to 12 × 6, 2 × 64 and 1 × 114.
+        [100, 200, 64, 11, 5], [63, 1, 64, 1, 63], [200, 1, 100, 1, 100]
+        // It leaves this one at 1 × 113.
+        [6400, 32, 64, 1, 64], [32, 6400, 64, 64, 1]
+    ]
+    for c in cases { assert picture_size(c[0], c[1], c[2])? == (c[3], c[4]) }
+    for most in 64..140 { for w in 1..60 { for h in 1..60 {
+        let (rows, cols) = picture_size(17*w, 17*h, most)?
+        assert rows > 0 && cols > 0 && rows*cols <= most
+    } } }
+}
+
+test "a picture has the pixels that Pillow would give it" {
+    let opaque = read_picture(image.png_encode(test_picture(100, 70, false))?, 4096)?
+    assert (opaque.rows, opaque.cols) == (7, 10)
+    let pixels = picture_pixels(opaque)?
+    assert pixels.len() == 224*320*4
+    assert hex_sha256(pixels.view_of()) == "2bb95f8e542369139c0ef133d6dcc4d94858b27ce76c937e070d3fd018a73185"
+    // What is clear shows a white page behind it.
+    let clear = read_picture(image.png_encode(test_picture(100, 70, true))?, 4096)?
+    assert hex_sha256(picture_pixels(clear)?.view_of()) == "5223daf500f56ba2f697ee28967265dfc228879097ab1b13004d81b576304f57"
+}
+
+test "a photo stands the way its camera was held" {
+    let sides: Vec<(u32, u32, Vec<u8>)> = [
+        (3, 2, [1, 2, 3, 4, 5, 6]), (3, 2, [3, 2, 1, 6, 5, 4]), (3, 2, [6, 5, 4, 3, 2, 1]), (3, 2, [4, 5, 6, 1, 2, 3])
+        (2, 3, [1, 4, 2, 5, 3, 6]), (2, 3, [4, 1, 5, 2, 6, 3]), (2, 3, [6, 3, 5, 2, 4, 1]), (2, 3, [3, 6, 2, 5, 1, 4])
+    ]
+    let pixels: Vec<u8> = []
+    for i in 1..7u8 { for channel in [i, 10+i, 20+i, 255] { pixels.push(channel) } }
+    let stored = image.Image { w: 3, h: 2, pixels: move pixels }
+    for i in 0..8 {
+        let shown = turned(stored, i+1)
+        assert (shown.w, shown.h) == (sides[i].0, sides[i].1)
+        for j in 0..6 {
+            let v = sides[i].2[j]
+            assert shown.pixels[4*j] == v && shown.pixels[4*j+1] == 10+v && shown.pixels[4*j+2] == 20+v && shown.pixels[4*j+3] == 255
+        }
+    }
+    // Dark on the left, bright on the right.
+    let halves: Vec<u8> = []
+    for _ in 0..320 { for x in 0..640 { for channel in 0..4 { halves.push(if channel == 3 || x >= 320 { 255 } else { 0 }) } } }
+    let photo = image.Image { w: 640, h: 320, pixels: move halves }
+    for little in [true, false] {
+        for turn in 0..10 {
+            let file = camera_photo(photo, turn, little)?
+            let known: u64 = if turn >= 1 && turn <= 8 { turn } else { 1 }
+            assert camera_turn(file.view_of()) == known
+            let p = read_picture(move file, 4096)?
+            assert (p.rows, p.cols) == if known >= 5 { (20, 10) } else { (10, 20) }
+            let seen = picture_pixels(p)?
+            let stride = p.cols*128
+            // The top left corner is dark if the left of the photo ends there.
+            assert seen[stride*20+80] < 9 == (known == 1 || known == 4 || known == 5 || known == 6)
+            assert seen[seen.len()-stride*20-80] < 9 == (known == 2 || known == 3 || known == 7 || known == 8)
+        }
+    }
+    // Any number of bytes 0xff can stand before a segment, an empty comment, and
+    // markers without a length.
+    let file = camera_photo(photo, 6, true)?
+    let others: Vec<Vec<u8>> = [[0xff], [0xff, 0xff, 0xff], [0xff, 0xfe, 0, 2], [0xff, 1], [0xff, 0xff, 1], [0xff, 0xd0], [0xff, 0xd7]]
+    for before in others {
+        let longer = file.view_of()[0..2].to_vec()
+        longer.append_copy(before)
+        longer.append_copy(file.slice(2, file.len()))
+        let p = read_picture(move longer, 4096)?
+        assert p.turn == 6 && picture_pixels(p)?.len() == 640*320*4
+    }
+}
+
+test "a damaged photo cannot stop the program" {
+    let file = camera_photo(test_picture(64, 64, false), 6, true)?
+    for n in 0..80 { let _ = camera_turn(file.view_of()[0..n]) }
+    for i in 2..70 {
+        for value in [0u8, 1, 2, 3, 0x7f, 0xff] {
+            let broken = file.clone()
+            broken[i] = value
+            let _ = camera_turn(broken.view_of())
+        }
+    }
+    // A segment without room for its own length, right before the photo itself.
+    let plain_file = image.jpeg_encode(test_picture(64, 64, false), 90)?
+    let start = std.bytes.find(plain_file, 0, plain_file.len(), [0xffu8, 0xda])
+    let late = plain_file.slice(0, start)
+    late.append_copy([0xffu8, 0xe1, 0, 0])
+    late.append_copy(plain_file.slice(start, plain_file.len()))
+    assert file_problem(move late).contains("cannot be read")
+}
+
+test "what cannot be read as a picture is refused with the reason" {
+    assert file_problem([]).contains("PNG, JPEG, WebP, GIF or BMP")
+    assert file_problem(std.bytes.of_str("%PDF-1.7 not a picture").view_of().to_vec()).contains("PNG, JPEG, WebP, GIF or BMP")
+    // A download can stop anywhere.
+    for whole in [image.png_encode(test_picture(100, 70, false))?, image.jpeg_encode(test_picture(100, 70, false), 90)?] {
+        assert file_problem(whole.view_of()[0..whole.len()/2].to_vec()).contains("cannot be read")
+    }
+    // Sixty thousand pixels in both directions.
+    let huge = image.bmp_encode(test_picture(100, 70, false))?
+    for at in [18u64, 22] { for i in 0..4 { huge[at+i] = [0x60u8, 0xea, 0, 0][i] } }
+    assert file_problem(move huge).contains("50 million pixels")
+}
+
+test "pictures are told apart by their files and sizes" {
+    let one = read_picture(image.png_encode(test_picture(600, 400, false))?, 4096)?
+    let same = read_picture(image.png_encode(test_picture(600, 400, false))?, 4096)?
+    let smaller = read_picture(image.png_encode(test_picture(600, 400, false))?, 128)?
+    let other = read_picture(image.png_encode(test_picture(601, 400, false))?, 4096)?
+    assert one.tag == same.tag && one.tag != smaller.tag && one.tag != other.tag
+    // With less room, these only lose rows or columns.
+    for side in [(64u32, 2000u32), (2000, 64)] {
+        let long = read_picture(image.png_encode(test_picture(side.0, side.1, false))?, 100)?
+        let shorter = read_picture(image.png_encode(test_picture(side.0, side.1, false))?, 90)?
+        assert (long.rows, shorter.rows) == (55, 53) || (long.cols, shorter.cols) == (55, 53)
+        assert long.rows*long.cols == 55 && shorter.rows*shorter.cols == 53 && long.tag != shorter.tag
+    }
+    for p in [one.tag, smaller.tag, other.tag] {
+        let id = picture_token(248056, p)
+        assert id != 248056 && plain(id) == 248056
+    }
+    assert plain(42) == 42 && plain(248319) == 248319
+}
+
+test "pictures come as data URLs" {
+    assert read_data_url("data:image/png;base64,AQID/w==")? == [1, 2, 3, 255]
+    for url in ["data:;base64,AQID", "DATA:image/jpeg;name=a.jpg;BASE64,AQID"] { assert read_data_url(url)? == [1, 2, 3] }
+    for url in ["https://example.com/a.png", "http://example.com/a.png", "file:///tmp/a.png", "a.png", ""] {
+        assert url_problem(url).contains("data: URL")
+    }
+    for url in ["data:image/png;base64,AQI", "data:image/png;base64,A QID", "data:image/png;base64,AQ=D"] {
+        assert url_problem(url).contains("base64")
+    }
+    assert url_problem("data:image/png,abc").contains("base64") && url_problem("data:image/png;base64").contains("base64")
+}
+
+test "a path can be typed or dropped into the terminal" {
+    for item in [
+        ("  photo.jpg ", "photo.jpg"), ("my photo.jpg", "my photo.jpg"), ("my\\ photo\\ \\(1\\).jpg ", "my photo (1).jpg")
+        ("'my photo.jpg'", "my photo.jpg"), ("\"it's\\ here.png\"", "it's\\ here.png"), ("caf\\é.png", "café.png")
+        ("~/a b.png", "/home/me/a b.png"), ("~me/a.png", "~me/a.png"), ("a\\\\b.png", "a\\b.png"), ("a.png\\", "a.png"), ("'", "'"), (" ", "")
+    ] { std.test.assert_eq_str(item.0, typed_path(item.0, "/home/me"), item.1) }
+}

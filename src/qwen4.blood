@@ -25,8 +25,13 @@ priv fn qwen4_config(data: [u8]) -> Config fails { Problem } {
     let h = Hybrid { interval: 4, rotary: 64, kernel: 4, key_heads: 16, value_heads: 32, dk: 128, dv: 128, nested: false }
     let schedule = q4_array(data, "attention.recurrent_layers", .Bool, 41)?
     let ratios = q4_array(data, "attention.compress_ratios", .Int32, 41)?
+    let sections = q4_array(data, "rope.dimension_sections", .Int32, 4)?
     let layer = q4_array(data, "ple.layers", .Int32, 1)?
     if std.bytes.load_u32_le(data, layer) != 1 { fail Problem { message: "expected Qwen4 PLE at block 1" } }
+    // Which frequencies turn with the time, the row and the column of a token.
+    for i in 0..4 {
+        if std.bytes.load_u32_le(data, sections+4*i) != [11u32, 11, 10, 0][i] { fail Problem { message: "unsupported Qwen4 rope.dimension_sections" } }
+    }
     for i in 0..40 {
         let ratio: u32 = if is_delta_layer(h, i) { 0 } else { 4 }
         if (data[schedule+i] != 0) != is_delta_layer(h, i) || std.bytes.load_u32_le(data, ratios+4*i) != ratio {
@@ -213,9 +218,9 @@ priv struct Qwen4Files {
 
 priv fn ple_row(ple: PleTable, ids: [u64], pos: u64, head: u64) -> u64 {
     let eos: u64 = 248044
-    let prev = if pos > 0 { ids[pos-1] } else { eos }
-    let before = if pos > 1 && prev != eos { ids[pos-2] } else { eos }
-    let hash = (ids[pos]*ple.multipliers[0]) ^ (prev*ple.multipliers[1])
+    let prev = if pos > 0 { plain(ids[pos-1]) } else { eos }
+    let before = if pos > 1 && prev != eos { plain(ids[pos-2]) } else { eos }
+    let hash = (plain(ids[pos])*ple.multipliers[0]) ^ (prev*ple.multipliers[1])
     if head >= 8 { hash = hash ^ (before*ple.multipliers[2]) }
     ple.offsets[head] + hash%ple.sizes[head]
 }

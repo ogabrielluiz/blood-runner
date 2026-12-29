@@ -296,14 +296,16 @@ priv fn line_send(mut line: GpuLine, layer: u64) needs { Metal } {
 
 priv fn line_last(line: GpuLine) -> GpuObject { line.sent[line.sent.len()-1].0 }
 
-priv fn line_wait(mut line: GpuLine, mut timing: GpuTiming) needs { Metal } fails { Problem } {
-    for item in line.sent {
+// Wait until no command is left, or only so many of the last ones.
+priv fn line_wait(mut line: GpuLine, mut timing: GpuTiming, left: u64 = 0) needs { Metal } fails { Problem } {
+    let done = line.sent.len()-std.num.min(left, line.sent.len())
+    for item in line.sent.view_of()[0..done] {
         Metal.wait(item.0)
         check_gpu(item.0, item.1)?
         timing.gpu_ms += 1000.0*(Metal.gpu_end(item.0)-Metal.gpu_start(item.0))
         timing.calls += 1
     }
-    line.sent.clear()
+    line.sent = line.sent.slice(done, line.sent.len())
 }
 
 // All commands have ended, and something that they should have told is missing.

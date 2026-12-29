@@ -140,8 +140,9 @@ kernel void tiles(Packed w [[buffer(0)]], device float *x [[buffer(1)]], device 
 // Attention for a few tokens and the heads that share their keys, 128 keys at
 // a time. The softmax runs along: whenever a larger score appears, what came
 // before shrinks. If the model has pools, tokens that see 2,052 keys or more
-// only look at the chosen pools of four and at the last incomplete one.
-template <uint HEADS, uint KEY_HEADS, uint DIM, typename T, bool GATED, bool POOLS>
+// only look at the chosen pools of four and at the last incomplete one. A token
+// sees the keys up to its own, or all p[3] of them if the attention is whole.
+template <uint HEADS, uint KEY_HEADS, uint DIM, typename T, bool GATED, bool POOLS, bool WHOLE>
 kernel void prompt_attend(device float *q [[buffer(0)]], device T *keys [[buffer(1)]], device T *values [[buffer(2)]],
                           device const uint *chosen [[buffer(3)]], device const float *both [[buffer(4)]],
                           constant uint *p [[buffer(5)]], device float *out [[buffer(6)]],
@@ -151,13 +152,15 @@ kernel void prompt_attend(device float *q [[buffer(0)]], device T *keys [[buffer
     threadgroup float peak[32], total[32], shrink[32];
     constexpr uint SAME = HEADS/KEY_HEADS, SPAN = 32/SAME;
     const uint pos = p[0], count = p[1], words = p[2], side = group.y, first = group.x*SPAN;
-    const uint tokens = min(SPAN, count-first), end = pos+first+tokens;
+    const uint tokens = min(SPAN, count-first), end = WHOLE ? p[3] : pos+first+tokens;
     typedef tensor<device float, extents<int, DIM, 32>, tensor_inline> Queries;
     typedef tensor<device T, extents<int, DIM, 128>, tensor_inline> Keys;
     typedef tensor<device T, dextents<int, 2>, tensor_inline> Values;
     typedef tensor<threadgroup float, extents<int, 128, 32>, tensor_inline> Scores;
     typedef tensor<threadgroup float, dextents<int, 2>, tensor_inline> Weights;
-    constexpr auto dots = matmul2d_descriptor(32, 128, DIM, false, true, true, Mode::multiply);
+    // Only multiples of 16 can be fixed here.
+    constexpr int WIDE = DIM%16 == 0 ? int(DIM) : static_cast<int>(dynamic_extent);
+    constexpr auto dots = matmul2d_descriptor(32, 128, WIDE, false, true, true, Mode::multiply);
     constexpr auto blend = matmul2d_descriptor(32, DIM, static_cast<int>(dynamic_extent), false, false, true, Mode::multiply_accumulate);
     matmul2d<dots, execution_simdgroups<4>> look;
     matmul2d<blend, execution_simdgroups<4>> take;
@@ -182,7 +185,7 @@ kernel void prompt_attend(device float *q [[buffer(0)]], device T *keys [[buffer
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint r = sg; r < 32; r += 4) {
-            uint t = first+r/SAME, seen = pos+t+1, i = k+lane*4;
+            uint t = first+r/SAME, seen = WHOLE ? end : pos+t+1, i = k+lane*4;
             bool pool = r < SAME*SPAN && t < count && (!POOLS || seen < 2052 || i >= seen/4*4 || ((chosen[t*words+k/128] >> lane) & 1));
             bool4 open = pool && i+uint4(0,1,2,3) < seen;
             float4 v = select(float4(lowest), score[r*32+lane]*rsqrt(float(DIM)), open);
@@ -214,7 +217,7 @@ kernel void prompt_attend(device float *q [[buffer(0)]], device T *keys [[buffer
         out[(t*HEADS+head)*DIM+at[0]] = sum[i]/total[r]*gate;
     }
 }
-#define PROMPT_ATTEND(HEADS, KEY_HEADS, DIM, T, GATED, POOLS) template [[host_name("prompt_attend")]] kernel void \\
-    prompt_attend<HEADS, KEY_HEADS, DIM, T, GATED, POOLS>(device float *, device T *, device T *, device const uint *, device const float *, \\
+#define PROMPT_ATTEND(HEADS, KEY_HEADS, DIM, T, GATED, POOLS, WHOLE) template [[host_name("prompt_attend")]] kernel void \\
+    prompt_attend<HEADS, KEY_HEADS, DIM, T, GATED, POOLS, WHOLE>(device float *, device T *, device T *, device const uint *, device const float *, \\
     constant uint *, device float *, uint2, uint, uint, uint);
 """

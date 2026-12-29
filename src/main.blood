@@ -30,16 +30,20 @@ priv fn next_line(mut reader: LineReader, mut state: Session) -> Option<str> nee
     .Some(std.text.from_utf8_slice(bytes[0..end])?)
 }
 
-priv fn interactive(engine: Engine, tok: Tokenizer, opts: Options, mut chat: Conversation, load_ms: f64) needs { std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError, Problem, std.Malformed, blas.Error } {
+priv fn interactive(engine: Engine, tok: Tokenizer, opts: Options, mut chat: Conversation, load_ms: f64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError, Problem, std.Malformed, blas.Error } {
     let reader = LineReader { chunk: std.bytes.Bytes.new() }
     let tty = std.sys.Stdio.is_tty(0) && !opts.json
-    if tty { std.sys.Stdio.eprintln("Qwen ready. /reset clears the conversation. /exit quits.") }
+    if tty {
+        let look = if opts.blind.is_empty() { " /image FILE shows a picture with the next message." } else { "" }
+        std.sys.Stdio.eprintln("Qwen ready.$look /reset clears the conversation. /exit quits.")
+    }
     while true {
         if tty { std.sys.Stdio.write_err_bytes("you › ")? }
         let .Some(line) = next_line(mut reader, mut chat.state)? else { break }
         if line.trim().is_empty() { continue }
         if opts.batch {
             restart(mut chat, opts)
+            show_files(mut chat, opts)?
             turn(engine, tok, opts, mut chat, line, load_ms)?
             continue
         }
@@ -49,8 +53,13 @@ priv fn interactive(engine: Engine, tok: Tokenizer, opts: Options, mut chat: Con
             if tty { std.sys.Stdio.eprintln("Conversation cleared.") }
             continue
         }
-        if tty { std.sys.Stdio.write_err_bytes("qwen › ")? }
         try {
+            if line == "/image" || line.starts_with("/image ") {
+                let shown = show_file(mut chat, opts, typed_path(line[6..line.len()], std.sys.home_dir() ?? ""))?
+                if tty { std.sys.Stdio.eprintln("The next message shows it, with ${shown.rows*shown.cols} tokens.") }
+                continue
+            }
+            if tty { std.sys.Stdio.write_err_bytes("qwen › ")? }
             turn(engine, tok, opts, mut chat, line, load_ms)?
         } catch {
             Problem { message } => {
@@ -128,7 +137,7 @@ priv fn load_schema(path: str) -> Schema needs { std.sys.Fs } fails { Problem, s
     }
 }
 
-priv fn run(opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, blas.Blas, std.Unsafe, Disk, Reader, Metal, Idle, TextSystem } fails { Problem, std.json.Bad, std.sys.IoError, std.os.Errno, std.Malformed, blas.Error } {
+priv fn run(move opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, blas.Blas, std.Unsafe, Disk, Reader, Metal, Idle, TextSystem } fails { Problem, std.json.Bad, std.sys.IoError, std.os.Errno, std.Malformed, blas.Error } {
     if opts.help { std.sys.Stdio.write_out(HELP)?; return }
     if opts.list {
         let models = installed_models()?
@@ -146,6 +155,7 @@ priv fn run(opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.s
     let c = load_config(dir)?
     if opts.resident.is_some() && !c.qwen4 { fail Problem { message: "--resident-layers is for Qwen4 only" } }
     if !opts.draft && !c.qwen4 { fail Problem { message: "--no-draft is for Qwen4 only" } }
+    if opts.mmproj.is_some() && !c.qwen4 { fail Problem { message: "--mmproj is for Qwen4 only" } }
     if opts.inspect { inspect_model(dir, c, opts.json)?; return }
     let text = if opts.stdin { read_prompt_text()? } else { opts.prompt.clone() }
     let tok = load_tokenizer(dir, c.vocab)?
@@ -156,8 +166,11 @@ priv fn run(opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.s
         std.sys.Stdio.write_out("\n")?
         return
     }
+    let vision = find_vision(dir, c, mut opts)?
     // Only a conversation can go back to a copy of the recurrent state.
     let state = session(c, opts.capacity, opts.metal, if opts.chat || opts.port.is_some() { COPIES } else { 0 })?
+    let chat = Conversation { state: move state, rng: std.rand.seeded(opts.seed) }
+    show_files(mut chat, opts)?
     if c.qwen4 {
         let weights = std.sys.Fs.open_os(std.path.OsPath.from_str(dir), .Read)?
         defer std.sys.Fs.close_quiet(move weights)
@@ -177,35 +190,36 @@ priv fn run(opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.s
         // This scope must drain the no-copy Metal buffers before unmapping.
         let pool = Metal.pool()
         defer Metal.drain(pool)
-        let gpu = gpu_session(move src, c, state.capacity, state.copies.len(), opts.draft)?
+        let gpu = gpu_session(move src, c, chat.state.capacity, chat.state.copies.len(), opts.draft)?
         if gpu.qwen4 is .Some(q) {
-            state.experts = q4_hold(gpu, q, files.weights, opts.resident)?
+            chat.state.experts = q4_hold(gpu, q, files.weights, opts.resident)?
             if opts.stats {
-                std.sys.Stdio.eprintln("Qwen4 • ${state.experts.places} of ${256*c.layers} experts in memory")
+                std.sys.Stdio.eprintln("Qwen4 • ${chat.state.experts.places} of ${256*c.layers} experts in memory")
                 std.sys.Stdio.eprintln("Metal • ${Metal.allocated(q.device)/1048576} MiB in use • ${Metal.working_set(q.device)/1048576} MiB recommended")
             }
         }
-        state.gpu = .Some(move gpu)
+        chat.state.gpu = .Some(move gpu)
         let model = Model { config: c.clone(), embedding: [], layers: [], norm: [], classifier: [], parameters }
-        let engine = Engine { model: move model, files: .Some(move files) }
-        execute(engine, move state, tok, opts, text, started)?
+        let engine = Engine { model: move model, files: .Some(move files), vision: move vision }
+        defer close_eyes(engine)
+        execute(engine, move chat, tok, opts, text, started)?
         return
     }
     let pool: Option<GpuObject> = if opts.metal { .Some(Metal.pool()) } else { .None }
     defer drain_gpu(pool)
-    let model = if opts.metal { load_gpu(dir, c, mut state)? } else { load_model(dir, c, false)? }
-    let engine = Engine { model: move model }
-    execute(engine, move state, tok, opts, text, started)?
+    let model = if opts.metal { load_gpu(dir, c, mut chat.state)? } else { load_model(dir, c, false)? }
+    let engine = Engine { model: move model, vision: move vision }
+    defer close_eyes(engine)
+    execute(engine, move chat, tok, opts, text, started)?
 }
 
-priv fn execute(engine: Engine, move state: Session, tok: Tokenizer, opts: Options, text: str, started: u64)
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem }
+priv fn execute(engine: Engine, move chat: Conversation, tok: Tokenizer, opts: Options, text: str, started: u64)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem }
     fails { Problem, std.sys.IoError, std.Malformed, blas.Error } {
     let backend = if opts.metal { "Metal" } else { "CPU" }
     let ms = (std.perf.now_ns()-started).to_f64() / 1000000.0
     if opts.stats { std.sys.Stdio.eprintln("$backend • ${engine.model.parameters} parameters • ${ms.to_u64()} ms load • ${opts.capacity} context") }
-    if opts.port is .Some(port) { return serve(port, engine, tok, opts, mut state)? }
-    let chat = Conversation { state: move state, rng: std.rand.seeded(opts.seed) }
+    if opts.port is .Some(port) { return serve(port, engine, tok, opts, mut chat.state)? }
     if opts.chat || opts.batch {
         interactive(engine, tok, opts, mut chat, ms)?
     } else {
@@ -218,7 +232,7 @@ pub fn main() -> u8 {
         try {
             let opts = parse_options(std.os.args())?
             if opts.schema_file is .Some(path) && !opts.help { opts.schema = .Some(load_schema(path)?) }
-            run(opts)?
+            run(move opts)?
             0
         } catch {
             Problem { message } => { std.sys.Stdio.eprintln("blood-runner: $message"); 1 }

@@ -187,11 +187,13 @@ priv fn prompt_experts(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, laye
     dispatch(e, p.kernel.combine, Args {}, 4, n, 128)
 }
 
-// Repeat each token's embedding across its four streams.
-priv fn prompt_embed(e: GpuObject, g: GpuSession, q: GpuQwen4, first: u64, n: u64) needs { Metal } {
+// Repeat each token's embedding across its four streams. The first token of the
+// window is at start.
+priv fn prompt_embed(e: GpuObject, g: GpuSession, q: GpuQwen4, start: u64, first: u64, n: u64, seen: Vec<Seen>) needs { Metal } {
     let rows: Vec<u32> = []
     for j in 0..n { rows.push((first+j).to_u32()) }
     gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, rows, 2048)
+    embed_seen(e, g, seen, start+first, n, 2048)
     Metal.bind(e, g.state, 0, 0)
     Metal.bind(e, q.streams, first*8192*4, 1)
     dispatch(e, q.kernel.repeat, Args {}, n*64, 1, 128)
@@ -202,11 +204,11 @@ priv fn prompt_embed(e: GpuObject, g: GpuSession, q: GpuQwen4, first: u64, n: u6
 // layer the tokens stay in order, because the recurrent memory and the
 // attention cache need that.
 priv fn prompt_window(mut line: GpuLine, g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, ids: [u64],
-    start: u64, total: u64, saves: Vec<Save>, mut ring: ExpertRing, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    start: u64, total: u64, saves: Vec<Save>, seen: Vec<Seen>, mut ring: ExpertRing, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
     let .Some(b) = g.hybrid else { fail Problem { message: "missing Qwen4 recurrent state" } }
     let .Some(s) = g.sparse else { fail Problem { message: "missing Qwen4 attention state" } }
     let rows: Vec<Piece> = []
-    for j in 0..total { rows.push(q4_piece(g.token, ids[start+j], j)?) }
+    for j in 0..total { rows.push(q4_piece(g.token, plain(ids[start+j]), j)?) }
     Reader.copy(files.weights, rows)?
     let pending: u64 = 0
     for i in 0..c.layers {
@@ -220,7 +222,7 @@ priv fn prompt_window(mut line: GpuLine, g: GpuSession, q: GpuQwen4, c: Config, 
                 let at = first+done
                 let pos = start+at
                 let e = line_encoder(mut line, g.queue)?
-                if i == 0 { prompt_embed(e, g, q, at, m) }
+                if i == 0 { prompt_embed(e, g, q, start, at, m, seen) }
                 if i == 1 {
                     let lookup = gpu_floats(q.device, ple_gather(files, q.rows, ids, pos, m)?)?
                     q4_ple(e, g, q, lookup, c.eps, pos, m, at, saves)
@@ -254,7 +256,7 @@ priv fn prompt_window(mut line: GpuLine, g: GpuSession, q: GpuQwen4, c: Config, 
 
 /// Run a prompt through the model and leave the logits after its last token.
 priv fn q4_prompt(g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, ids: [u64], start: u64, count: u64,
-    saves: Vec<Save>, mut ahead: Ahead, mut ring: ExpertRing, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    saves: Vec<Save>, seen: Vec<Seen>, mut ahead: Ahead, mut ring: ExpertRing, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
     let done: u64 = 0
     while done < count {
         let first = start+done
@@ -262,8 +264,8 @@ priv fn q4_prompt(g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, ids:
         done += n
         with_line(.Some(q.experts.mail), { line =>
             if q.draft is .Some(d) { draft_keep(line_encoder(mut line, g.queue)?, g, q, d, first, ahead.row)? }
-            prompt_window(mut line, g, q, c, files, ids, first, n, saves, mut ring, mut timing)?
-            if q.draft is .Some(d) { draft_window(mut line, g, q, d, c, first, n, saves)? }
+            prompt_window(mut line, g, q, c, files, ids, first, n, saves, seen, mut ring, mut timing)?
+            if q.draft is .Some(d) { draft_window(mut line, g, q, d, c, first, n, saves, seen)? }
             if done == count { prompt_finish(line_encoder(mut line, g.queue)?, g, q, c, n) }
             line_send(mut line, 0)
             q4_finish(mut line, q, mut ring, files.weights, mut timing)?

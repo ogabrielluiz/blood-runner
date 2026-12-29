@@ -37,6 +37,9 @@ test "a guess comes from the common tokens unless the text has many others" {
     ids[99] = COMMON
     assert draft_entries(ids, 248320) == 248320
     assert draft_entries([COMMON], 248320) == COMMON
+    // The tokens of pictures say nothing about the language.
+    let seen: Vec<u64> = Vec.filled(64, picture_token(248056, 9))
+    assert draft_entries(seen, 248320) == COMMON
 }
 
 // A token's embedding, then one stream of the token before it, both with their

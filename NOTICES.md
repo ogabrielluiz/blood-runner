@@ -4,7 +4,7 @@ Blood Runner has the [MIT licence](LICENSE).
 
 ## llama.cpp
 
-The readers of the GGUF block formats, among them the sixteen levels of IQ4, and the order of the steps in Qwen4 follow the code of [llama.cpp](https://github.com/ggml-org/llama.cpp), which has this licence:
+The readers of the GGUF block formats, among them the sixteen levels of IQ4, the order of the steps in Qwen4, and the names in the file of its picture encoder follow the code of [llama.cpp](https://github.com/ggml-org/llama.cpp), which has this licence:
 
 > MIT License
 >
@@ -27,6 +27,10 @@ The readers of the GGUF block formats, among them the sixteen levels of IQ4, and
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
+
+## Qwen and Transformers
+
+The sentences around tools in a prompt are those of the files that Qwen publishes with its models, such as [Qwen3.5 0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) and [Qwen4 35B A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B). The size of a picture in tokens and the order of the steps in the picture encoder follow the code of [Transformers](https://github.com/huggingface/transformers). All of these have the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). Copyright 2024-2026 Alibaba Cloud, and 2018- The Hugging Face team.
 
 ## Blood
 

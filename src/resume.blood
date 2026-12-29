@@ -15,6 +15,7 @@ priv struct Prompt {
     priv marks: Vec<u64> = []
     // Where the reply starts, with the tokens that introduce it.
     priv reply: u64 = 0
+    priv pictures: Vec<Shown> = []
 }
 
 // Leave a copy of the state after this many tokens of the sequence.
@@ -24,10 +25,12 @@ priv struct Save {
     priv place: u64
 }
 
-// The system message, the last user message and the reply start here.
-priv fn prompt_marks(system: u64, user: u64, reply: u64) -> Vec<u64> {
+// The system message, the last user message and the reply start here. Another
+// question can follow the last picture, which ends at seen.
+priv fn prompt_marks(system: u64, user: u64, reply: u64, seen: u64 = 0) -> Vec<u64> {
     let marks: Vec<u64> = [system, user]
-    if reply-user > 2*TAIL { marks.push(reply-TAIL) }
+    if seen > user { marks.push(seen) }
+    if reply-marks[marks.len()-1] > 2*TAIL { marks.push(reply-TAIL) }
     marks.push(reply)
     move marks
 }
@@ -101,6 +104,11 @@ priv fn forget(mut s: Session) {
     ring_forget(mut s.experts)
 }
 
+/// How many of these tokens the session does not have to read again.
+priv fn known_tokens(s: Session, ids: [u64]) -> u64 {
+    resume_point(s.copies, s.rewinds, s.pos, shared_prefix(s.history.view_of()[0..s.pos], ids), ids.len())
+}
+
 /// Keep what the session already knows of these tokens and return its length.
 priv fn resume(mut s: Session, ids: [u64]) -> u64 needs { Metal } fails { Problem } {
     let shared = shared_prefix(s.history.view_of()[0..s.pos], ids)
@@ -127,11 +135,18 @@ priv fn restore(mut s: Session, place: u64) needs { Metal } fails { Problem } {
 }
 
 /// Read a prompt from where the session can go on. Return how many of its
-/// tokens were already known.
-priv fn read_prompt(engine: Engine, mut s: Session, p: Prompt) -> u64 needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+/// tokens were already known. Pictures that the model has not seen must be open.
+priv fn read_prompt(engine: Engine, mut s: Session, p: Prompt, pictures: Vec<Picture> = []) -> u64
+    needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error } {
     let from = resume(mut s, p.ids)?
     let saves = plan_copies(s.copies, p.marks, from)
-    forward(engine, mut s, p.ids.view_of()[from..p.ids.len()], saves)?
+    place_pictures(mut s, engine.model.config, p.pictures)?
+    if !p.pictures.is_empty() { open_eyes(engine, mut s)? }
+    // Nobody needs what the encoder made of a picture once the model has read it.
+    let pool = Metal.pool()
+    defer Metal.drain(pool)
+    let seen = see_new(engine, mut s, p.pictures, pictures, from)?
+    forward(engine, mut s, p.ids.view_of()[from..p.ids.len()], saves, seen)?
     from
 }
 

@@ -272,6 +272,7 @@ priv fn ordinary(t: Tokenizer, bytes: [u8], mut work: Work, mut out: Vec<u64>) f
 }
 
 priv fn encode(t: Tokenizer, text: str, allow_special: bool) -> Vec<u64> needs { TextSystem } fails { Problem } {
+    if text.len() > 1048576 { fail Problem { message: "prompt exceeds 1 MiB" } }
     if t.normalize_input && !std.text.is_ascii(text) {
         let normalized = nfc(text)?
         return encode_bytes(t, normalized, allow_special)?
@@ -280,34 +281,34 @@ priv fn encode(t: Tokenizer, text: str, allow_special: bool) -> Vec<u64> needs {
 }
 
 priv fn encode_bytes(t: Tokenizer, data: [u8], allow_special: bool) -> Vec<u64> fails { Problem } {
-    if data.len() > 1048576 { fail Problem { message: "prompt exceeds 1 MiB" } }
     let work = Work { nodes: [], queue: std.BinaryHeap.new() }
     let result: Vec<u64> = []
     let start: u64 = 0
-    if allow_special {
-        let pos: u64 = 0
-        while pos < data.len() {
-            if data[pos] != '<' {
-                pos += 1
-                continue
-            }
-            let longest: u64 = 0
-            let match_id: u64 = 0
-            for id in t.special {
-                let token = t.pieces[id]
-                if token.len() > longest && std.bytes.starts_with(data[pos..data.len()], token) {
-                    longest = token.len()
-                    match_id = id
-                }
-            }
-            if longest > 0 {
-                ordinary(t, data[start..pos], mut work, mut result)?
-                result.push(match_id)
-                pos += longest
-                start = pos
-            } else { pos += 1 }
-        }
+    while allow_special {
+        let .Some(found) = next_special(t, data, start) else { break }
+        ordinary(t, data[start..found.0], mut work, mut result)?
+        result.push(found.1)
+        start = found.0+t.pieces[found.1].len()
     }
     ordinary(t, data[start..data.len()], mut work, mut result)?
     move result
+}
+
+// Where the next control token in a text starts, and its ID. If several start
+// there, the longest one counts.
+priv fn next_special(t: Tokenizer, data: [u8], from: u64) -> Option<(u64, u64)> {
+    for at in from..data.len() {
+        if data[at] != '<' { continue }
+        let longest: u64 = 0
+        let found: u64 = 0
+        for id in t.special {
+            let token = t.pieces[id]
+            if token.len() > longest && std.bytes.starts_with(data[at..data.len()], token) {
+                longest = token.len()
+                found = id
+            }
+        }
+        if longest > 0 { return .Some((at, found)) }
+    }
+    .None
 }

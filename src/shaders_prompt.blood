@@ -3,7 +3,7 @@ namespace brunner
 // The other kernels that Qwen4 needs to run many tokens at once.
 priv const PROMPT_SHADERS: str = """
 TILES(8) TILES(13) TILES(14) TILES(30)
-PROMPT_ATTEND(16, 2, 256, float, true, true)
+PROMPT_ATTEND(16, 2, 256, float, true, true, false)
 
 // The router's weights are plain floats, which need no copy. Its small
 // product keeps full precision. The number of rows is a multiple of 64.

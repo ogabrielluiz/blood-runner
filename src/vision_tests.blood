@@ -1,0 +1,480 @@
+namespace brunner
+
+// An encoder with random weights, as plain numbers under the names of Hugging
+// Face's files.
+priv struct PlainVision {
+    priv shape: VisionShape
+    priv weights: Map<str, Vec<f32>> = Map.new()
+}
+
+// About one over the square root, as a power of two. A row of so many weights
+// then leaves its inputs as large as they are.
+priv fn fair_scale(inputs: u64) -> f32 {
+    let scale: f32 = 1.0
+    while scale*scale*inputs.to_f32() > 1.0 { scale /= 2.0 }
+    scale
+}
+
+priv fn add_plain(mut v: PlainVision, mut rng: std.rand.Rng, name: str, count: u64, scale: f32, base: f32 = 0.0) {
+    let values = eighths(mut rng, count, scale)
+    if base != 0.0 { for i in 0..count { values[i] += base } }
+    v.weights.insert(name.clone(), move values)
+}
+
+// What is seen of a faint picture is so small that the first norm has to add its
+// own small number to it.
+priv fn plain_vision(shape: VisionShape, seed: u64, faint: bool = false) -> PlainVision {
+    let v = PlainVision { shape }
+    let rng = std.rand.seeded(seed)
+    let w = shape.width
+    let strength: f32 = if faint { 1.0/1024.0 } else { 1.0 }
+    add_plain(mut v, mut rng, "patch_embed.proj.weight", w*1536, strength*fair_scale(1536))
+    add_plain(mut v, mut rng, "patch_embed.proj.bias", w, strength*0.25)
+    add_plain(mut v, mut rng, "pos_embed.weight", 2304*w, strength)
+    let norms: Vec<(str, u64)> = [("merger.norm", w)]
+    let layers: Vec<(str, u64, u64, f32)> = [("merger.linear_fc1", 4*w, 4*w, 1.0), ("merger.linear_fc2", shape.out, 4*w, 1.0)]
+    for i in 0..shape.layers {
+        for name in ["norm1", "norm2"] { norms.push(("blocks.$i.$name", w)) }
+        // Large queries and keys leave most of the weight to a few patches.
+        layers.push(("blocks.$i.attn.qkv", 3*w, w, 2.0))
+        layers.push(("blocks.$i.attn.proj", w, w, 1.0))
+        layers.push(("blocks.$i.mlp.linear_fc1", shape.hidden, w, 1.0))
+        layers.push(("blocks.$i.mlp.linear_fc2", w, shape.hidden, 1.0))
+    }
+    for item in norms {
+        add_plain(mut v, mut rng, "${item.0}.weight", item.1, 0.125, 1.0)
+        add_plain(mut v, mut rng, "${item.0}.bias", item.1, 0.125)
+    }
+    for item in layers {
+        add_plain(mut v, mut rng, "${item.0}.weight", item.1*item.2, item.3*fair_scale(item.2))
+        add_plain(mut v, mut rng, "${item.0}.bias", item.1, 0.125)
+    }
+    move v
+}
+
+priv fn plain_layer_norm(v: PlainVision, name: str, x: [f32]) -> Vec<f32> fails { std.NotFound } {
+    let w = v.shape.width
+    let scale = v.weights.get("$name.weight")?
+    let bias = v.weights.get("$name.bias")?
+    let out: Vec<f32> = []
+    for t in 0..x.len()/w {
+        let row = x[t*w..(t+1)*w]
+        let mean: f64 = 0.0
+        for value in row { mean += value.to_f64()/w.to_f64() }
+        let spread: f64 = 0.0
+        for value in row { spread += (value.to_f64()-mean)*(value.to_f64()-mean)/w.to_f64() }
+        for i in 0..w { out.push(((row[i].to_f64()-mean)/std.f64.sqrt(spread+0.000001)*scale[i].to_f64()+bias[i].to_f64()).to_f32()) }
+    }
+    move out
+}
+
+// The product with a matrix and its bias, for every row of x.
+priv fn plain_linear(v: PlainVision, name: str, x: [f32], cols: u64) -> Vec<f32> needs { blas.Blas } fails { std.NotFound, blas.Error } {
+    let weights = v.weights.get("$name.weight")?
+    let bias = v.weights.get("$name.bias")?
+    let n = x.len()/cols
+    let out: Vec<f32> = Vec.filled(n*bias.len(), 0.0)
+    project(x, weights, mut out, n, cols, bias.len(), false)?
+    for i in 0..out.len() { out[i] += bias[i%bias.len()] }
+    move out
+}
+
+priv fn plain_gelu(x: f32) -> f32 {
+    let v = x.to_f64()
+    (0.5*v*(1.0+std.f64.erf(v/std.f64.sqrt(2.0)))).to_f32()
+}
+
+priv fn plain_gelu_tanh(x: f32) -> f32 {
+    let v = x.to_f64()
+    (0.5*v*(1.0+std.f64.tanh(std.f64.sqrt(0.6366197723675814)*(v+0.044715*v*v*v)))).to_f32()
+}
+
+// Turn queries and keys by the place of their patch. The row turns the first
+// quarter of a head together with the third, and the column the other two.
+priv fn plain_turn(mut x: [f32], d: u64, row: u64, col: u64) {
+    for i in 0..d/2 {
+        let place = if i < d/4 { row } else { col }
+        let angle = place.to_f64()/std.f64.pow(10000.0, (2*(i%(d/4))).to_f64()/(d/2).to_f64())
+        let turn = std.f64.sin_cos(angle)
+        let a = x[i].to_f64()
+        let b = x[d/2+i].to_f64()
+        x[i] = (a*turn.1-b*turn.0).to_f32()
+        x[d/2+i] = (b*turn.1+a*turn.0).to_f32()
+    }
+}
+
+// What Qwen's own code does with a picture, step by step.
+priv fn plain_see(v: PlainVision, pixels: [u8], rows: u64, cols: u64) -> Vec<f32> needs { blas.Blas } fails { std.NotFound, blas.Error } {
+    let w = v.shape.width
+    let heads = v.shape.heads
+    let d = w/heads
+    let places: Vec<(u64, u64)> = []
+    for i in 0..rows { for j in 0..cols { for a in 0..2 { for b in 0..2 { places.push((2*i+a, 2*j+b)) } } } }
+    let n = places.len()
+    // The encoder reads two frames of a film at once. A picture is both.
+    let input: Vec<f32> = []
+    for place in places { for channel in 0..3 { for _ in 0..2 { for y in 0..16 { for x in 0..16 {
+        let at = 4*((16*place.0+y)*32*cols+16*place.1+x)+channel
+        input.push(pixels[at].to_f32()/255.0*2.0-1.0)
+    } } } } }
+    let state = plain_linear(v, "patch_embed.proj", input, 1536)?
+    let table = v.weights.get("pos_embed.weight")?
+    for t in 0..n {
+        let y = places[t].0.to_f64()*47.0/(2*rows-1).to_f64()
+        let x = places[t].1.to_f64()*47.0/(2*cols-1).to_f64()
+        for corner in [(0u64, 0u64), (0, 1), (1, 0), (1, 1)] {
+            let down = std.num.min(y.floor().to_u64()+corner.0, 47)
+            let across = std.num.min(x.floor().to_u64()+corner.1, 47)
+            let part = (if corner.0 == 0 { 1.0-(y-y.floor()) } else { y-y.floor() })*(if corner.1 == 0 { 1.0-(x-x.floor()) } else { x-x.floor() })
+            for i in 0..w { state[t*w+i] += (part*table[(48*down+across)*w+i].to_f64()).to_f32() }
+        }
+    }
+    for layer in 0..v.shape.layers {
+        let p = "blocks.$layer"
+        let qkv = plain_linear(v, "$p.attn.qkv", plain_layer_norm(v, "$p.norm1", state)?, w)?
+        for t in 0..n { for part in 0..2 { for h in 0..heads {
+            let at = (3*t+part)*w+h*d
+            let head = qkv.slice_mut(at, at+d)
+            plain_turn(mut head, d, places[t].0, places[t].1)
+        } } }
+        let seen: Vec<f32> = Vec.filled(n*w, 0.0)
+        for h in 0..heads {
+            let parts: Vec<Vec<f32>> = [[], [], []]
+            for part in 0..3 { for t in 0..n { parts[part].append_copy(qkv.slice((3*t+part)*w+h*d, (3*t+part)*w+h*d+d)) } }
+            let scores: Vec<f32> = Vec.filled(n*n, 0.0)
+            project(parts[0], parts[1], mut scores, n, d, n, false)?
+            for t in 0..n {
+                let row = scores.slice_mut(t*n, (t+1)*n)
+                for k in 0..n { row[k] /= std.f32.sqrt(d.to_f32()) }
+                softmax(mut row, n)
+            }
+            // The products take their matrices by columns.
+            let across: Vec<f32> = []
+            for i in 0..d { for t in 0..n { across.push(parts[2][t*d+i]) } }
+            let mixed: Vec<f32> = Vec.filled(n*d, 0.0)
+            project(scores, across, mut mixed, n, n, d, false)?
+            for t in 0..n { for i in 0..d { seen[t*w+h*d+i] = mixed[t*d+i] } }
+        }
+        let more = plain_linear(v, "$p.attn.proj", seen, w)?
+        for i in 0..n*w { state[i] += more[i] }
+        let wide = plain_linear(v, "$p.mlp.linear_fc1", plain_layer_norm(v, "$p.norm2", state)?, w)?
+        for i in 0..wide.len() { wide[i] = plain_gelu_tanh(wide[i]) }
+        more = plain_linear(v, "$p.mlp.linear_fc2", wide, v.shape.hidden)?
+        for i in 0..n*w { state[i] += more[i] }
+    }
+    // Four patches become one token.
+    let joined = plain_linear(v, "merger.linear_fc1", plain_layer_norm(v, "merger.norm", state)?, 4*w)?
+    for i in 0..joined.len() { joined[i] = plain_gelu(joined[i]) }
+    plain_linear(v, "merger.linear_fc2", joined, 4*w)?
+}
+
+// A tensor of the file, with its dimensions from the slowest to the fastest.
+priv struct FileTensor {
+    priv name: str
+    priv dims: Vec<u64>
+    priv kind: u32
+    priv values: Vec<f32>
+}
+
+priv fn push_values(mut b: std.bytes.Bytes, t: FileTensor) {
+    for x in t.values {
+        match t.kind {
+            0 => { b.push_u32_le(x.to_bits()) }
+            1 => { b.push_u16_le(x.to_f16().to_bits()) }
+            _ => { b.push_u16_le((x.to_bits() >> 16).to_u16()) }
+        }
+    }
+}
+
+priv fn vision_dims(shape: VisionShape, name: str) -> Vec<u64> {
+    let w = shape.width
+    if name == "patch_embed.proj.weight" { return [w, 3, 2, 16, 16] }
+    if name == "pos_embed.weight" { return [2304, w] }
+    if name == "merger.linear_fc1.weight" { return [4*w, 4*w] }
+    if name == "merger.linear_fc2.weight" { return [shape.out, 4*w] }
+    if name.ends_with("attn.qkv.weight") { return [3*w, w] }
+    if name.ends_with("attn.proj.weight") { return [w, w] }
+    if name.ends_with("mlp.linear_fc1.weight") { return [shape.hidden, w] }
+    if name.ends_with("mlp.linear_fc2.weight") { return [w, shape.hidden] }
+    []
+}
+
+priv const CLIP_NAMES: [(str, str); 12] = [
+    ("patch_embed.proj", "v.patch_embd"), ("pos_embed", "v.position_embd"), ("merger.norm", "v.post_ln")
+    ("merger.linear_fc1", "mm.0"), ("merger.linear_fc2", "mm.2"), ("blocks.", "v.blk."), (".norm1", ".ln1"), (".norm2", ".ln2")
+    (".attn.qkv", ".attn_qkv"), (".attn.proj", ".attn_out"), (".mlp.linear_fc1", ".ffn_up"), (".mlp.linear_fc2", ".ffn_down")
+]
+
+// The encoder as llama.cpp stores it: other names, floats for all but the
+// matrices, and the weights for the two frames apart.
+priv fn clip_tensors(v: PlainVision) -> Vec<FileTensor> fails { std.NotFound } {
+    let found: Vec<FileTensor> = []
+    for key in v.weights.keys() {
+        let values = v.weights.get(key)?
+        let name = key.clone()
+        for item in CLIP_NAMES { name = std.text.replace(name, item.0, item.1) }
+        let dims = vision_dims(v.shape, key)
+        if dims.is_empty() { dims = [values.len()] }
+        if key == "patch_embed.proj.weight" {
+            for frame in 0..2 {
+                let half: Vec<f32> = []
+                for i in 0..values.len()/512 { for j in 0..256 { half.push(values[512*i+256*frame+j]) } }
+                found.push(FileTensor { name: if frame == 0 { name.clone() } else { "$name.1" }, dims: [v.shape.width, 3, 16, 16], kind: 1, values: move half })
+            }
+            continue
+        }
+        found.push(FileTensor { name: move name, dims: move dims, kind: if key.ends_with(".bias") || std.text.contains(key, "norm") || key == "pos_embed.weight" { 0 } else { 1 }, values: move values })
+    }
+    move found
+}
+
+priv fn clip_settings(shape: VisionShape) -> Vec<(str, u64)> {
+    [
+        ("embedding_length", shape.width), ("block_count", shape.layers), ("attention.head_count", shape.heads)
+        ("feed_forward_length", shape.hidden), ("projection_dim", shape.out), ("patch_size", 16), ("spatial_merge_size", 2), ("image_size", 768)
+    ]
+}
+
+priv fn clip_file(settings: Vec<(str, u64)>, tensors: Vec<FileTensor>, projector: str = "qwen3vl_merger", gelu: u8 = 1) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(tensors.len())
+    b.push_u64_le(settings.len()+3)
+    push_text(mut b, "general.architecture")
+    b.push_u32_le(8)
+    push_text(mut b, "clip")
+    push_text(mut b, "clip.projector_type")
+    b.push_u32_le(8)
+    push_text(mut b, projector)
+    push_text(mut b, "clip.use_gelu")
+    b.push_u32_le(7)
+    b.push_byte(gelu)
+    for item in settings {
+        push_text(mut b, "clip.vision.${item.0}")
+        b.push_u32_le(4)
+        b.push_u32_le(item.1.to_u32())
+    }
+    let offset: u64 = 0
+    for t in tensors {
+        push_text(mut b, t.name)
+        b.push_u32_le(t.dims.len().to_u32())
+        for i in 0..t.dims.len() { b.push_u64_le(t.dims[t.dims.len()-1-i]) }
+        b.push_u32_le(t.kind)
+        b.push_u64_le(offset)
+        offset += (t.values.len()*(if t.kind == 0 { 4 } else { 2 })+31)/32*32
+    }
+    while b.len()%32 != 0 { b.push_byte(0) }
+    for t in tensors {
+        push_values(mut b, t)
+        while b.len()%32 != 0 { b.push_byte(0) }
+    }
+    move b
+}
+
+// The encoder as it comes with Qwen3.5, in one file with the text model.
+priv fn shared_file(v: PlainVision) -> std.bytes.Bytes fails { std.NotFound } {
+    let tensors: Vec<FileTensor> = [FileTensor { name: "model.language_model.norm.weight", dims: [3], kind: 30, values: [1.0, 2.0, 3.0] }]
+    for key in v.weights.keys() {
+        let values = v.weights.get(key)?
+        let dims = vision_dims(v.shape, key)
+        if dims.is_empty() { dims = [values.len()] }
+        tensors.push(FileTensor { name: "model.visual.$key", dims: move dims, kind: 30, values: move values })
+    }
+    let parts: Vec<str> = []
+    let offset: u64 = 0
+    for t in tensors {
+        let end = offset+2*t.values.len()
+        parts.push("\"${t.name}\":{\"dtype\":\"BF16\",\"shape\":[${std.text.join(t.dims.map({ x => "$x" }), ",")}],\"data_offsets\":[$offset,$end]}")
+        offset = end
+    }
+    let header = "{${std.text.join(parts, ",")}}"
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(header.len())
+    b.push_str(header)
+    for t in tensors { push_values(mut b, t) }
+    move b
+}
+
+priv fn shared_config(s: VisionShape) -> str {
+    let rope = "\"rope_parameters\":{\"mrope_interleaved\":true,\"mrope_section\":[11,11,10],\"rope_theta\":10000000}"
+    "{\"model_type\":\"qwen3_5\",\"text_config\":{$rope},\"image_token_id\":248056,\"vision_config\":{\"depth\":${s.layers},\"hidden_size\":${s.width},\"num_heads\":${s.heads},\"intermediate_size\":${s.hidden},\"out_hidden_size\":${s.out},\"patch_size\":16,\"spatial_merge_size\":2,\"temporal_patch_size\":2,\"in_channels\":3,\"num_position_embeddings\":2304,\"hidden_act\":\"gelu_pytorch_tanh\",\"deepstack_visual_indexes\":[]}}"
+}
+
+priv fn some_pixels(rows: u64, cols: u64, seed: u64) -> Vec<u8> { std.rand.stream_bytes(seed, rows*cols*4096) }
+
+// Encode pictures of several sizes with weights from a file, and compare with
+// plain code. Return the largest error, relative to the largest value.
+priv fn vision_error(v: PlainVision, clip: bool, sizes: [(u64, u64)]) -> f32
+    needs { std.sys.Host, std.Unsafe, Disk, Reader, Metal, TextSystem, blas.Blas }
+    fails { Problem, std.sys.IoError, std.NotFound, std.json.Bad, blas.Error } {
+    let worst: f32 = 0.0
+    std.test.with_temp_dir("brunner", |dir| {
+        let path = "$dir/encoder"
+        let data = if clip { clip_file(clip_settings(v.shape), clip_tensors(v)?) } else { shared_file(v)? }
+        std.sys.Fs.write_atomic(path, data.view_of())?
+        let file = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let found = if clip { clip_vision(file)? } else { hf_vision(file, shared_config(v.shape))? }
+        assert found.shape == v.shape
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let d = owned_gpu(Metal.acquire(), "find a GPU")?
+        let queue = owned_gpu(Metal.queue(d), "create queue")?
+        let g = gpu_vision(d, found)?
+        for size in sizes {
+            let pixels = some_pixels(size.0, size.1, size.0)
+            let expected = plain_see(v, pixels, size.0, size.1)?
+            let timing = GpuTiming {}
+            let out = floats_of(see_picture(queue, found, g, pixels, size.0, size.1, mut timing)?, expected.len())
+            assert timing.calls == v.shape.layers+2
+            let largest: f32 = 0.0
+            for x in expected { largest = std.f32.max(largest, std.f32.abs(x)) }
+            worst = std.f32.max(worst, max_difference(out, expected)/largest)
+        }
+    })?
+    worst
+}
+
+test "the picture encoder matches plain code with weights from both kinds of files" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        // The layers have rows of 128 weights and a rest. The largest picture
+        // takes two rounds, and the narrow ones are at the edge of the table.
+        let v = plain_vision(VisionShape { layers: 3, width: 128, heads: 2, hidden: 208, out: 256 }, 7)
+        let error = vision_error(v, true, [(3, 5), (17, 16), (1, 64)])?
+        assert error < 0.002
+        assert vision_error(v, false, [(64, 1), (2, 2)])? < 0.002
+    }
+}
+
+test "the picture encoder matches plain code with the heads of Qwen4's" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        let shape = VisionShape { layers: 1, width: 1152, heads: 16, hidden: 304, out: 128 }
+        for faint in [false, true] { assert vision_error(plain_vision(shape, 8, faint), true, [(2, 3)])? < 0.002 }
+    }
+}
+
+test "the activations of the picture encoder match their formulas" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let d = owned_gpu(Metal.acquire(), "find a GPU")?
+        let queue = owned_gpu(Metal.queue(d), "create queue")?
+        let k = vision_kernels(d, VisionShape { layers: 1, width: 128, heads: 2, hidden: 128, out: 128 }, 1)?
+        let values: Vec<f32> = [-60000.0, -3000.0, -200.0, 200.0, 3000.0, 60000.0, 0.0]
+        for i in 0..4001 { values.push((i.to_f32()-2000.0)/100.0) }
+        for exact in [false, true] {
+            let x = gpu_floats(d, values)?
+            let work = gpu_command(queue)?
+            see_activate(work.1, k, x, values.len(), exact)
+            complete_gpu(work.0, work.1)?
+            let got = floats_of(x, values.len())
+            for i in 0..values.len() {
+                let expected = if exact { plain_gelu(values[i]) } else { plain_gelu_tanh(values[i]) }
+                assert std.f32.abs(got[i]-expected) <= 0.000002*std.f32.max(1.0, std.f32.abs(values[i]))
+            }
+        }
+    }
+}
+
+priv fn clip_error(settings: Vec<(str, u64)>, tensors: Vec<FileTensor>, projector: str = "qwen3vl_merger", gelu: u8 = 1) -> str
+    needs { std.sys.Host, Disk } fails { std.sys.IoError } {
+    let message = ""
+    std.test.with_temp_dir("brunner", |dir| {
+        let path = "$dir/encoder"
+        std.sys.Fs.write_atomic(path, clip_file(settings, tensors, projector, gelu).view_of())?
+        let file = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = clip_vision(file) catch {
+            Problem { message: reason } => { message = move reason; return }
+            _ => ?
+        }
+    })?
+    move message
+}
+
+test "a file that has no such encoder is refused with the reason" {
+    provide { std.sys.Host, Disk } {
+        let shape = VisionShape { layers: 1, width: 128, heads: 2, hidden: 208, out: 128 }
+        let v = plain_vision(shape, 9)
+        let tensors = clip_tensors(v)?
+        let settings = clip_settings(shape)
+        std.test.assert_eq_str("complete", clip_error(settings, tensors)?, "")
+        std.test.assert_eq_str("projector", clip_error(settings, tensors, "gemma3")?, "it is not one of Qwen3.5 or Qwen4")
+        std.test.assert_eq_str("activation", clip_error(settings, tensors, "qwen3vl_merger", 0)?, "it is not one of Qwen3.5 or Qwen4")
+        let patch = settings.clone()
+        patch[5] = ("patch_size", 14)
+        std.test.assert_eq_str("patches", clip_error(patch, tensors)?, "it is not one of Qwen3.5 or Qwen4")
+        let heads = settings.clone()
+        heads[2] = ("attention.head_count", 3)
+        std.test.assert_eq_str("heads", clip_error(heads, tensors)?, "it has a size that is not supported")
+        let layers = settings.clone()
+        layers[1] = ("block_count", 2)
+        std.test.assert_eq_str("layers", clip_error(layers, tensors)?, "missing tensor blocks.1.norm1.weight")
+        let more = clip_tensors(v)?
+        more.push(FileTensor { name: "v.deepstack.0.fc1.weight", dims: [2, 2], kind: 1, values: [0.0, 0.0, 0.0, 0.0] })
+        std.test.assert_eq_str("more", clip_error(settings, more)?, "unexpected tensor v.deepstack.0.fc1.weight")
+        let mixed = clip_tensors(v)?
+        for i in 0..mixed.len() { if mixed[i].name == "mm.2.weight" { mixed[i].kind = 30 } }
+        std.test.assert_eq_str("formats", clip_error(settings, mixed)?, "its matrices have several formats")
+    }
+}
+
+// Why a model has no pictures, or nothing if its encoder opens.
+priv fn blind_reason(model: str, c: Config, opts: Options) -> str needs { std.sys.Host, Disk, Metal } fails { std.sys.IoError, std.json.Bad } {
+    try { close_vision(open_vision(model, c, opts)?); "" } catch { Problem { message } => message, _ => ? }
+}
+
+test "a model finds its picture encoder, or says why it has none" {
+    provide { std.sys.Host, Disk, Metal } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        let shape = VisionShape { layers: 1, width: 128, heads: 2, hidden: 208, out: 128 }
+        let v = plain_vision(shape, 9)
+        let c = talk_config(2)
+        let opts = Options { metal: true }
+        std.test.with_temp_dir("brunner", |dir| {
+            // Qwen3.5 has it in its own file.
+            std.sys.Fs.write_atomic("$dir/model.safetensors", shared_file(v)?.view_of())?
+            let config = shared_config(shape)
+            std.sys.Fs.write_atomic("$dir/config.json", config)?
+            std.test.assert_eq_str("own file", blind_reason(dir, c, opts)?, "")
+            std.test.assert_eq_str("CPU", blind_reason(dir, c, Options {})?, "pictures need --metal")
+            let wide = c.clone()
+            wide.width = 256
+            std.test.assert_eq_str("width", blind_reason(dir, wide, opts)?, "cannot use the picture encoder in model.safetensors: it is for another model")
+            let strange = "cannot use the picture encoder in model.safetensors: it is not one of Qwen3.5 or Qwen4"
+            for change in [("[11,11,10]", "[12,10,10]"), ("\"mrope_interleaved\":true", "\"mrope_interleaved\":false"), ("\"patch_size\":16,", ""), ("gelu_pytorch_tanh", "gelu")] {
+                std.sys.Fs.write_atomic("$dir/config.json", std.text.replace(config, change.0, change.1))?
+                std.test.assert_eq_str(change.1, blind_reason(dir, c, opts)?, strange)
+            }
+            std.sys.Fs.write_atomic("$dir/config.json", std.text.replace(config, "vision_config", "other_config"))?
+            std.test.assert_eq_str("texts", blind_reason(dir, c, opts)?, "this model reads only texts")
+            std.test.assert_eq_str("small file", blind_reason("$dir/small.gguf", c, opts)?, "this model reads only texts")
+            // It still reads texts, unless someone asks for pictures at the start.
+            let asked = opts.clone()
+            assert find_vision(dir, c, mut asked)?.is_none()
+            std.test.assert_eq_str("still reads", asked.blind, "this model reads only texts")
+            asked.images = ["a.png"]
+            let refused = try { let _ = find_vision(dir, c, mut asked)?; "" } catch { Problem { message } => message, _ => ? }
+            std.test.assert_eq_str("asked", refused, "this model reads only texts")
+            std.sys.Fs.write_atomic("$dir/config.json", config)?
+            let .Some(found) = find_vision(dir, c, mut asked)? else { assert false; return }
+            close_vision(found)
+            assert asked.blind.is_empty()
+
+            // For Qwen4 it is a file of its own, beside the model or elsewhere.
+            c.qwen4 = true
+            let model = "$dir/Qwen4-00001-of-00002.gguf"
+            std.test.assert_eq_str("missing", blind_reason(model, c, opts)?, "for pictures, this model needs the file mmproj-F16.gguf in its folder. Get it with tools/get-qwen4.sh, or give its place with --mmproj")
+            std.sys.Fs.write_atomic("$dir/mmproj-F16.gguf", clip_file(clip_settings(shape), clip_tensors(v)?).view_of())?
+            std.test.assert_eq_str("beside", blind_reason(model, c, opts)?, "")
+            let named = Options { metal: true, mmproj: .Some("$dir/eyes.gguf") }
+            std.test.assert_eq_str("named", blind_reason(model, c, named)?, "there is no file at '$dir/eyes.gguf'")
+            std.sys.Fs.write_atomic("$dir/eyes.gguf", "GGUF")?
+            std.test.assert_eq_str("damaged", blind_reason(model, c, named)?, "cannot use the picture encoder in eyes.gguf: the GGUF file is not complete. Get it again")
+        })?
+    }
+}

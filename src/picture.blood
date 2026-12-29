@@ -1,0 +1,232 @@
+namespace brunner
+
+// Pictures of a conversation, from the file to the pixels that the encoder
+// reads. One token of the conversation stands for 32 × 32 pixels.
+priv const TOKEN_SIDE: u64 = 32
+
+// The most and the fewest tokens for a picture. The models take four times as
+// many, but by then a picture fills half of the largest context.
+priv const MOST_PICTURE: u64 = 4096
+priv const LEAST_PICTURE: u64 = 64
+
+// Each one needs four bytes in memory, up to three times at once.
+priv const MOST_PIXELS: image.Caps = image.Caps { max_pixels: 50000000 }
+// A file can hold all of them as they are.
+priv const MOST_FILE: u64 = 268435456
+
+// The most tokens for each picture. Unless someone asks for more, one picture
+// leaves three quarters of the context to everything else.
+priv fn most_picture(opts: Options) -> u64 {
+    opts.image_tokens ?? std.num.max(LEAST_PICTURE, std.num.min(MOST_PICTURE, opts.capacity/4))
+}
+
+// A picture as its file. It is only opened if the model has not seen it yet,
+// because every request of a conversation brings all its pictures again.
+priv struct Picture {
+    priv data: Vec<u8>
+    // How the camera was held, from 1 to 8 as in EXIF.
+    priv turn: u64
+    // Its size in tokens.
+    priv rows: u64
+    priv cols: u64
+    // Tells this file in this size from all others.
+    priv tag: u64
+    // What the encoder reads, once the picture is open.
+    priv pixels: Vec<u8> = []
+}
+
+// A picture in a conversation. The index tells which of the files it is, and at
+// is the place of its first token in the prompt.
+@derive(Copy, Eq)
+priv struct Shown {
+    priv index: u64
+    priv rows: u64
+    priv cols: u64
+    priv tag: u64
+    priv at: u64 = 0
+}
+
+/// Add a picture to those of a conversation.
+priv fn add_picture(mut pictures: Vec<Picture>, move data: Vec<u8>, most: u64) -> Shown fails { Problem } {
+    let p = read_picture(move data, most)?
+    let shown = Shown { index: pictures.len(), rows: p.rows, cols: p.cols, tag: p.tag }
+    pictures.push(move p)
+    shown
+}
+
+// All tokens of a picture have the same ID. The session also has to know which
+// picture they are from, so they carry its tag above the ID.
+priv fn picture_token(id: u64, tag: u64) -> u64 { tag<<24 | id }
+
+/// The ID that the model knows.
+priv fn plain(id: u64) -> u64 { id & 0xffffff }
+
+// The rows and columns of tokens for a picture, the way Qwen's own processor
+// finds them: both sides rounded to whole tokens, and then enlarged or shrunk
+// together if that is too few or too many. There, a small picture can grow past
+// a small limit, and a narrow one is too long for it. Here the limit holds.
+priv fn picture_size(w: u64, h: u64, most: u64) -> (u64, u64) fails { Problem } {
+    if std.num.max(w, h) > 200*std.num.min(w, h) { fail Problem { message: "a picture is more than 200 times as long in one direction as in the other" } }
+    let rows = nearest_token(h)
+    let cols = nearest_token(w)
+    let area = (w*h).to_f64()
+    let side = TOKEN_SIDE.to_f64()
+    if rows*cols < LEAST_PICTURE {
+        let grow = std.f64.sqrt((LEAST_PICTURE*TOKEN_SIDE*TOKEN_SIDE).to_f64()/area)
+        rows = (h.to_f64()*grow/side).ceil().to_u64()
+        cols = (w.to_f64()*grow/side).ceil().to_u64()
+    }
+    if rows*cols > most {
+        let shrink = std.f64.sqrt(area/(most*TOKEN_SIDE*TOKEN_SIDE).to_f64())
+        rows = std.num.clamp((h.to_f64()/shrink/side).floor().to_u64(), 1, most)
+        cols = std.num.clamp((w.to_f64()/shrink/side).floor().to_u64(), 1, most)
+    }
+    (rows, cols)
+}
+
+// Python rounds a half to the even neighbor.
+priv fn nearest_token(pixels: u64) -> u64 {
+    let whole = pixels/TOKEN_SIDE
+    let rest = pixels%TOKEN_SIDE
+    if 2*rest > TOKEN_SIDE || (2*rest == TOKEN_SIDE && whole%2 == 1) { whole+1 } else { whole }
+}
+
+/// Look at the start of a picture's file and find out what it takes in the
+/// conversation, at most the given number of tokens.
+priv fn read_picture(move data: Vec<u8>, most: u64) -> Picture fails { Problem } {
+    let head = image.inspect(data.view_of(), MOST_PIXELS) catch { e => { fail picture_problem(e) } }
+    let turn = if head.format is .Jpeg { camera_turn(data.view_of()) } else { 1 }
+    let w = head.w.to_u64()
+    let h = head.h.to_u64()
+    let size = if turn >= 5 { picture_size(h, w, most)? } else { picture_size(w, h, most)? }
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(std.hash.blake3(data.view_of()))
+    name.push_u64_le(size.0)
+    name.push_u64_le(size.1)
+    let tag = std.bytes.load_u64_le(std.hash.blake3(name.view_of()), 0)>>24
+    Picture { data: move data, turn, rows: size.0, cols: size.1, tag }
+}
+
+priv fn picture_problem(e: image.Error) -> Problem {
+    match e {
+        .PixelLimit { w, h } => Problem { message: "a picture has $w × $h pixels, and only 50 million pixels are supported" }
+        _ => Problem { message: "a picture cannot be read. It must be a PNG, JPEG, WebP, GIF or BMP file" }
+    }
+}
+
+/// The pixels for the encoder, four bytes each, in the size that the picture's
+/// tokens stand for.
+priv fn picture_pixels(p: Picture) -> Vec<u8> fails { Problem } {
+    try {
+        let head = image.inspect(p.data.view_of(), MOST_PIXELS)?
+        let picture = image.decode(p.data.view_of(), MOST_PIXELS)?
+        if head.has_alpha { picture = image.flatten_rgba(picture, 0xffffff)? }
+        if p.turn > 1 { picture = turned(picture, p.turn) }
+        let sized = image.resample(picture, (p.cols*TOKEN_SIDE).to_u32(), (p.rows*TOKEN_SIDE).to_u32(), .Bicubic)?
+        move sized.pixels
+    } catch { e => { fail picture_problem(e) } }
+}
+
+/// Open those pictures of a prompt that go on after so many tokens.
+priv fn open_pictures(mut pictures: Vec<Picture>, shown: Vec<Shown>, from: u64) fails { Problem } {
+    for place in shown {
+        if place.at+place.rows*place.cols <= from || !pictures[place.index].pixels.is_empty() { continue }
+        pictures[place.index].pixels = picture_pixels(pictures[place.index])?
+    }
+}
+
+// A picture the way its camera was held. From 5 on, rows become columns.
+priv fn turned(p: image.Image, turn: u64) -> image.Image {
+    let swapped = turn >= 5
+    let w = if swapped { p.h } else { p.w }
+    let h = if swapped { p.w } else { p.h }
+    let from_right = turn == 2 || turn == 3 || turn == 7 || turn == 8
+    let from_below = turn == 3 || turn == 4 || turn == 6 || turn == 7
+    let pixels: Vec<u8> = Vec.filled(p.pixels.len(), 0)
+    let out: u64 = 0
+    for y in 0..h { for x in 0..w {
+        let across = if swapped { y } else { x }
+        let down = if swapped { x } else { y }
+        if from_right { across = p.w-1-across }
+        if from_below { down = p.h-1-down }
+        let at = 4*(down.to_u64()*p.w.to_u64()+across.to_u64())
+        for channel in 0..4 { pixels[out+channel] = p.pixels[at+channel] }
+        out += 4
+    } }
+    image.Image { w, h, pixels: move pixels }
+}
+
+// How the camera was held for a JPEG photo. A segment at the start of the file
+// says so in a small table.
+priv fn camera_turn(data: [u8]) -> u64 {
+    if data.len() < 2 || data[0] != 0xff || data[1] != 0xd8 { return 1 }
+    let at: u64 = 2
+    while at+4 <= data.len() && data[at] == 0xff {
+        let kind = data[at+1]
+        // Any number of these bytes can stand before a segment.
+        if kind == 0xff { at += 1; continue }
+        // The photo itself starts here.
+        if kind == 0xda || kind == 0xd9 { break }
+        // These have no length.
+        if kind == 1 || kind >= 0xd0 && kind < 0xd9 { at += 2; continue }
+        // The length counts its own two bytes.
+        let end = at+2+std.bytes.load_u16_be(data, at+2).to_u64()
+        if end < at+4 || end > data.len() { break }
+        if kind == 0xe1 && std.bytes.starts_with(data[at+4..end], "Exif\u{0}\u{0}") { return table_turn(data[at+10..end]) }
+        at = end
+    }
+    1
+}
+
+priv fn table_turn(table: [u8]) -> u64 {
+    if table.len() < 8 { return 1 }
+    let first = (if table[0] == 'I' { std.bytes.load_u32_le(table, 4) } else { std.bytes.load_u32_be(table, 4) }).to_u64()
+    if first+2 > table.len() { return 1 }
+    for i in 0..table_word(table, first) {
+        let at = first+2+12*i
+        if at+12 > table.len() { break }
+        if table_word(table, at) != 0x0112 { continue }
+        let turn = table_word(table, at+8)
+        return if turn >= 1 && turn <= 8 { turn } else { 1 }
+    }
+    1
+}
+
+// The table starts with II or MM, which says what the order of its bytes is.
+priv fn table_word(table: [u8], at: u64) -> u64 {
+    (if table[0] == 'I' { std.bytes.load_u16_le(table, at) } else { std.bytes.load_u16_be(table, at) }).to_u64()
+}
+
+/// The file in a data: URL. This program does not load anything from the web,
+/// and a request must not read files of this Mac.
+priv fn read_data_url(url: str) -> Vec<u8> fails { Problem } {
+    if url.len() < 5 || !std.bytes.eq_ignore_ascii_case(url, 0, 5, "data:") {
+        fail Problem { message: "a picture has to come in the request, as a data: URL with base64. Other addresses are not loaded" }
+    }
+    let comma = std.bytes.find_byte(url, 5, url.len(), ',')
+    if comma == url.len() || comma < 7 || !std.bytes.eq_ignore_ascii_case(url, comma-7, comma, ";base64") {
+        fail Problem { message: "the data: URL of a picture has no base64" }
+    }
+    std.enc.base64_decode_vec(url[comma+1..url.len()], .Standard) catch {
+        std.Malformed { .. } => { fail Problem { message: "the base64 of a picture is not valid" } }
+    }
+}
+
+/// The path that someone typed, or that a terminal wrote for a file that was
+/// dropped on it: with quotes around it or with backslashes before spaces.
+priv fn typed_path(text: str, home: str) -> str {
+    let path = text.trim()
+    for quote in ["'", "\""] {
+        if path.len() > 1 && path.starts_with(quote) && path.ends_with(quote) { return path[1..path.len()-1].clone() }
+    }
+    let out = ""
+    let from: u64 = 0
+    while from < path.len() {
+        let at = std.bytes.find_byte(path, from, path.len(), '\\')
+        out.push(path[from..at])
+        if at+1 >= path.len() { break }
+        from = at+1+std.text.decode_char(path, at+1).len
+        out.push(path[at+1..from])
+    }
+    if out.starts_with("~/") { "$home${out[1..out.len()]}" } else { out }
+}

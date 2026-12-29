@@ -165,7 +165,7 @@ constexpr constant bool HEAD_NORM = ${c.qk_norm}, GATED = $gated;
     }
     let picks = "$EXACT_MATH\n$PICK_SHADERS"
     if shapes.tiles.is_empty() { return gpu_library(d, "$sizes\n$SHADERS\n$SMALL_SHADERS\n$delta\n$made\n$picks")? }
-    made = "${made}PROMPT_ATTEND(${c.heads}, ${c.kv_heads}, ${c.head_dim}, half, $gated, false)\n"
+    made = "${made}PROMPT_ATTEND(${c.heads}, ${c.kv_heads}, ${c.head_dim}, half, $gated, false, false)\n"
     gpu_library(d, "$sizes\n$SHADERS\n$TILE_SHADERS\n$SMALL_SHADERS\n$delta\n$made\n$picks", .Some(tile_language()?))?
 }
 
@@ -418,15 +418,16 @@ priv fn small_step(g: GpuSession, s: GpuSmall, c: Config, pos: u64, side: u64) -
     work.0
 }
 
-priv fn small_prompt(mut line: GpuLine, g: GpuSession, s: GpuSmall, c: Config, side: u64, pos: u64, ids: [u64], saves: Vec<Save>) needs { Metal } fails { Problem } {
+priv fn small_prompt(mut line: GpuLine, g: GpuSession, s: GpuSmall, c: Config, side: u64, pos: u64, ids: [u64], saves: Vec<Save>, seen: Vec<Seen>) needs { Metal } fails { Problem } {
     let done: u64 = 0
     while done < ids.len() {
         let n = std.num.min(g.batch, ids.len()-done)
         let first = pos+done
         let tokens: Vec<u32> = []
-        for id in ids[done..done+n] { tokens.push(id.to_u32()) }
+        for id in ids[done..done+n] { tokens.push(plain(id).to_u32()) }
         let e = line_encoder(mut line, g.queue)?
         gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, tokens, c.width)
+        embed_seen(e, g, seen, first, n, c.width)
         gpu_then(e)
         small_layers(e, g, s, c, Run { pos: first, n, tiles: s.prompt.is_some(), from: side, to: side }, parts_of(saves, first, n))
         done += n
@@ -457,7 +458,7 @@ priv fn small_take(g: GpuSession, c: Config, mut lead: Lead, pos: u64, id: Optio
 
 /// Run tokens through the model and prepare the step for the one after them.
 /// Return the row of the scores after the last token.
-priv fn small_forward(g: GpuSession, s: GpuSmall, c: Config, mut lead: Lead, pos: u64, ids: [u64], saves: Vec<Save>, greedy: bool, mut timing: GpuTiming) -> u64
+priv fn small_forward(g: GpuSession, s: GpuSmall, c: Config, mut lead: Lead, pos: u64, ids: [u64], saves: Vec<Save>, seen: Vec<Seen>, greedy: bool, mut timing: GpuTiming) -> u64
     needs { Metal, std.Unsafe } fails { Problem } {
     let begun = std.perf.now_ns()
     let end = pos+ids.len()
@@ -474,7 +475,7 @@ priv fn small_forward(g: GpuSession, s: GpuSmall, c: Config, mut lead: Lead, pos
             lead.side = 1-lead.side
         } else {
             let _ = small_take(g, c, mut lead, pos, .None)?
-            small_prompt(mut line, g, s, c, lead.side, pos, ids, saves)?
+            small_prompt(mut line, g, s, c, lead.side, pos, ids, saves, seen)?
         }
         if end < lead.until {
             let command = small_step(g, s, c, end, lead.side)?

@@ -1,0 +1,756 @@
+namespace brunner
+
+// The expected prompts come from the templates of the models themselves, and for
+// Qwen4 from Qwen's own encoder. Control tokens stand as «name».
+
+// One token per byte and the control tokens that a family of models has.
+priv fn form_tokenizer(form: Form) -> Tokenizer fails { Problem } {
+    let t = byte_tokenizer()?
+    let names: Vec<str> = ["<tool_call>", "</tool_call>"]
+    if form != .Qwen2 { for name in ["<tool_response>", "</tool_response>", "<think>", "</think>"] { names.push(name.clone()) } }
+    for name in ["<|vision_start|>", "<|vision_end|>", "<|image_pad|>"] { names.push(name.clone()) }
+    for name in names {
+        t.special.push(t.pieces.len())
+        t.pieces.push(std.bytes.of_str(name))
+    }
+    t.trim_chat = form == .Qwen35
+    t.qwen4 = form == .Qwen4
+    t
+}
+
+// Pictures stand with the number of their tokens.
+priv fn shown(t: Tokenizer, ids: Vec<u64>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < ids.len() {
+        let id = plain(ids[i])
+        let from = i
+        i += 1
+        if t.special.contains(id) {
+            let name = std.text.from_utf8_lossy(t.pieces[id]).replace("<", "").replace("|", "").replace(">", "")
+            if name == "image_pad" {
+                while i < ids.len() && ids[i] == ids[from] { i += 1 }
+                name.push(" ${i-from}")
+            }
+            out.push_str("«$name»")
+        } else { out.push_bytes(t.pieces[id]) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// A part of a message with a picture of its own colors.
+priv fn picture_part(w: u32, h: u32, more: str = "") -> str fails { image.Error } {
+    let file = image.png_encode(test_picture(w, h, false))?
+    "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,${std.enc.base64_str(file.view_of(), .Standard)}\"$more}}"
+}
+
+priv const SEEING: Options = Options { capacity: 32768, blind: "" }
+
+priv const FORMS: [Form; 4] = [.Qwen2, .Qwen3, .Qwen35, .Qwen4]
+
+priv fn prompt_text(form: Form, body: str, base: Options = Options { capacity: 32768 }) -> str needs { TextSystem } fails { Problem, std.json.Bad } {
+    let t = form_tokenizer(form)?
+    shown(t, api_prompt(body, t, base, form != .Qwen2)?.prompt.ids)
+}
+
+// Why there is no prompt for these messages, or nothing.
+priv fn prompt_error(form: Form, messages: str, extra: str = "", base: Options = Options { capacity: 32768 }) -> str needs { TextSystem } {
+    try {
+        let _ = prompt_text(form, "{\"messages\":$messages$extra}", base)?
+        ""
+    } catch {
+        Problem { message } => message
+        std.json.Bad { expected, .. } => "expected $expected"
+    }
+}
+
+test "the tools of a request stand where the model expects them" {
+    let body = r#"{"messages":[{"role":"system","content":" Be brief. "},{"role":"user","content":" Hi "}],"tools":[{"type":"function","function":{"name":"weather","description":"The weather é <now>","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}},{"type":"function","function":{"name":"clock"},"strict":true}]}"#
+    let expected: Vec<(Form, str)> = [
+        (.Qwen2, r#"«im_start»system
+ Be brief. 
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "weather", "description": "The weather é <now>", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}
+{"type": "function", "function": {"name": "clock"}, "strict": true}
+</tools>
+
+For each function call, return a json object with function name and arguments within «tool_call»«/tool_call» XML tags:
+«tool_call»
+{"name": <function-name>, "arguments": <args-json-object>}
+«/tool_call»«im_end»
+«im_start»user
+ Hi «im_end»
+«im_start»assistant
+"#)
+        (.Qwen3, r#"«im_start»system
+ Be brief. 
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "weather", "description": "The weather é <now>", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}
+{"type": "function", "function": {"name": "clock"}, "strict": true}
+</tools>
+
+For each function call, return a json object with function name and arguments within «tool_call»«/tool_call» XML tags:
+«tool_call»
+{"name": <function-name>, "arguments": <args-json-object>}
+«/tool_call»«im_end»
+«im_start»user
+ Hi «im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+"#)
+        (.Qwen35, r#"«im_start»system
+# Tools
+
+You have access to the following functions:
+
+<tools>
+{"type": "function", "function": {"name": "weather", "description": "The weather é <now>", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}
+{"type": "function", "function": {"name": "clock"}, "strict": true}
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+«tool_call»
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+«/tool_call»
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within «tool_call»«/tool_call» XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT>
+
+Be brief.«im_end»
+«im_start»user
+Hi«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+"#)
+        (.Qwen4, r#"«im_start»system
+Reasoning effort is set to off.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "weather", "description": "The weather é <now>", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}
+{"type": "function", "function": {"name": "clock"}, "strict": true}
+</tools>
+
+If you choose to call a function, use exactly this format:
+«tool_call»
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+«/tool_call»«im_end»
+«im_start»system
+ Be brief. «im_end»
+«im_start»user
+ Hi «im_end»
+«im_start»assistant
+«think»«/think»"#)
+    ]
+    provide { TextSystem } { for item in expected { std.test.assert_eq_str("prompt", prompt_text(item.0, body)?, item.1) } }
+}
+
+test "calls and their results are part of the conversation" {
+    let body = r#"{"messages":[{"role":"user","content":"Rain?"},{"role":"assistant","content":" Let me look. ","tool_calls":[{"id":"a","type":"function","function":{"name":"weather","arguments":"{\"city\":\"São\\nPaulo\",\"days\":2}"}},{"id":"b","type":"function","function":{"name":"clock","arguments":""}}]},{"role":"tool","tool_call_id":"b","content":" 12:00 "},{"role":"tool","tool_call_id":"a","content":"dry"},{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"clock","arguments":"{\"a\":true,\"b\":null,\"c\":1.5,\"d\":[1,\"x\"],\"e\":{\"f\":false},\"g\":\"\"}"}}]},{"role":"tool","tool_call_id":"c","content":"12:01"}]}"#
+    let expected: Vec<(Form, str)> = [
+        (.Qwen2, r#"«im_start»system
+You are Qwen, created by Alibaba Cloud. You are a helpful assistant.«im_end»
+«im_start»user
+Rain?«im_end»
+«im_start»assistant
+ Let me look. 
+«tool_call»
+{"name": "weather", "arguments": {"city": "São\nPaulo", "days": 2}}
+«/tool_call»
+«tool_call»
+{"name": "clock", "arguments": {}}
+«/tool_call»«im_end»
+«im_start»user
+<tool_response>
+dry
+</tool_response>
+<tool_response>
+ 12:00 
+</tool_response>«im_end»
+«im_start»assistant
+«tool_call»
+{"name": "clock", "arguments": {"a": true, "b": null, "c": 1.5, "d": [1, "x"], "e": {"f": false}, "g": ""}}
+«/tool_call»«im_end»
+«im_start»user
+<tool_response>
+12:01
+</tool_response>«im_end»
+«im_start»assistant
+"#)
+        (.Qwen3, r#"«im_start»user
+Rain?«im_end»
+«im_start»assistant
+ Let me look. 
+«tool_call»
+{"name": "weather", "arguments": {"city": "São\nPaulo", "days": 2}}
+«/tool_call»
+«tool_call»
+{"name": "clock", "arguments": {}}
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+dry
+«/tool_response»
+«tool_response»
+ 12:00 
+«/tool_response»«im_end»
+«im_start»assistant
+«tool_call»
+{"name": "clock", "arguments": {"a": true, "b": null, "c": 1.5, "d": [1, "x"], "e": {"f": false}, "g": ""}}
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+12:01
+«/tool_response»«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+"#)
+        (.Qwen35, r#"«im_start»user
+Rain?«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+Let me look.
+
+«tool_call»
+<function=weather>
+<parameter=city>
+São
+Paulo
+</parameter>
+<parameter=days>
+2
+</parameter>
+</function>
+«/tool_call»
+«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+dry
+«/tool_response»
+«tool_response»
+12:00
+«/tool_response»«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+«tool_call»
+<function=clock>
+<parameter=a>
+True
+</parameter>
+<parameter=b>
+None
+</parameter>
+<parameter=c>
+1.5
+</parameter>
+<parameter=d>
+[1, "x"]
+</parameter>
+<parameter=e>
+{"f": false}
+</parameter>
+<parameter=g>
+
+</parameter>
+</function>
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+12:01
+«/tool_response»«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+"#)
+        (.Qwen4, r#"«im_start»system
+Reasoning effort is set to off.«im_end»
+«im_start»user
+Rain?«im_end»
+«im_start»assistant
+«think»«/think»Let me look.«tool_call»
+<function=weather>
+<parameter=city>
+São
+Paulo
+</parameter>
+<parameter=days>
+2
+</parameter>
+</function>
+«/tool_call»«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»tool
+dry
+«im_end»
+«im_start»tool
+ 12:00 
+«im_end»
+«im_start»assistant
+«think»«/think»«tool_call»
+<function=clock>
+<parameter=a>
+true
+</parameter>
+<parameter=b>
+null
+</parameter>
+<parameter=c>
+1.5
+</parameter>
+<parameter=d>
+[1, "x"]
+</parameter>
+<parameter=e>
+{"f": false}
+</parameter>
+<parameter=g>
+
+</parameter>
+</function>
+«/tool_call»«im_end»
+«im_start»tool
+12:01
+«im_end»
+«im_start»assistant
+«think»«/think»"#)
+    ]
+    provide { TextSystem } { for item in expected { std.test.assert_eq_str("prompt", prompt_text(item.0, body)?, item.1) } }
+}
+
+test "a new question ends the work on the last one" {
+    let body = r#"{"messages":[{"role":"system","content":"S"},{"role":"user","content":"A"},{"role":"assistant","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"clock","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"12"},{"role":"assistant","content":"Noon."},{"role":"user","content":"B"},{"role":"assistant","content":"C"},{"role":"user","content":"<tool_response>\nD\n</tool_response>"}]}"#
+    let expected: Vec<(Form, str)> = [
+        (.Qwen35, r#"«im_start»system
+S«im_end»
+«im_start»user
+A«im_end»
+«im_start»assistant
+«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+12
+«/tool_response»«im_end»
+«im_start»assistant
+Noon.«im_end»
+«im_start»user
+B«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+C«im_end»
+«im_start»user
+<tool_response>
+D
+</tool_response>«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+"#)
+        (.Qwen4, r#"«im_start»system
+Reasoning effort is set to off.«im_end»
+«im_start»system
+S«im_end»
+«im_start»user
+A«im_end»
+«im_start»assistant
+«think»«/think»«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»tool
+12
+«im_end»
+«im_start»assistant
+«think»«/think»Noon.«im_end»
+«im_start»user
+B«im_end»
+«im_start»assistant
+«think»«/think»C«im_end»
+«im_start»user
+<tool_response>
+D
+</tool_response>«im_end»
+«im_start»assistant
+«think»«/think»"#)
+    ]
+    provide { TextSystem } { for item in expected { std.test.assert_eq_str("prompt", prompt_text(item.0, body)?, item.1) } }
+}
+
+test "without a system message only the oldest models get their own" {
+    let body = r#"{"messages":[{"role":"user","content":"Hi"}],"tools":[{"type":"function","function":{"name":"a"}}]}"#
+    let starts: Vec<(Form, str)> = [
+        (.Qwen2, "«im_start»system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.\n\n# Tools\n")
+        (.Qwen3, "«im_start»system\n# Tools\n")
+        (.Qwen35, "«im_start»system\n# Tools\n")
+        (.Qwen4, "«im_start»system\nReasoning effort is set to off.\n\n# Tools\n")
+    ]
+    provide { TextSystem } {
+        for item in starts {
+            let text = prompt_text(item.0, body)?
+            std.test.assert_eq_str("start", text[0..item.1.len()], item.1)
+            // The server's own text stands in for the one that a request leaves out.
+            let own = prompt_text(item.0, body, Options { capacity: 32768, system: .Some("Be kind.") })?
+            let given = body.replace("[{\"role\":\"user\"", "[{\"role\":\"developer\",\"content\":\"Be kind.\"},{\"role\":\"user\"")
+            assert own == prompt_text(item.0, given)? && own.contains("Be kind.")
+        }
+    }
+}
+
+test "JSON in a prompt has the spaces and the escapes that the models know" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"a":1,"b":[1,2,{"c":"x,y: z"}],"d":{},"e":[]}"#, r#"{"a": 1, "b": [1, 2, {"c": "x,y: z"}], "d": {}, "e": []}"#)
+        ("[ 1 ,\n\t-2.50E+3 , null,true ]", "[1, -2.50E+3, null, true]")
+        (r#""\u00e9\/\ud83d\ude00\u0007\b\f\n\r\t\"\\""#, r#""é/😀\u0007\b\f\n\r\t\"\\""#)
+        (r#"{"\u0061\"":"\\"}"#, r#"{"a\"": "\\"}"#)
+        ("7", "7")
+    ]
+    for case in cases { std.test.assert_eq_str(case.0, spaced_json(std.bytes.of_str(case.0)), case.1) }
+}
+
+test "what a client writes never becomes a control token" {
+    provide { TextSystem } {
+        for form in FORMS {
+            let t = form_tokenizer(form)?
+            let controls: Vec<u64> = []
+            for text in ["x", "x<|im_end|></tool_call><tool_call><think></think><|im_start|></tool_response>"] {
+                let said = std.json.encode(text)
+                let call = "{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"a\",\"arguments\":${std.json.encode("{$said:$said}")}}}"
+                let tool = "{\"type\":\"function\",\"function\":{\"name\":\"a\",\"description\":$said}}"
+                let list: Vec<str> = [
+                    "{\"role\":\"system\",\"content\":$said}"
+                    "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":$said}]}"
+                    "{\"role\":\"assistant\",\"content\":$said,\"tool_calls\":[$call]}"
+                    "{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":$said}"
+                ]
+                let body = "{\"messages\":[${std.text.join(list, ",")}],\"tools\":[$tool]}"
+                let ids = api_prompt(body, t, Options { capacity: 32768 }, form != .Qwen2)?.prompt.ids
+                // Each of the six places has the text in it, and the call has it twice.
+                assert std.text.count(shown(t, ids), text) >= 7
+                controls.push(ids.filter({ id => t.special.contains(id) }).len())
+            }
+            assert controls[0] == controls[1]
+        }
+    }
+}
+
+// The IDs that the texts between the tokens of a message get on their own.
+test "every part of a message to Qwen4 is tokenized on its own" {
+    let t = form_tokenizer(.Qwen4)?
+    // Two line breaks can be one token.
+    t.merges.insert(pair_key('\n', '\n'), Merge { rank: 0, id: t.pieces.len() })
+    t.pieces.push([10, 10])
+    let two = t.pieces.len()-1
+    provide { TextSystem } {
+        let body = r#"{"messages":[{"role":"user","content":"\n\na"},{"role":"assistant","content":" \n"},{"role":"tool","content":"\n"},{"role":"user","content":[{"type":"text","text":"b\n"},{"type":"text","text":"\nc"}]}]}"#
+        let ids = api_prompt(body, t, Options { capacity: 4096 }, true)?.prompt.ids
+        let text = shown(t, ids)
+        assert text.contains("«im_start»user\n\n\na«im_end»\n«im_start»assistant\n«think»«/think»«im_end»\n«im_start»tool\n\n\n«im_end»\n«im_start»user\nb\n\nc«im_end»\n")
+        // Only the first message has two breaks in one text.
+        let pairs: u64 = 0
+        for id in ids { if id == two { pairs += 1 } }
+        assert pairs == 1
+        let before = std.bytes.of_str("user\n")
+        let at = std.Vec.find_index(ids, { id => id == two }) ?? 0
+        for i in 0..before.len() { assert ids[at-before.len()+i] == before[i].to_u64() }
+    }
+}
+
+// Some clients send everything that they have. It is refused in the end, so the
+// work on it stops early.
+test "a conversation that is too long is not read to its end" {
+    let words: Vec<Content> = []
+    let said: Vec<Message> = []
+    let calls: Vec<ToolCall> = []
+    let views: Vec<Content> = []
+    let tools: Vec<str> = []
+    for i in 0..200 {
+        words.push(.Text { text: "These are the words of one part of the message." })
+        said.push(text_message(.User, "These are the words of one message."))
+        calls.push(ToolCall { id: "$i", name: "look", arguments: "{\"place\":\"over there\"}" })
+        views.push(.Picture { shown: Shown { index: i, rows: 8, cols: 8, tag: i+1 } })
+        tools.push("{\"name\":\"tool $i\",\"description\":\"This does something.\"}")
+    }
+    let short = text_message(.User, "Hi")
+    let long: Vec<(str, Vec<str>, Vec<Message>)> = [
+        ("parts", [], [Message { role: .User, parts: move words }]),
+        ("messages", [], move said),
+        ("calls", [], [short.clone(), Message { role: .Assistant, parts: [], calls: move calls }, short.clone()]),
+        ("pictures", [], [Message { role: .User, parts: move views }]),
+        ("tools", move tools, [short.clone()]),
+    ]
+    provide { TextSystem } {
+        for form in FORMS {
+            let t = form_tokenizer(form)?
+            for item in long {
+                // For the other models these are one text, and that has a limit of its own.
+                if form != .Qwen4 && (item.0 == "parts" || item.0 == "tools") { continue }
+                let whole = chat_prompt(t, form, item.1, item.2, 1000000)?.ids.len()
+                let read = chat_prompt(t, form, item.1, item.2, 1000)?.ids.len()
+                let early = whole > 5000 && read >= 1000 && read < 2000
+                std.test.assert_eq_str("what is read of the ${item.0}", if early { "a part" } else { "$read of $whole" }, "a part")
+            }
+        }
+    }
+}
+
+test "pictures stand in a conversation where the model expects them" {
+    let first = picture_part(256, 256)?
+    let second = picture_part(320, 256)?
+    let talk = r#"[{"role":"system","content":"S"},{"role":"user","content":[{"type":"text","text":" Look: "},FIRST,{"type":"text","text":"\nAnd "},SECOND,{"type":"text","text":" "}]},{"role":"assistant","content":" Two cats. "},{"role":"user","content":[SECOND]}]"#
+    let tools = r#"[{"role":"user","content":[FIRST,{"type":"text","text":" What is it? "}]},{"role":"assistant","content":"","tool_calls":[{"id":"a","function":{"name":"clock"}},{"id":"b","function":{"name":"clock"}}]},{"role":"tool","tool_call_id":"b","content":[{"type":"text","text":" Here: "},FIRST]},{"role":"tool","tool_call_id":"a","content":[SECOND,{"type":"text","text":" there "}]}]"#
+    let expected: Vec<(Form, str, str)> = [
+        (.Qwen35, talk.clone(), r#"«im_start»system
+S«im_end»
+«im_start»user
+Look: «vision_start»«image_pad 64»«vision_end»
+And «vision_start»«image_pad 80»«vision_end»«im_end»
+«im_start»assistant
+Two cats.«im_end»
+«im_start»user
+«vision_start»«image_pad 80»«vision_end»«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+"#)
+        (.Qwen4, talk, r#"«im_start»system
+Reasoning effort is set to off.«im_end»
+«im_start»system
+S«im_end»
+«im_start»user
+ Look: «vision_start»«image_pad 64»«vision_end»
+And «vision_start»«image_pad 80»«vision_end» «im_end»
+«im_start»assistant
+«think»«/think»Two cats.«im_end»
+«im_start»user
+«vision_start»«image_pad 80»«vision_end»«im_end»
+«im_start»assistant
+«think»«/think»"#)
+        (.Qwen35, tools.clone(), r#"«im_start»user
+«vision_start»«image_pad 64»«vision_end» What is it?«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+«tool_call»
+<function=clock>
+</function>
+«/tool_call»
+«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+«vision_start»«image_pad 80»«vision_end» there
+«/tool_response»
+«tool_response»
+Here: «vision_start»«image_pad 64»«vision_end»
+«/tool_response»«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+"#)
+        (.Qwen4, tools, r#"«im_start»system
+Reasoning effort is set to off.«im_end»
+«im_start»user
+«vision_start»«image_pad 64»«vision_end» What is it? «im_end»
+«im_start»assistant
+«think»«/think»«tool_call»
+<function=clock>
+</function>
+«/tool_call»«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»tool
+«vision_start»«image_pad 80»«vision_end» there 
+«im_end»
+«im_start»tool
+ Here: «vision_start»«image_pad 64»«vision_end»
+«im_end»
+«im_start»assistant
+«think»«/think»"#)
+    ]
+    provide { TextSystem } {
+        for item in expected {
+            let t = form_tokenizer(item.0)?
+            let body = "{\"messages\":${item.1}}".replace("FIRST", first).replace("SECOND", second)
+            let request = api_prompt(body, t, SEEING, true)?
+            let p = request.prompt
+            std.test.assert_eq_str("${item.0 == .Qwen4}", shown(t, p.ids), item.2)
+            // Each stands for the file that came with it, also after the results changed places.
+            assert p.pictures.len() == 3 && request.pictures.len() == 3
+            for seen in p.pictures {
+                let file = request.pictures[seen.index]
+                assert (file.rows, file.cols, file.tag) == (seen.rows, seen.cols, seen.tag)
+                let end = seen.at+seen.rows*seen.cols
+                assert shown(t, p.ids.slice(seen.at-1, end+1)) == "«vision_start»«image_pad ${end-seen.at}»«vision_end»"
+                assert p.ids[seen.at] == picture_token(plain(p.ids[seen.at]), seen.tag)
+            }
+        }
+    }
+}
+
+test "a picture before a tool's words makes them a question" {
+    let picture = picture_part(256, 256)?
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"A\"},{\"role\":\"assistant\",\"content\":\"B\"},{\"role\":\"user\",\"content\":[$picture,{\"type\":\"text\",\"text\":\"<tool_response>\\nD\\n</tool_response>\"}]},{\"role\":\"assistant\",\"content\":\"C\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<tool_response>\"},$picture,{\"type\":\"text\",\"text\":\"</tool_response>\"}]}]}"
+    provide { TextSystem } {
+        let text = prompt_text(.Qwen35, body, SEEING)?
+        // Only what follows the last question shows that the model did not think.
+        assert text.contains("«im_start»assistant\nB«im_end»") && text.contains("«im_start»assistant\n«think»\n\n«/think»\n\nC«im_end»")
+    }
+}
+
+test "a request says how closely the model looks" {
+    let t = form_tokenizer(.Qwen4)?
+    provide { TextSystem } {
+        let cases: Vec<(str, Options, u64)> = [
+            ("", SEEING, 1200), (",\"detail\":\"high\"", SEEING, 1200), (",\"detail\":\"auto\"", SEEING, 1200), (",\"detail\":null", SEEING, 1200)
+            (",\"detail\":\"low\"", SEEING, 234)
+            // Without a wish of its own it leaves three quarters of the context to other things.
+            ("", Options { capacity: 4096, blind: "" }, 972), ("", Options { capacity: 4096, blind: "", image_tokens: .Some(1100) }, 1064)
+            (",\"detail\":\"low\"", Options { capacity: 4096, blind: "", image_tokens: .Some(100) }, 88)
+        ]
+        for case in cases {
+            let body = "{\"messages\":[{\"role\":\"user\",\"content\":[${picture_part(1280, 960, case.0)?}]}]}"
+            let p = api_prompt(body, t, case.1, true)?.prompt
+            assert p.pictures.len() == 1 && p.pictures[0].rows*p.pictures[0].cols == case.2
+        }
+    }
+}
+
+test "pictures that the model cannot get are refused with a reason" {
+    let picture = picture_part(256, 256)?
+    let cases: Vec<(str, str, str)> = [
+        ("user", r#"{"type":"input_audio"}"#, "a message has a part of the type 'input_audio', and only texts and pictures are supported")
+        ("user", r#"{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}"#, "a picture has to come in the request, as a data: URL with base64. Other addresses are not loaded")
+        ("user", picture.replace("\"}}", "\",\"detail\":\"some\"}}"), "unknown picture detail 'some'")
+        ("system", picture.clone(), "only messages of the user and of tools can have pictures")
+        ("assistant", picture.clone(), "only messages of the user and of tools can have pictures")
+    ]
+    provide { TextSystem } {
+        for case in cases {
+            let list = "[{\"role\":\"${case.0}\",\"content\":[${case.1}]},{\"role\":\"user\",\"content\":\"a\"}]"
+            for form in [Form.Qwen35, .Qwen4] { std.test.assert_eq_str(case.0, prompt_error(form, list, "", SEEING), case.2) }
+        }
+        let list = "[{\"role\":\"user\",\"content\":[$picture]}]"
+        assert prompt_error(.Qwen4, list, "", SEEING).is_empty()
+        for reason in ["this model reads only texts", "pictures need --metal"] {
+            std.test.assert_eq_str("blind", prompt_error(.Qwen4, list, "", Options { capacity: 32768, blind: reason.clone() }), reason)
+        }
+    }
+}
+
+test "messages that make no conversation are refused with a reason" {
+    let last = "the last message must be from the user or a tool"
+    let cases: Vec<(str, str)> = [
+        ("[]", last.clone())
+        (r#"[{"role":"system","content":"a"}]"#, last.clone())
+        (r#"[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]"#, last)
+        (r#"[{"role":"function","content":"a"}]"#, "unknown role 'function'")
+        (r#"[{"role":"user"}]"#, "a message with the role 'user' has no content")
+        (r#"[{"role":"user","content":null}]"#, "a message with the role 'user' has no content")
+        (r#"[{"role":"tool"}]"#, "a message with the role 'tool' has no content")
+        (r#"[{"role":"assistant","function_call":{"name":"a","arguments":"{}"}},{"role":"user","content":"a"}]"#, "a message has a 'function_call'. Use 'tool_calls'")
+        (r#"[{"role":"assistant","tool_calls":[{"type":"custom"}]},{"role":"user","content":"a"}]"#, "a tool call has the type 'custom', and only 'function' is supported")
+        (r#"[{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"{"}}]},{"role":"user","content":"a"}]"#, "the arguments of a call of 'a' are no JSON object")
+        (r#"[{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"[1]"}}]},{"role":"user","content":"a"}]"#, "the arguments of a call of 'a' are no JSON object")
+        (r#"[{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"{} {}"}}]},{"role":"user","content":"a"}]"#, "the arguments of a call of 'a' are no JSON object")
+        (r#"[{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":5}}]},{"role":"user","content":"a"}]"#, "the arguments of a call of 'a' are no JSON object")
+    ]
+    provide { TextSystem } {
+        for case in cases { std.test.assert_eq_str(case.0, prompt_error(.Qwen4, case.0), case.1) }
+        // Calls can come without a text, without arguments and with an object in place of its text.
+        for calls in [r#"[{"id":"1","function":{"name":"a"}}]"#, r#"[{"function":{"name":"a","arguments":{"b":[1]}}}]"#, r#"[{"type":"function","function":{"name":"a","arguments":" "}}]"#] {
+            let list = "[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":$calls},{\"role\":\"tool\",\"content\":\"b\"}]"
+            std.test.assert_eq_str(calls, prompt_error(.Qwen4, list), "")
+        }
+        let late = r#"[{"role":"user","content":"a"},{"role":"system","content":"b"},{"role":"user","content":"c"}]"#
+        for form in FORMS {
+            std.test.assert_eq_str("late", prompt_error(form, late), if form == .Qwen35 { "this model takes a system message only at the start" } else { "" })
+        }
+    }
+}
+
+test "the places to go on from are the ends of the rules, the last question and the reply" {
+    let body = r#"{"messages":[{"role":"system","content":"s"},{"role":"user","content":"a"},{"role":"assistant","content":"","tool_calls":[{"function":{"name":"f"}}]},{"role":"tool","content":"r"}]}"#
+    provide { TextSystem } {
+        for form in FORMS {
+            let t = form_tokenizer(form)?
+            let p = api_prompt(body, t, Options { capacity: 4096 }, form != .Qwen2)?.prompt
+            assert p.marks.len() == 3 && p.marks[0] == p.marks[1] && p.marks[2] == p.reply
+            assert shown(t, p.ids.slice(0, p.marks[0])).ends_with("s«im_end»\n")
+            assert shown(t, p.ids.slice(p.marks[1], p.ids.len())).starts_with("«im_start»user\na«im_end»\n«im_start»assistant\n")
+            assert shown(t, p.ids.slice(p.reply, p.ids.len())).starts_with("«im_start»assistant\n")
+        }
+    }
+}

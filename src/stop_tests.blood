@@ -1,0 +1,158 @@
+namespace brunner
+
+// Where a text ends that must not contain any of the stop texts, by the plainest search.
+priv fn stopped_at(text: str, stops: Vec<str>) -> Option<u64> {
+    for end in 1..=text.len() {
+        let longest: u64 = 0
+        for s in stops { if s.len() > longest && text[0..end].ends_with(s) { longest = s.len() } }
+        if longest > 0 { return .Some(end-longest) }
+    }
+    .None
+}
+
+// How much of a text can still become the start of a stop text.
+priv fn waiting(text: str, stops: Vec<str>) -> u64 {
+    let most: u64 = 0
+    for s in stops { for n in 1..s.len() { if n > most && text.ends_with(s[0..n]) { most = n } } }
+    most
+}
+
+// The text among the news of a reply.
+priv fn news_text(mut r: Reply, opts: Options, ended: bool) -> str {
+    let text = ""
+    for part in reply_news(mut r, opts, ended) { if part is .Text { text: more } { text.push(more) } }
+    text
+}
+
+test "a reply ends at the first stop text, and what may become one waits" {
+    let t = byte_tokenizer()?
+    let words: Vec<str> = [""]
+    let from: u64 = 0
+    while words[from].len() < 4 {
+        words.push("${words[from]}a")
+        words.push("${words[from]}b")
+        from += 1
+    }
+    for one in 1..words.len() {
+        for other in [0u64, one/2, words.len()-one] {
+            let stops: Vec<str> = [words[one].clone(), words[other].clone()]
+            let opts = Options { stop: stops.clone() }
+            stops.retain({ s => !s.is_empty() })
+            for bits in 0..128 {
+                let r = new_reply(opts, 0)
+                let said = ""
+                let sent = ""
+                for i in 0..7 {
+                    let c: str = if (bits>>i)%2 == 0 { "a" } else { "b" }
+                    said.push(c)
+                    reply_take(t, opts, mut r, c.byte(0).to_u64())?
+                    sent.push(news_text(mut r, opts, false))
+                    if stopped_at(said, stops) is .Some(end) {
+                        assert r.done && sent == said[0..end] && reply_text(r) == sent
+                        break
+                    }
+                    assert !r.done && sent == said[0..said.len()-waiting(said, stops)] && reply_text(r) == said
+                }
+                // If the reply ends in another way, nothing is missing.
+                sent.push(news_text(mut r, opts, true))
+                assert sent == reply_text(r)
+            }
+        }
+    }
+}
+
+test "tokens can cut a stop text or bring more than its end" {
+    let t = byte_tokenizer()?
+    for piece in ["The end", ".\n\nUs", "er: hi", "caf", "é é"] { t.pieces.push(std.bytes.of_str(piece)) }
+    let cases: Vec<(Vec<u64>, Vec<str>, [str; 3], bool)> = [
+        ([259, 260, 261], ["\n\nUser:"], ["The end", ".", ""], true)
+        ([259, 260, 261], ["\n\nUser:", "."], ["The end", "", ""], true)
+        ([259, 260, 261], ["Users"], ["The end", ".\n\n", "User: hi"], false)
+        ([262, 263, 33], ["é!"], ["caf", "é ", ""], true)
+        ([262, 0xc3, 0xa9], ["é"], ["caf", "", ""], true)
+        ([262, 0xc3, 0xa9], ["è"], ["caf", "", "é"], false)
+        // No character starts like this, so nothing is gained by waiting.
+        ([0xa9, 262, 0xc3], ["x"], ["\u{fffd}", "caf", ""], false)
+    ]
+    for case in cases {
+        let opts = Options { stop: case.1.clone() }
+        let r = new_reply(opts, 0)
+        for i in 0..3 {
+            if !r.done { reply_take(t, opts, mut r, case.0[i])? }
+            std.test.assert_eq_str("part $i", news_text(mut r, opts, false), case.2[i])
+        }
+        assert r.done == case.3
+    }
+}
+
+test "a request can name texts that end its reply" {
+    provide { TextSystem } {
+        let cases: Vec<(str, Vec<str>)> = [
+            ("", [])
+            (",\"stop\":null", [])
+            (",\"stop\":\"\\n\\n\"", ["\n\n"])
+            (",\"stop\":[\"a\",\"é\",\"a\"]", ["a", "é", "a"])
+            (",\"stop\":[]", [])
+        ]
+        for case in cases { assert api_request(case.0)?.options.stop == case.1 }
+        for wrong in ["5", "[5]", "{\"a\":1}", "[null]", "true"] {
+            std.test.assert_msg(!request_error(",\"stop\":$wrong").is_empty(), wrong)
+        }
+        // Every byte of a reply is compared with all of them.
+        for count in [1u64, 64] {
+            let texts: Vec<str> = Vec.filled(count, "a".repeat(65536/count))
+            assert api_request(",\"stop\":${std.json.encode(texts)}")?.options.stop == texts
+            texts.push("b")
+            std.test.assert_eq_str("$count", request_error(",\"stop\":${std.json.encode(texts)}"), "the texts to stop at are longer than 64 KiB together")
+        }
+        // One text can come without a list.
+        let long = "\u{e9}".repeat(32768)
+        assert api_request(",\"stop\":\"$long\"")?.options.stop == [long.clone()]
+        std.test.assert_eq_str("one", request_error(",\"stop\":\"${long}b\""), "the texts to stop at are longer than 64 KiB together")
+    }
+}
+
+test "the command line takes several stop texts" {
+    assert parse_options(["hi"])?.stop.is_empty()
+    assert parse_options(["--stop", "a", "--stop", "\n", "hi"])?.stop == ["a", "\n"]
+    assert (try parse_options(["hi", "--stop"])).is_err() && (try parse_options(["--stop", "", "hi"])).is_err()
+    assert (try parse_options(["--serve", "0", "--stop", "a"])).is_err()
+}
+
+// The same reply with and without a text to stop at. The conversation goes on from both.
+priv fn check_stops(engine: Engine, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+    let t = byte_tokenizer()?
+    let list: Vec<(str, str)> = [("system", RULES), ("user", FIRST)]
+    let free = ask(engine, t, mut s, talk(list, "", "\"max_tokens\":40,"))?
+    for span in [(0u64, 1u64), (5, 8), (20, 21), (30, 40)] {
+        let stop = free.text[span.0..span.1].clone()
+        let end = stopped_at(free.text, [stop.clone()]) ?? 40
+        let reply = ask(engine, t, mut s, talk(list, ",\"stop\":[\"%%%\",${std.json.encode(stop)}]", "\"max_tokens\":40,"))?
+        std.test.assert_eq_str("stopped", reply.text, free.text[0..end])
+        assert reply.finish_reason == "stop" && reply.stop_id.is_none()
+        assert reply.output_ids == free.output_ids.slice(0, end+stop.len())
+        let next = list.clone()
+        next.push(("assistant", reply.text.clone()))
+        next.push(("user", SECOND))
+        let known = ask(engine, t, mut s, talk(next))?
+        assert known.cached_tokens > 0
+        assert ask(engine, t, mut s, talk(next, ",\"cache_prompt\":false"))?.output_ids == known.output_ids
+    }
+    // Under a schema a reply can end before it is whole.
+    let cut = ask(engine, t, mut s, json_request(list, r#"{"const":"one two three"}"#, ",\"stop\":\" t\""))?
+    std.test.assert_eq_str("schema", cut.text, "\"one")
+    assert cut.finish_reason == "stop"
+}
+
+test "a stop text ends the reply of every kind of model" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        for kind in 0..3 {
+            let c = talk_config(kind)
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 512)?
+            check_stops(engine, mut s)?
+        }
+    }
+}

@@ -306,9 +306,9 @@ priv fn add_caches(s: Session, mut found: Vec<Vec<f32>>) needs { Metal } fails {
 // Read a prompt from where the session can go on, and once more from nothing.
 // Return how many values differ in the logits, in the state behind them and
 // in the logits of the next three tokens, and how many guesses differ.
-priv fn reads_differ(engine: Engine, mut s: Session, ids: [u64], marks: [u64], known: u64) -> u64
-    needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
-    let p = Prompt { ids: [], marks: [] }
+priv fn reads_differ(engine: Engine, mut s: Session, ids: [u64], marks: [u64], known: u64, shown: Vec<Shown> = [], pictures: Vec<Picture> = []) -> u64
+    needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error } {
+    let p = Prompt { ids: [], marks: [], pictures: shown.clone() }
     for id in ids { p.ids.push(id) }
     for mark in marks { p.marks.push(mark) }
     let seen: Vec<Vec<f32>> = []
@@ -316,7 +316,7 @@ priv fn reads_differ(engine: Engine, mut s: Session, ids: [u64], marks: [u64], k
     for from in [known, 0] {
         if from == 0 { forget(mut s) }
         spoil_small(s, from)?
-        assert read_prompt(engine, mut s, p)? == from
+        assert read_prompt(engine, mut s, p, pictures)? == from
         seen.push(s.logits.clone())
         let m = live_moment(s)?
         seen.push(move m.memory)

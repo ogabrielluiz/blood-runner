@@ -274,7 +274,7 @@ test "replies are the same without steps that start early" {
                 let prompt = Prompt { ids: encode(t, "$FIRST${run}", true)? }
                 forget(mut s)
                 let rng = std.rand.seeded(run)
-                let reply = generate(engine, t, opts, mut s, mut rng, prompt, 0, 0.0, { _ => })?
+                let reply = generate(engine, t, opts, mut s, mut rng, prompt, [], 0, 0.0, { _ => })?
                 assert reply.output_ids.len() > 20 && reply.stop_id.is_none()
                 fetch_scores(mut s)
                 let scores = s.logits.clone()
@@ -283,13 +283,13 @@ test "replies are the same without steps that start early" {
                 s.greedy = false
                 s.lead.until = 0
                 let again = std.rand.seeded(run)
-                let guide = guide()
+                let said = new_reply(opts, 0)
                 forward(engine, mut s, prompt.ids)?
                 for i in 0..reply.output_ids.len() {
                     if i > 0 { forward(engine, mut s, reply.output_ids.view_of()[i-1..i])? }
-                    let id = next_token(t, opts, mut s, mut again, mut guide)?
+                    let id = next_token(t, opts, mut s, mut again, mut said)?
                     assert id == reply.output_ids[i] && s.lead.next.is_none()
-                    if opts.schema is .Some(schema) { guide_take(schema, mut guide, t.pieces[id])? }
+                    reply_take(t, opts, mut said, id)?
                 }
                 assert s.logits == scores
             }

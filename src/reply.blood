@@ -1,0 +1,158 @@
+namespace brunner
+
+/// What a reply has said so far: a text, calls of tools, or a text and then calls.
+priv struct Reply {
+    priv text: std.bytes.Bytes
+    // How much of the text the caller has.
+    priv sent: u64 = 0
+    priv stops: Vec<Stop>
+    priv guide: Guide
+    priv calls: Vec<Call> = []
+    priv stage: Stage = .Text
+    // The IDs of its calls start with this number.
+    priv number: u64
+    // Whether it is over without a token for the end.
+    priv done: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Text
+    Call
+    // After a call, and maybe after the line break that some models write there.
+    Called { spaced: bool }
+}
+
+/// A new part of a reply. The arguments of a call are JSON and come bit by bit.
+priv enum Output {
+    Text { text: str }
+    Call { index: u64, id: str, name: str }
+    Arguments { index: u64, text: str }
+}
+
+priv fn new_reply(opts: Options, number: u64) -> Reply {
+    let stops: Vec<Stop> = []
+    for text in opts.stop { if !text.is_empty() { stops.push(stop_at(text)) } }
+    Reply { text: std.bytes.Bytes.new(), stops: move stops, guide: guide(if opts.schema is .Some(s) { s.root } else { ANYTHING }), number }
+}
+
+priv fn reply_text(r: Reply) -> str { std.text.from_utf8_lossy(r.text) }
+
+/// The calls of a reply. The last one can be cut short.
+priv fn reply_calls(r: Reply) -> Vec<ToolCall> {
+    let calls: Vec<ToolCall> = []
+    for c in r.calls {
+        if !c.name.is_empty() { calls.push(ToolCall { id: c.id.clone(), name: c.name.clone(), arguments: std.text.from_utf8_lossy(c.arguments.view_of()[0..arguments_end(c)]) }) }
+    }
+    move calls
+}
+
+/// Whether a token can come next.
+priv fn reply_fits(t: Tokenizer, opts: Options, mut r: Reply, id: u64) -> bool {
+    if opts.calls is .Some(rules) {
+        if id == rules.open { return may_call(opts, rules, r) }
+        match r.stage {
+            .Text => { if rules.must { return false } }
+            .Call => {
+                let .Some(s) = rules.schema else { return false }
+                let last = r.calls.len()-1
+                if id == rules.close { return guide_done(r.calls[last].guide) }
+                return !t.special.contains(id) && guide_fits(s, mut r.calls[last].guide, t.pieces[id])
+            }
+            .Called { spaced } => { return is_end(t, id) || (!spaced && t.pieces[id] == [10u8]) }
+        }
+    }
+    let .Some(s) = opts.schema else { return true }
+    if is_end(t, id) { guide_done(r.guide) } else { guide_fits(s, mut r.guide, t.pieces[id]) && !t.special.contains(id) }
+}
+
+// A text that has to fit a schema would be cut short by a call.
+priv fn may_call(opts: Options, rules: CallRules, r: Reply) -> bool {
+    rules.schema.is_some() && match r.stage {
+        .Text => opts.schema.is_none() || r.text.is_empty()
+        .Call => false
+        .Called { .. } => true
+    }
+}
+
+/// Go on with a token that fits, other than one for the end. The first text to
+/// stop at ends the reply and is no part of it. Of several that end at the same
+/// place, the longest counts.
+priv fn reply_take(t: Tokenizer, opts: Options, mut r: Reply, id: u64) fails { Problem } {
+    let piece = t.pieces[id]
+    if piece.is_empty() { fail Problem { message: "generated unmapped token $id" } }
+    if opts.calls is .Some(rules) {
+        if rules.schema is .Some(s) { if take_call(s, rules, mut r, id, piece)? { return } }
+    }
+    if opts.schema is .Some(schema) {
+        guide_take(schema, mut r.guide, piece)?
+        r.done = guide_closed(r.guide)
+    }
+    for b in piece {
+        r.text.push_byte(b)
+        let found: u64 = 0
+        for i in 0..r.stops.len() {
+            if stop_byte(mut r.stops[i], b) { found = std.num.max(found, r.stops[i].text.len()) }
+        }
+        if found > 0 {
+            r.text.truncate(r.text.len()-found)
+            r.done = true
+            return
+        }
+    }
+}
+
+// Whether a token belongs to a call or stands between two of them.
+priv fn take_call(s: Schema, rules: CallRules, mut r: Reply, id: u64, piece: [u8]) -> bool fails { Problem } {
+    if id == rules.open {
+        // The models have learned to start a new line before a call.
+        r.text.truncate(text_end(r.text))
+        r.calls.push(new_call(s, "call_${r.number}_${r.calls.len()}"))
+        r.stage = .Call
+        return true
+    }
+    match r.stage {
+        .Text => { return false }
+        .Call => {
+            if id == rules.close {
+                r.stage = .Called { spaced: false }
+                r.done = !rules.many
+            } else {
+                let last = r.calls.len()-1
+                call_take(s, mut r.calls[last], piece)?
+            }
+        }
+        .Called { .. } => { r.stage = .Called { spaced: true } }
+    }
+    true
+}
+
+// Where a text ends without the white space behind it.
+priv fn text_end(text: [u8]) -> u64 {
+    let end = text.len()
+    while end > 0 && std.bytes.is_space(text[end-1]) { end -= 1 }
+    end
+}
+
+/// What the caller does not have yet. Bytes that can still become a text to stop
+/// at, or a character, wait until this is clear or the reply ends. So does white
+/// space that a call could follow.
+priv fn reply_news(mut r: Reply, opts: Options, ended: bool) -> Vec<Output> {
+    let news: Vec<Output> = []
+    let to = r.text.len()
+    if !ended && !r.done && r.stage is .Text {
+        for s in r.stops { to = std.num.min(to, r.text.len()-s.seen) }
+        if opts.calls is .Some(rules) { if may_call(opts, rules, r) { to = std.num.min(to, text_end(r.text)) } }
+        to = std.bytes.utf8_safe_prefix_len(r.text, to)
+    }
+    if to > r.sent {
+        news.push(.Text { text: std.text.from_utf8_lossy(r.text.view_of()[r.sent..to]) })
+        r.sent = to
+    }
+    if !r.calls.is_empty() {
+        let last = r.calls.len()-1
+        if ended { if opts.calls is .Some(rules) { if rules.schema is .Some(s) { write_arguments(s, mut r.calls[last], true) } } }
+        call_news(mut r.calls[last], last, mut news)
+    }
+    move news
+}

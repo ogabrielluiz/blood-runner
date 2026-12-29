@@ -11,7 +11,7 @@ priv fn schema_of(source: str) -> Schema fails { Problem, std.json.Bad } {
 // but is not whole.
 priv fn judged(s: Schema, text: str) -> str fails { Problem } {
     let bytes = std.bytes.of_str(text)
-    let g = guide()
+    let g = guide(s.root)
     let at: u64 = 0
     while at < bytes.len() {
         let next = at+std.text.decode_char(text, at).len
@@ -29,7 +29,7 @@ priv fn check_cuts(s: Schema, marked: str) needs { std.test.Asserts } fails { Pr
     let fits = marked.replace("…", "").find("¦") ?? plain.len()
     let bytes = plain.view_of()
     for i in 0..=fits {
-        let g = guide()
+        let g = guide(s.root)
         assert guide_tries(s, mut g, bytes[0..i], false)
         guide_take(s, mut g, bytes[0..i])?
         assert guide_tries(s, mut g, bytes[i..fits], false)
@@ -292,7 +292,7 @@ test "what a token can start with changes with every token" {
     let s = schema_of(r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#)?
     let pieces: Vec<str> = ["{", "{\"", " {", "\"a", " \"a", " \"b", "1", " 1", " x", "}", " }", "  "]
     let steps: Vec<(str, str)> = [("", "{|{\""), ("{", "\"a| \"a"), ("\"a\":", "1| 1"), (" 1", "1|}| }"), ("}", "")]
-    let g = guide()
+    let g = guide(s.root)
     for step in steps {
         if !step.0.is_empty() { guide_take(s, mut g, std.bytes.of_str(step.0))? }
         // The second round is answered from memory where that is possible.
@@ -316,18 +316,19 @@ test "too many choices that begin alike end a reply with a reason" {
     let reason = "the schema leaves more than 256 ways to read the reply"
     let objects = "{\"type\":\"null\"}"
     for i in 0..256 { objects.push(",{\"properties\":{\"f$i\":{}},\"required\":[\"f$i\"],\"type\":\"object\"}") }
-    std.test.assert_eq_str("256 objects", take_failure(schema_of("{\"anyOf\":[$objects]}")?, mut guide(), "{"), "")
+    let few = schema_of("{\"anyOf\":[$objects]}")?
+    std.test.assert_eq_str("256 objects", take_failure(few, mut guide(few.root), "{"), "")
     // Wherever the last choice stands, it is one too many. The end of the reply
     // has to come from there, not from a model that finds other tokens.
     for choices in ["$objects,{\"const\":{}}", "{\"const\":{}},$objects"] {
         let more = schema_of("{\"anyOf\":[$choices]}")?
         for piece in ["{", "{}", "{\"f7"] {
-            let g = guide()
+            let g = guide(more.root)
             assert guide_fits(more, mut g, std.bytes.of_str(piece))
             std.test.assert_eq_str(piece, take_failure(more, mut g, piece), reason)
         }
         // A trial of such a token does not count.
-        let g = guide()
+        let g = guide(more.root)
         assert guide_fits(more, mut g, std.bytes.of_str("{"))
         std.test.assert_eq_str("null", take_failure(more, mut g, "null"), "")
         assert guide_closed(g)
@@ -341,27 +342,29 @@ test "too many choices that begin alike end a reply with a reason" {
 test "a reply is over when nothing else can follow" {
     let s = schema_of(r#"{"type":["integer","object"]}"#)?
     for item in [("1", true, false), ("{", false, false), ("{}", true, true)] {
-        let g = guide()
+        let g = guide(s.root)
         guide_take(s, mut g, std.bytes.of_str(item.0))?
         assert guide_done(g) == item.1 && guide_closed(g) == item.2
     }
-    let g = guide()
-    guide_take(schema_of(r#"{"enum":["a","b","a"]}"#)?, mut g, std.bytes.of_str("\"a\""))?
+    let twice = schema_of(r#"{"enum":["a","b","a"]}"#)?
+    let g = guide(twice.root)
+    guide_take(twice, mut g, std.bytes.of_str("\"a\""))?
     assert guide_closed(g)
 }
 
 test "the end comes after a whole value, and control tokens never count as text" {
     let t = byte_tokenizer()?
-    let schema = Option.Some(schema_of(r#"{"type":"string"}"#)?)
-    let g = guide()
+    let schema = schema_of(r#"{"type":"string"}"#)?
+    let opts = Options { schema: .Some(schema.clone()) }
+    let r = new_reply(opts, 0)
     for step in [("\"<", false), ("\"", true)] {
-        if schema is .Some(s) { guide_take(s, mut g, std.bytes.of_str(step.0))? }
-        assert token_fits(t, schema, mut g, t.end_msg) == step.1 && token_fits(t, schema, mut g, t.end_text) == step.1
-        assert !token_fits(t, schema, mut g, t.start_msg)
+        for b in std.bytes.of_str(step.0) { reply_take(t, opts, mut r, b.to_u64())? }
+        assert reply_fits(t, opts, mut r, t.end_msg) == step.1 && reply_fits(t, opts, mut r, t.end_text) == step.1
+        assert !reply_fits(t, opts, mut r, t.start_msg)
     }
-    assert token_fits(t, .None, mut g, t.start_msg)
+    assert reply_fits(t, Options {}, mut r, t.start_msg)
     // A token without a text would leave everything as it is, for ever.
-    if schema is .Some(s) { assert !guide_fits(s, mut g, []) }
+    assert !guide_fits(schema, mut r.guide, [])
 }
 
 test "under a pattern, a token ends with a whole character" {
@@ -370,8 +373,8 @@ test "under a pattern, a token ends with a whole character" {
     let starts: Vec<(str, u64, bool)> = [("\"é", 2, false), ("\"\\n", 2, false), ("\"é", 3, true), ("\"\\n", 3, true)]
     for item in starts {
         let piece = std.bytes.of_str(item.0).slice(0, item.1)
-        assert guide_fits(free, mut guide(), piece)
-        assert guide_fits(ruled, mut guide(), piece) == item.2
+        assert guide_fits(free, mut guide(free.root), piece)
+        assert guide_fits(ruled, mut guide(ruled.root), piece) == item.2
     }
 }
 
@@ -389,7 +392,7 @@ test "a value can always go on or end, and it is JSON" (seed: u64) {
     for source in schemas {
         let s = schema_of(source)?
         for _ in 0..10 {
-            let g = guide()
+            let g = guide(s.root)
             let said: Vec<u8> = []
             loop {
                 if guide_closed(g) || (guide_done(g) && rng.below(4) == 0) { break }
@@ -400,7 +403,7 @@ test "a value can always go on or end, and it is JSON" (seed: u64) {
                 said.push(next)
                 guide_take(s, mut g, [next])?
             }
-            assert guide_tries(s, mut guide(), said, false)
+            assert guide_tries(s, mut guide(s.root), said, false)
             let cursor = std.json.Cursor.new(said)
             assert cursor.next_doc()?.is_some() && cursor.at_end()
             let _ = std.json.decode_value_bytes(said, 1000)?

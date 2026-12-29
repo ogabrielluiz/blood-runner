@@ -123,7 +123,7 @@ test "guesses change nothing in a small Qwen4's reply under a schema" {
                     forget(mut s)
                     s.ahead.rest = rest
                     let rng = std.rand.seeded(run)
-                    let reply = generate(engine, t, opts, mut s, mut rng, prompt, 0, 0.0, { _ => })?
+                    let reply = generate(engine, t, opts, mut s, mut rng, prompt, [], 0, 0.0, { _ => })?
                     assert reply.finish_reason == "stop" && (s.timing.guesses > 0) == (rest == 0)
                     std.test.assert_eq_str("run $run", judged(person, reply.text)?, reply.text)
                     texts.push(reply.text.clone())

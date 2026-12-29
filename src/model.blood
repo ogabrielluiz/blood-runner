@@ -1,0 +1,151 @@
+namespace brunner
+
+priv struct FullAttention {
+    priv query: Vec<f32>
+    priv key: Vec<f32>
+    priv value: Vec<f32>
+    priv output: Vec<f32>
+    priv query_bias: Vec<f32>
+    priv key_bias: Vec<f32>
+    priv value_bias: Vec<f32>
+    priv query_norm: Vec<f32>
+    priv key_norm: Vec<f32>
+}
+
+priv enum Mixer {
+    Attention { weights: FullAttention }
+    Delta { weights: DeltaLayer }
+}
+
+priv struct Layer {
+    priv attention_norm: Vec<f32>
+    priv mixer: Mixer
+    priv mlp_norm: Vec<f32>
+    priv gate: Vec<f32>
+    priv up: Vec<f32>
+    priv down: Vec<f32>
+}
+
+priv struct Model {
+    priv config: Config
+    priv embedding: Vec<f32>
+    priv layers: Vec<Layer>
+    priv norm: Vec<f32>
+    priv classifier: Vec<f32>
+    priv parameters: u64
+}
+
+// Keep file-backed buffers scoped to the active runner. Ordinary
+// checkpoints are self-contained after loading.
+priv struct Engine {
+    priv model: Model
+    priv files: Option<Qwen4Files> = .None
+}
+
+priv struct Source {
+    priv data: [u8]
+    priv index: Index
+    priv inspect: bool
+    // Set for weights that stay in their file. Then data is empty, and the GPU
+    // buffers over the file join a set that holds them in memory.
+    priv file: Option<ModelFile> = .None
+    priv held: Option<GpuObject> = .None
+}
+
+priv fn read_weight(s: Source, name: str, rows: u64, cols: u64) -> Vec<f32> fails { Problem } {
+    let spec = tensor(s.index, name, rows, cols)?
+    if s.inspect { return [] }
+    decode_tensor(s.data, spec)?
+}
+
+// Qwen3.5 RMSNorm stores an offset from 1. Convert once here.
+priv fn Source.norm(s: Source, name: str, width: u64, offset: bool) -> Vec<f32> fails { Problem } {
+    let w = read_weight(s, name, width, 0)?
+    if offset {
+        for i in 0..w.len() { w[i] += 1.0 }
+    }
+    move w
+}
+
+priv fn mixer_weights(s: Source, c: Config, prefix: str, i: u64) -> Mixer fails { Problem } {
+    if c.hybrid is .Some(h) {
+        if is_delta_layer(h, i) { return .Delta { weights: delta_weights(s, c, h, "$prefix.linear_attn")? } }
+    }
+    let attn = "$prefix.self_attn"
+    let gated = c.hybrid.is_some()
+    let q = c.heads * c.head_dim
+    let kv = c.kv_heads * c.head_dim
+    .Attention { weights: FullAttention {
+        query: read_weight(s, "$attn.q_proj.weight", if gated { q*2 } else { q }, c.width)?
+        key: read_weight(s, "$attn.k_proj.weight", kv, c.width)?
+        value: read_weight(s, "$attn.v_proj.weight", kv, c.width)?
+        output: read_weight(s, "$attn.o_proj.weight", c.width, q)?
+        query_bias: if c.qk_norm { [] } else { read_weight(s, "$attn.q_proj.bias", q, 0)? }
+        key_bias: if c.qk_norm { [] } else { read_weight(s, "$attn.k_proj.bias", kv, 0)? }
+        value_bias: if c.qk_norm { [] } else { read_weight(s, "$attn.v_proj.bias", kv, 0)? }
+        query_norm: if c.qk_norm { s.norm("$attn.q_norm.weight", c.head_dim, gated)? } else { [] }
+        key_norm: if c.qk_norm { s.norm("$attn.k_norm.weight", c.head_dim, gated)? } else { [] }
+    } }
+}
+
+priv fn layer_weights(s: Source, c: Config, prefix: str, i: u64) -> Layer fails { Problem } {
+    let mlp = "$prefix.mlp"
+    Layer {
+        attention_norm: s.norm("$prefix.input_layernorm.weight", c.width, c.hybrid.is_some())?
+        mixer: mixer_weights(s, c, prefix, i)?
+        mlp_norm: s.norm("$prefix.post_attention_layernorm.weight", c.width, c.hybrid.is_some())?
+        gate: read_weight(s, "$mlp.gate_proj.weight", c.hidden, c.width)?
+        up: read_weight(s, "$mlp.up_proj.weight", c.hidden, c.width)?
+        down: read_weight(s, "$mlp.down_proj.weight", c.width, c.hidden)?
+    }
+}
+
+priv fn read_model(data: [u8], c: Config, inspect: bool, gg: bool) -> Model fails { Problem, std.json.Bad } {
+    let index = if gg { gg_weights(data, data.len())? } else { index_weights(data, c.hybrid.is_some())? }
+    let src = Source { data, index: move index, inspect }
+    model_from_source(src, c)?
+}
+
+priv fn model_from_source(src: Source, c: Config) -> Model fails { Problem } {
+    let parameters = src.index.elements
+    if !src.inspect && parameters > 2147483648 {
+        fail Problem { message: "weights exceed the 8 GiB float32 limit" }
+    }
+    let nested = if c.hybrid is .Some(h) { h.nested } else { false }
+    let prefix = if nested { "model.language_model" } else { "model" }
+    let embedding = read_weight(src, "$prefix.embed_tokens.weight", c.vocab, c.width)?
+    let norm = src.norm("$prefix.norm.weight", c.width, c.hybrid.is_some())?
+    let classifier = if c.tied { [] } else { read_weight(src, "lm_head.weight", c.vocab, c.width)? }
+    let layers: Vec<Layer> = []
+    for i in 0..c.layers { layers.push(layer_weights(src, c, "$prefix.layers.$i", i)?) }
+    Model { config: c.clone(), embedding: move embedding, layers: move layers, norm: move norm, classifier: move classifier, parameters }
+}
+
+priv fn hf_weight_file(dir: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.json.Bad } {
+    let file = std.path.join(dir, "model.safetensors")
+    if std.sys.Fs.exists(file)? { return move file }
+    let index = std.path.join(dir, "model.safetensors.index.json")
+    let raw = std.sys.Fs.read_regular_bounded(index, 16777216)?
+    let map = std.json.Cursor.new(raw.view_of()).field("weight_map")?
+    let name = ""
+    while true {
+        let .Some(entry) = map.next_field()? else { break }
+        let part = entry.value.as_str()?
+        if !part.ends_with(".safetensors") || std.text.contains(part, "/") ||
+            std.text.contains(part, "\\") || std.text.contains(part, "\u{0}") ||
+            (!name.is_empty() && part != name) {
+            fail Problem { message: "expected one local safetensors file" }
+        }
+        name = move part
+    }
+    if name.is_empty() { fail Problem { message: "empty weight map" } }
+    std.path.join(dir, name)
+}
+
+priv fn load_model(dir: str, c: Config, inspect: bool) -> Model needs { std.sys.Fs } fails { Problem, std.json.Bad, std.sys.IoError, std.os.Errno } {
+    let gg = dir.ends_with(".gguf")
+    let file = if gg { dir.clone() } else { hf_weight_file(dir)? }
+    let mapping = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file))?
+    defer std.ReadMap.close(move mapping)?
+    read_model(mapping.view_of(), c, inspect, gg)?
+}

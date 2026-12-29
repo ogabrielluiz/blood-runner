@@ -1,0 +1,298 @@
+namespace brunner
+
+// All dimensions here are checked against the split GGUF before dispatch.
+// The hyperconnection strides are [token, 4 streams, 2048 channels].
+priv const QWEN4_SHADERS: str = """
+// The projection consumes an entire 256-weight K-block per SIMD group.
+// Each lane unpacks two vectors of four values. The sixth-bit layout is
+// only two-byte aligned, so load byte vectors through pairs of bytes.
+inline uchar4 load4(device const uchar *p) {
+    device const uchar2 *a = reinterpret_cast<device const uchar2 *>(p);
+    return uchar4(a[0], a[1]);
+}
+inline float2 affine(device const uchar *s, uint group, float d, float m) {
+    uint scale = group < 4 ? s[group] & 63 : (s[group+4] & 15) | ((s[group-4] >> 6) << 4);
+    uint minimum = group < 4 ? s[group+4] & 63 : (s[group+4] >> 4) | ((s[group] >> 6) << 4);
+    return float2(d*float(scale), m*float(minimum));
+}
+inline float4 k_product(device const uchar *w, device const float *x, uint kind, uint r,
+                        uint cols, uint lane, uint t, uint n) {
+    uint stride = kind == 14 ? 210 : kind == 13 ? 176 : 144;
+    uint blocks = cols/256, width = cols/4;
+    device const float4 *a = reinterpret_cast<device const float4 *>(x) + t*width;
+    float4 sum = 0.0f;
+    for (uint i = 0; i < blocks; ++i) {
+        device const uchar *p = w + (r*blocks+i)*stride;
+        float4 u, v;
+        uint j, k;
+        if (kind == 14) {
+            uint section = lane/16, off = (lane%16)*4, shift = 2*(off/32);
+            uchar4 bits = load4(p + section*64 + off);
+            uchar4 hi = load4(p + 128 + section*32 + off%32) >> shift;
+            uint idx = 192 + section*8 + off/16;
+            float d = fp16_at(p+208);
+            float d0 = d*float(as_type<char>(p[idx])), d1 = d*float(as_type<char>(p[idx+4]));
+            u = d0*(float4((bits & 15) | ((hi & 3) << 4)) - 32.0f);
+            v = d1*(float4((bits >> 4) | (hi & 48)) - 32.0f);
+            j = i*64 + section*32 + off/4;
+            k = j + 16;
+        } else {
+            uint g = 2*(lane/8);
+            float d = fp16_at(p), m = fp16_at(p+2);
+            float2 low = affine(p+4,g,d,m), high = affine(p+4,g+1,d,m);
+            uchar4 bits = load4(p + (kind == 13 ? 48 : 16) + lane*4);
+            uchar4 q0 = bits & 15, q1 = bits >> 4;
+            if (kind == 13) {
+                uchar4 hi = load4(p+16+(lane%8)*4) >> g;
+                q0 |= (hi & 1) << 4;
+                q1 |= (hi & 2) << 3;
+            }
+            u = low.x*float4(q0)-low.y;
+            v = high.x*float4(q1)-high.y;
+            j = i*64 + g*8 + lane%8;
+            k = j+8;
+        }
+        sum.x += dot(u,a[j]) + dot(v,a[k]);
+        if (n > 1) sum.y += dot(u,a[width+j]) + dot(v,a[width+k]);
+        if (n > 2) sum.z += dot(u,a[2*width+j]) + dot(v,a[2*width+k]);
+        if (n > 3) sum.w += dot(u,a[3*width+j]) + dot(v,a[3*width+k]);
+    }
+    return sum;
+}
+
+// One SIMD group computes a row for up to four prompt tokens. All
+// threads in a group read adjacent weights and share them across inputs.
+kernel void project(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                    device float *y [[buffer(2)]], constant uint *p [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]]) {
+    uint rows = p[0], cols = p[1], count = p[2], kind = p[3];
+    uint lane = tid%32, r = group.x*4 + tid/32, t = group.y*4;
+    if (r >= rows) return;
+    uint n = min(4u, count-t);
+    float4 sum = 0.0f;
+    if (count == 1 && kind == 14 && cols%256 == 0) {
+        sum.x = k_product(w,x,14,r,cols,lane,0,1).x;
+    } else if (count == 1 && kind == 13 && cols%256 == 0) {
+        sum.x = k_product(w,x,13,r,cols,lane,0,1).x;
+    } else if (count == 1 && kind == 8) {
+        device const float4 *a = reinterpret_cast<device const float4 *>(x);
+        for (uint j = lane; j < cols/4; j += 32) {
+            device const uchar *p = w + (r*(cols/32)+j/8)*34;
+            float4 v = float4(as_type<char4>(load4(p+2+(j%8)*4)));
+            sum.x += dot(v*fp16_at(p), a[j]);
+        }
+    } else if (kind >= 12 && kind <= 14 && cols%256 == 0) {
+        sum = k_product(w, x, kind, r, cols, lane, t, n);
+    } else if ((kind == 8 || kind == 0 || kind == 30) && cols%4 == 0) {
+        device const ushort4 *b = reinterpret_cast<device const ushort4 *>(w) + r*(cols/4);
+        device const float4 *a = reinterpret_cast<device const float4 *>(x) + t*(cols/4);
+        for (uint i = lane; i < cols/4; i += 32) {
+            float4 v;
+            if (kind == 8) {
+                device const uchar *block = w + ((r*cols/32)+(i/8))*34;
+                char4 q = as_type<char4>(load4(block+2+(i%8)*4));
+                v = fp16_at(block)*float4(q);
+            } else if (kind == 0) {
+                v = reinterpret_cast<device const float4 *>(w)[r*(cols/4)+i];
+            } else {
+                v = as_type<float4>(uint4(b[i]) << 16);
+            }
+            sum.x += dot(v,a[i]);
+            if (n > 1) sum.y += dot(v,a[cols/4+i]);
+            if (n > 2) sum.z += dot(v,a[2*(cols/4)+i]);
+            if (n > 3) sum.w += dot(v,a[3*(cols/4)+i]);
+        }
+    } else {
+        for (uint j = lane; j < cols; j += 32) {
+            float v = read_weight(w, r*cols+j, kind);
+            sum.x += v*x[t*cols+j];
+            if (n > 1) sum.y += v*x[(t+1)*cols+j];
+            if (n > 2) sum.z += v*x[(t+2)*cols+j];
+            if (n > 3) sum.w += v*x[(t+3)*cols+j];
+        }
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        for (uint i = 0; i < n; ++i) y[(t+i)*rows+r] = sum[i];
+    }
+}
+
+// Normalize heads of p[1] channels and rotate the first p[3] of them.
+kernel void heads(device float *x [[buffer(0)]], device const float *scale [[buffer(1)]],
+                  device const float *table [[buffer(2)]], constant uint *p [[buffer(5)]],
+                  uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint d = p[1], rot = p[3], base = (group.y*p[0]+group.x)*d;
+    float sq = 0.0f;
+    for (uint j = lane; j < d; j += 32) sq += x[base+j]*x[base+j];
+    float factor = rsqrt(simd_sum(sq)/float(d) + as_type<float>(p[2]));
+    for (uint j = rot+lane; j < d; j += 32) x[base+j] *= factor*scale[j];
+    for (uint j = lane; j < rot/2; j += 32) {
+        uint k = j+rot/2;
+        float a = x[base+j], b = x[base+k];
+        a *= factor*scale[j];
+        b *= factor*scale[k];
+        float cs = table[group.y*rot+j], sn = table[group.y*rot+k];
+        x[base+j] = a*cs - b*sn;
+        x[base+k] = b*cs + a*sn;
+    }
+}
+
+kernel void delta_prepare(device float *qkv [[buffer(0)]], device float *decay [[buffer(1)]],
+                          device float *beta [[buffer(2)]], device const float *rate [[buffer(3)]],
+                          device const float *bias [[buffer(4)]], constant uint *p [[buffer(5)]],
+                          uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint h = group.x, t = group.y, keys = p[0], values = p[1];
+    uint item = t*values+h;
+    if (lane == 0) {
+        float a = decay[item]+bias[h];
+        float softplus = max(a,0.0f) + log(1.0f+exp(-abs(a)));
+        decay[item] = exp(rate[h]*softplus);
+        beta[item] = 1.0f/(1.0f+exp(-beta[item]));
+    }
+    if (h < keys) {
+        uint base = t*p[2]+h*128;
+        device float4 *q = reinterpret_cast<device float4 *>(qkv+base);
+        device float4 *k = q + keys*32;
+        float4 a = q[lane], b = k[lane];
+        q[lane] = a * (rsqrt(simd_sum(dot(a,a))+1e-6f)*rsqrt(128.0f));
+        k[lane] = b * rsqrt(simd_sum(dot(b,b))+1e-6f);
+    }
+}
+
+kernel void delta_gate(device float *out [[buffer(0)]], device const float *z [[buffer(1)]],
+                       device const float *norm [[buffer(2)]], constant uint *p [[buffer(5)]],
+                       uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint d = p[0], base = group*d;
+    float sum = 0.0f;
+    for (uint j = lane; j < d; j += 32) sum += out[base+j]*out[base+j];
+    float factor = rsqrt(simd_sum(sum)/float(d) + as_type<float>(p[1]));
+    for (uint j = lane; j < d; j += 32) {
+        float a = z[base+j];
+        out[base+j] *= factor * norm[j] * (1.0f/(1.0f+exp(-a)));
+    }
+}
+
+// Copy the queries out of the rows that hold them next to their output gates.
+kernel void q4_queries(device const float *both [[buffer(0)]], device float *out [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    out[i] = both[i+i/256*256];
+}
+
+kernel void q4_repeat(device const float *x [[buffer(0)]], device float *streams [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+    streams[i] = x[(i/8192)*2048 + i%2048];
+}
+
+kernel void q4_norm(device const float4 *x [[buffer(0)]], device const float4 *scale [[buffer(1)]],
+                    device float4 *xn [[buffer(2)]], constant uint *p [[buffer(5)]],
+                    uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint start = g*512;
+    float sq = 0;
+    for (uint i = lane; i < 512; i += 32) sq += dot(x[start+i], x[start+i]);
+    float inv = rsqrt(simd_sum(sq)/2048.0f + as_type<float>(p[0]));
+    for (uint i = lane; i < 512; i += 32) xn[start+i] = x[start+i] * inv * scale[(g%4)*512+i];
+}
+
+// At decode the 256-wide bottleneck exposes very few rows. Give each
+// row four SIMD groups and fold SiLU into the reduction.
+kernel void q4_bottleneck(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
+                          device float *low [[buffer(2)]], device float *compact [[buffer(3)]],
+                          uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float partial[4];
+    uint lane = tid%32, sg = tid/32;
+    float sum = 0;
+    for (uint j = tid; j < 2048; j += 128) {
+        device const uchar *p = w + (r*256+j/8)*34;
+        float4 v = float4(as_type<char4>(load4(p+2+(j%8)*4)));
+        sum += dot(v,x[j])*fp16_at(p);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) partial[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float value = (partial[0]+partial[1])+(partial[2]+partial[3]);
+        if (r < 256) compact[r] = (value*0.25f)*q4_sigmoid(value*0.25f);
+        else low[r] = value;
+    }
+}
+
+kernel void q4_reduce(device const float *low [[buffer(0)]], device float *compact [[buffer(1)]],
+                      constant uint *p [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    float a = low[(i/256)*p[0]+i%256]*0.25f;
+    compact[i] = a*q4_sigmoid(a);
+}
+
+kernel void q4_mix(device const float *xn [[buffer(0)]], device const float *gate [[buffer(1)]],
+                   device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    float sum = 0;
+    for (uint s = 0; s < 4; ++s) {
+        uint j = (i/2048)*8192 + s*2048 + i%2048;
+        sum += xn[j]*q4_sigmoid(gate[j]);
+    }
+    out[i] = sum*0.25f;
+}
+
+kernel void q4_inject(device float *streams [[buffer(0)]], device const float *block [[buffer(1)]],
+                      device const float *low [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint t = i/8192, s = (i/2048)%4;
+    float alpha = 2.0f*q4_sigmoid(low[t*260+256+s]*0.25f);
+    streams[i] += block[t*2048+i%2048]*alpha;
+}
+
+kernel void q4_route(device const float *scores [[buffer(0)]], device Route *out [[buffer(1)]],
+                     uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    (void)q4_top8(scores+t*256, out+t*8, lane);
+}
+
+// A byte holds two weights, so one lookup decodes both.
+constexpr half iq4_level(uint i) {
+    constexpr int level[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+    return half(level[i]);
+}
+#define IQ4_1(i) half2(iq4_level((i)%16), iq4_level((i)/16))
+#define IQ4_4(i) IQ4_1(i), IQ4_1(i+1), IQ4_1(i+2), IQ4_1(i+3)
+#define IQ4_16(i) IQ4_4(i), IQ4_4(i+4), IQ4_4(i+8), IQ4_4(i+12)
+#define IQ4_64(i) IQ4_16(i), IQ4_16(i+16), IQ4_16(i+32), IQ4_16(i+48)
+constant half2 iq4_pair[256] = { IQ4_64(0), IQ4_64(64), IQ4_64(128), IQ4_64(192) };
+
+// Compare the PLE key and each residual stream with separately learned
+// grouped RMS scales, then normalize the gated value for convolution.
+kernel void q4_ple_gate(device float *key [[buffer(0)]], device const float *query [[buffer(1)]],
+                        device const float *value [[buffer(2)]], device const float *kn [[buffer(3)]],
+                        device const float *qn [[buffer(4)]], constant uint *p [[buffer(5)]],
+                        device const float *vn [[buffer(6)]], device float *xn [[buffer(7)]],
+                        uint g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint start = g*2048, scale = (g%4)*2048, v = (g/4)*2048;
+    float eps = as_type<float>(p[0]);
+    float4 sums = 0;
+    for (uint i = lane; i < 2048; i += 32) {
+        float a = key[start+i], b = query[start+i], c = value[v+i];
+        sums += float4(a*a, b*b, (a*kn[scale+i])*(b*qn[scale+i]), c*c);
+    }
+    sums = simd_sum(sums);
+    float score = sums.z*rsqrt(sums.x/2048.0f+eps)*rsqrt(sums.y/2048.0f+eps)*rsqrt(2048.0f);
+    float gate = q4_sigmoid(sign(score)*sqrt(max(abs(score), 1e-6f)));
+    float inv = rsqrt(gate*gate*sums.w/2048.0f+eps);
+    for (uint i = lane; i < 2048; i += 32) {
+        float gated = value[v+i]*gate;
+        key[start+i] = gated;
+        xn[start+i] = gated*inv*vn[scale+i];
+    }
+}
+
+// Width 4, dilation 3. Ignore stale slots before the current conversation.
+kernel void q4_ple_conv(device float *streams [[buffer(0)]], device const float *gated [[buffer(1)]],
+                        device const float *xn [[buffer(2)]], device const float *filter [[buffer(3)]],
+                        device float *ring [[buffer(4)]], constant uint *p [[buffer(5)]],
+                        uint i [[thread_position_in_grid]]) {
+    for (uint t = 0; t < p[1]; ++t) {
+        uint pos = p[0]+t, at = t*8192+i;
+        ring[(pos%10)*8192+i] = xn[at];
+        float sum = 0;
+        for (uint j = 0; j < 4; ++j) {
+            uint lag = (3-j)*3;
+            if (lag <= pos) sum += ring[((pos-lag)%10)*8192+i]*filter[i*4+j];
+        }
+        streams[at] += gated[at]+sum*q4_sigmoid(sum);
+    }
+}
+"""

@@ -1,0 +1,167 @@
+namespace brunner
+
+priv struct DeltaLayer {
+    priv shape: Hybrid
+    priv qkv: Vec<f32>
+    priv z: Vec<f32>
+    priv a: Vec<f32>
+    priv b: Vec<f32>
+    priv conv: Vec<f32>
+    priv rate: Vec<f32>
+    priv bias: Vec<f32>
+    priv norm: Vec<f32>
+    priv output: Vec<f32>
+}
+
+priv fn delta_weights(s: Source, c: Config, h: Hybrid, prefix: str) -> DeltaLayer fails { Problem } {
+    let v = h.value_heads * h.dv
+    let rate = read_weight(s, "$prefix.A_log", h.value_heads, 0)?
+    for i in 0..rate.len() { rate[i] = -std.f32.exp(rate[i]) }
+    DeltaLayer {
+        shape: h
+        qkv: read_weight(s, "$prefix.in_proj_qkv.weight", delta_channels(h), c.width)?
+        z: read_weight(s, "$prefix.in_proj_z.weight", v, c.width)?
+        a: read_weight(s, "$prefix.in_proj_a.weight", h.value_heads, c.width)?
+        b: read_weight(s, "$prefix.in_proj_b.weight", h.value_heads, c.width)?
+        conv: read_weight(s, "$prefix.conv1d.weight", delta_channels(h), h.kernel)?
+        rate: move rate
+        bias: read_weight(s, "$prefix.dt_bias", h.value_heads, 0)?
+        norm: read_weight(s, "$prefix.norm.weight", h.dv, 0)?
+        output: read_weight(s, "$prefix.out_proj.weight", c.width, v)?
+    }
+}
+
+priv struct Recurrent {
+    priv conv: Vec<f32> = []
+    priv memory: Vec<f32> = []
+}
+
+priv struct DeltaBuffers {
+    priv qkv: Vec<f32> = []
+    priv z: Vec<f32> = []
+    priv a: Vec<f32> = []
+    priv b: Vec<f32> = []
+    priv delta: Vec<f32> = []
+    priv out: Vec<f32> = []
+}
+
+priv fn recurrent(c: Config) -> Recurrent fails { Problem } {
+    let .Some(h) = c.hybrid else { return Recurrent {} }
+    let count = c.layers - c.layers/h.interval
+    let history = count * delta_channels(h) * h.kernel
+    let elements = count * h.value_heads * h.dk * h.dv
+    if history + elements > 134217728 { fail Problem { message: "recurrent state would exceed 512 MiB" } }
+    Recurrent { conv: Vec.filled(history, 0.0), memory: Vec.filled(elements, 0.0) }
+}
+
+priv fn delta_buffers(c: Config) -> DeltaBuffers {
+    let .Some(h) = c.hybrid else { return DeltaBuffers {} }
+    let v = h.value_heads * h.dv
+    DeltaBuffers {
+        qkv: Vec.filled(CHUNK*delta_channels(h), 0.0)
+        z: Vec.filled(CHUNK*v, 0.0)
+        a: Vec.filled(CHUNK*h.value_heads, 0.0)
+        b: Vec.filled(CHUNK*h.value_heads, 0.0)
+        delta: Vec.filled(h.dv, 0.0)
+        out: Vec.filled(CHUNK*v, 0.0)
+    }
+}
+
+priv fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + std.f32.exp(-x))
+}
+
+priv fn delta_layer(c: Config, w: DeltaLayer, layer: u64, mut s: Session, n: u64) needs { blas.Blas } fails { blas.Error } {
+    let h = w.shape
+    let v = h.value_heads*h.dv
+    project(s.normalized, w.qkv, mut s.delta.qkv, n, c.width, delta_channels(h), false)?
+    project(s.normalized, w.z, mut s.delta.z, n, c.width, v, false)?
+    project(s.normalized, w.a, mut s.delta.a, n, c.width, h.value_heads, false)?
+    project(s.normalized, w.b, mut s.delta.b, n, c.width, h.value_heads, false)?
+    let ordinal = layer - layer/h.interval
+    for i in 0..n {
+        delta_step(w, ordinal, mut s.recurrent, mut s.delta, s.pos+i, i, c.eps)
+    }
+    project(s.delta.out, w.output, mut s.state, n, v, c.width, true)?
+}
+
+// Depthwise causal convolution. Each ring slot is a complete QKV vector.
+// Position zero is a logical reset, so stale slots are never read.
+priv fn convolve(h: Hybrid, weights: [f32], mut history: [f32], mut qkv: [f32], pos: u64) {
+    let width = delta_channels(h)
+    let write = (pos % h.kernel)*width
+    for i in 0..width { history[write+i] = qkv[i] }
+    let taps = std.num.min(pos+1, h.kernel)
+    for i in 0..width { qkv[i] = 0.0 }
+    for tap in h.kernel-taps..h.kernel {
+        let read = ((pos+1+tap) % h.kernel)*width
+        for i in 0..width { qkv[i] += history[read+i]*weights[i*h.kernel+tap] }
+    }
+    for i in 0..width { qkv[i] *= sigmoid(qkv[i]) }
+}
+
+priv fn unit_scale(x: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for a in x { sum += a*a }
+    1.0 / std.f32.sqrt(sum + 0.000001)
+}
+
+priv fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { std.f32.log1p(std.f32.exp(x)) }
+}
+
+// Read the decayed memory with the normalized key. The prediction error
+// determines the rank-one update. Read the updated memory with the query.
+priv fn delta_head(q: [f32], k: [f32], v: [f32], mut memory: [f32], mut delta: [f32], mut output: [f32],
+    beta: f32, decay: f32, first: bool) {
+    let kscale = unit_scale(k)
+    let qscale = unit_scale(q) / std.f32.sqrt(q.len().to_f32())
+    let d = v.len()
+    for j in 0..d { delta[j] = 0.0; output[j] = 0.0 }
+    for i in 0..k.len() {
+        let key = k[i]*kscale
+        let row = i*d
+        for j in 0..d {
+            let prev = if first { 0.0 } else { memory[row+j] * decay }
+            memory[row+j] = prev
+            delta[j] += key*prev
+        }
+    }
+    for j in 0..d { delta[j] = (v[j] - delta[j])*beta }
+    for i in 0..q.len() {
+        let key = k[i]*kscale
+        let query = q[i]*qscale
+        let row = i*d
+        for j in 0..d {
+            memory[row+j] += key * delta[j]
+            output[j] += query * memory[row+j]
+        }
+    }
+}
+
+priv fn delta_step(w: DeltaLayer, layer: u64, mut state: Recurrent, mut b: DeltaBuffers, pos: u64, t: u64, eps: f32) {
+    let h = w.shape
+    let channels = delta_channels(h)
+    let keys = h.dk * h.key_heads
+    let window = h.kernel*channels
+    let qkv = b.qkv.slice_mut(t*channels, (t+1)*channels)
+    let history = state.conv.slice_mut(layer*window, (layer+1)*window)
+    convolve(h, w.conv, mut history, mut qkv, pos)
+    for head in 0..h.value_heads {
+        let a = head + t*h.value_heads
+        let ki = (head/(h.value_heads/h.key_heads))*h.dk
+        let vi = 2*keys + head*h.dv
+        let offset = (layer*h.value_heads+head) * h.dk*h.dv
+        let memory = state.memory.slice_mut(offset, offset+h.dk*h.dv)
+        let out = b.out.slice_mut(a*h.dv, (a+1)*h.dv)
+        let beta = sigmoid(b.b[a])
+        let decay = std.f32.exp(w.rate[head]*softplus(b.a[a] + w.bias[head]))
+        delta_head(qkv[ki..ki+h.dk], qkv[keys+ki..keys+ki+h.dk], qkv[vi..vi+h.dv],
+            mut memory, mut b.delta, mut out, beta, decay, pos == 0)
+        let scale = norm_factor(out, eps)
+        for j in 0..h.dv {
+            let z = b.z[a*h.dv+j]
+            out[j] = out[j] * scale * w.norm[j] * (z*sigmoid(z))
+        }
+    }
+}

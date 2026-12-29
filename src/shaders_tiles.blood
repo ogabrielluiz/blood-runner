@@ -1,0 +1,220 @@
+namespace brunner
+
+// Kernels for prompts, both of Qwen4 and of the small models. The large
+// products run on the GPU's matrix units through Metal Performance Primitives,
+// which needs Metal 4.
+priv const TILE_SHADERS: str = """
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+typedef matmul2d_descriptor::mode Mode;
+typedef tensor<device float, dextents<int, 2>, tensor_inline> Rows;
+#define CLEAR(sum) UNROLL for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] = 0.0f;
+
+// Each format decodes 32 weights of a row: part 0 to 3 of the 128 columns
+// that start at column 128*step.
+struct Q8Tiles {
+    static constexpr constant uint weights = 32, bytes = 34;
+    static inline void read(Packed row, uint step, uint part, threadgroup half4 *slice) {
+        Packed p = row+(step*4+part)*34;
+        float d = fp16_at(p);
+        UNROLL for (uint i = 0; i < 4; ++i) {
+            uint2 q = packed_words(p+2+8*i);
+            slice[part*8+2*i] = half4(d*signed_bytes(q.x));
+            slice[part*8+2*i+1] = half4(d*signed_bytes(q.y));
+        }
+    }
+};
+struct Q4Tiles {
+    static constexpr constant uint weights = 32, bytes = 18;
+    static inline void read(Packed row, uint step, uint part, threadgroup half4 *slice) {
+        Packed p = row+(step*4+part)*18;
+        float d = fp16_at(p);
+        uint4 q = uint4(packed_words(p+2), packed_words(p+10));
+        UNROLL for (uint i = 0; i < 4; ++i) {
+            slice[part*8+i] = half4(d*(plain_bytes(q[i] & 0x0F0F0F0F)-8.0f));
+            slice[part*8+4+i] = half4(d*(plain_bytes((q[i] >> 4) & 0x0F0F0F0F)-8.0f));
+        }
+    }
+};
+// Q4_K and Q5_K. Two groups of 32 share their bytes. A part holds 16 weights
+// of each.
+template <bool FIVE> struct KTiles {
+    static constexpr constant uint weights = 256, bytes = FIVE ? 176 : 144;
+    static inline void read(Packed row, uint step, uint part, threadgroup half4 *slice) {
+        Packed p = row+step/2*bytes;
+        const uint pair = step%2*2+part/2;
+        const float4 s = k_scales(p, pair);
+        const Halves q = k_halves<FIVE>(p, pair, part%2);
+        slice += part/2*16+part%2*4;
+        UNROLL for (uint i = 0; i < 4; ++i) {
+            slice[i] = half4(s.x*plain_bytes(q.low[i])-s.z);
+            slice[8+i] = half4(s.y*plain_bytes(q.high[i])-s.w);
+        }
+    }
+};
+// Planes 0 and 2 share their bytes, as do planes 1 and 3.
+struct Q6Tiles {
+    static constexpr constant uint weights = 256, bytes = 210;
+    static inline void read(Packed row, uint step, uint part, threadgroup half4 *slice) {
+        Packed p = row+step/2*210;
+        uint side = step%2, plane = part/2, half_ = part%2;
+        Packed low = p+side*64+plane*32+half_*16, high = p+128+side*32+half_*16;
+        uint4 q = uint4(packed_words(low), packed_words(low+8));
+        uint4 h = uint4(packed_words(high), packed_words(high+8)) >> (2*plane);
+        uint4 lo = (q & 0x0F0F0F0F) | ((h & 0x03030303) << 4), hi = ((q >> 4) & 0x0F0F0F0F) | (h & 0x30303030);
+        device const char *s = reinterpret_cast<device const char *>(p+192+side*8+plane*2+half_);
+        float2 d = fp16_at(p+208)*float2(s[0], s[4]);
+        slice += plane*8+half_*4;
+        UNROLL for (uint i = 0; i < 4; ++i) {
+            slice[i] = half4(d.x*(float4(as_type<uchar4>(lo[i]))-32.0f));
+            slice[16+i] = half4(d.y*(float4(as_type<uchar4>(hi[i]))-32.0f));
+        }
+    }
+};
+template <typename T> struct FloatTiles {
+    static constexpr constant uint weights = 4, bytes = sizeof(T);
+    static inline void read(Packed row, uint step, uint part, threadgroup half4 *slice) {
+        device const T *p = reinterpret_cast<device const T *>(row)+step*32+part*8;
+        UNROLL for (uint i = 0; i < 8; ++i) slice[part*8+i] = half4(plain_floats(p[i]));
+    }
+};
+typedef FloatTiles<float4> Tiles0;
+typedef FloatTiles<half4> Tiles1;
+typedef Q4Tiles Tiles2;
+typedef Q8Tiles Tiles8;
+typedef KTiles<false> Tiles12;
+typedef KTiles<true> Tiles13;
+typedef Q6Tiles Tiles14;
+typedef FloatTiles<ushort4> Tiles30;
+
+// Multiply 64 rows by 64 tokens. The last tile reads inputs past the last
+// token, so their buffers hold whole tiles. It writes only what was asked
+// for. Relaxed products round their inputs and are four times as fast.
+// Modes: 1 adds to what is there, 2 adds a bias, 4 stores half floats.
+template <class Format>
+kernel void tiles(Packed w [[buffer(0)]], device float *x [[buffer(1)]], device float *out [[buffer(2)]],
+                  device const float *bias [[buffer(3)]], constant uint *p [[buffer(5)]],
+                  uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half4 a[64*32];
+    const uint rows = p[0], cols = p[1], count = p[2], mode = p[3], row = group.x*64, token = group.y*64;
+    const uint stride = cols/Format::weights*Format::bytes;
+    typedef tensor<device float, extents<int, 128, 64>, tensor_inline> Left;
+    typedef tensor<threadgroup half, extents<int, 128, 64>, tensor_inline> Right;
+    constexpr auto shape = matmul2d_descriptor(64, 64, 128, false, true, true, Mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto sum = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    CLEAR(sum)
+    Right right(reinterpret_cast<threadgroup half *>(a), extents<int, 128, 64>());
+    for (uint step = 0; step < cols/128; ++step) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 256; i += 128) {
+            uint r = i/4;
+            if (row+r < rows) Format::read(w+(row+r)*stride, step, i%4, a+r*32);
+            else for (uint j = 0; j < 8; ++j) a[r*32+i%4*8+j] = 0.0h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        Left left(x+token*cols+step*128, extents<int, 128, 64>(), array<int, 2>{1, int(cols)});
+        op.run(left, right, sum);
+    }
+    if (mode == 0) {
+        dextents<int, 2> size(min(64, int(rows-row)), min(64, int(count-token)));
+        sum.store(Rows(out+token*rows+row, size, array<int, 2>{1, int(rows)}));
+        return;
+    }
+    UNROLL for (ushort i = 0; i < sum.get_capacity(); ++i) {
+        if (!sum.is_valid_element(i)) continue;
+        const auto place = sum.get_multidimensional_index(i);
+        const uint r = row+place[0], t = token+place[1], at = t*rows+r;
+        if (r >= rows || t >= count) continue;
+        float v = sum[i];
+        if (mode & 1) v += out[at];
+        if (mode & 2) v += bias[r];
+        if (mode & 4) reinterpret_cast<device half *>(out)[at] = half(v);
+        else out[at] = v;
+    }
+}
+#define TILES(kind) template [[host_name("tiles_" #kind)]] kernel void \\
+    tiles<Tiles##kind>(Packed, device float *, device float *, device const float *, constant uint *, uint2, uint);
+
+// Attention for a few tokens and the heads that share their keys, 128 keys at
+// a time. The softmax runs along: whenever a larger score appears, what came
+// before shrinks. If the model has pools, tokens that see 2,052 keys or more
+// only look at the chosen pools of four and at the last incomplete one.
+template <uint HEADS, uint KEY_HEADS, uint DIM, typename T, bool GATED, bool POOLS>
+kernel void prompt_attend(device float *q [[buffer(0)]], device T *keys [[buffer(1)]], device T *values [[buffer(2)]],
+                          device const uint *chosen [[buffer(3)]], device const float *both [[buffer(4)]],
+                          constant uint *p [[buffer(5)]], device float *out [[buffer(6)]],
+                          uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 score[32*32];
+    threadgroup float peak[32], total[32], shrink[32];
+    constexpr uint SAME = HEADS/KEY_HEADS, SPAN = 32/SAME;
+    const uint pos = p[0], count = p[1], words = p[2], side = group.y, first = group.x*SPAN;
+    const uint tokens = min(SPAN, count-first), end = pos+first+tokens;
+    typedef tensor<device float, extents<int, DIM, 32>, tensor_inline> Queries;
+    typedef tensor<device T, extents<int, DIM, 128>, tensor_inline> Keys;
+    typedef tensor<device T, dextents<int, 2>, tensor_inline> Values;
+    typedef tensor<threadgroup float, extents<int, 128, 32>, tensor_inline> Scores;
+    typedef tensor<threadgroup float, dextents<int, 2>, tensor_inline> Weights;
+    constexpr auto dots = matmul2d_descriptor(32, 128, DIM, false, true, true, Mode::multiply);
+    constexpr auto blend = matmul2d_descriptor(32, DIM, static_cast<int>(dynamic_extent), false, false, true, Mode::multiply_accumulate);
+    matmul2d<dots, execution_simdgroups<4>> look;
+    matmul2d<blend, execution_simdgroups<4>> take;
+    Queries query(q+(side*count+first)*SAME*DIM, extents<int, DIM, 32>());
+    Scores scores(reinterpret_cast<threadgroup float *>(score), extents<int, 128, 32>());
+    auto sum = take.template get_destination_cooperative_tensor<Weights, Values, float>();
+    CLEAR(sum)
+    const float lowest = -1e30f;
+    if (tid < 32) { peak[tid] = lowest; total[tid] = 0; }
+    for (uint k = 0; k < end; k += 128) {
+        bool needed = !POOLS;
+        if (POOLS) for (uint t = 0; t < tokens; ++t) {
+            uint seen = pos+first+t+1;
+            needed = needed || seen < 2052 || k+128 > seen/4*4 || chosen[(first+t)*words+k/128];
+        }
+        if (!needed) continue;
+        {
+            auto s = look.template get_destination_cooperative_tensor<Queries, Keys, float>();
+            Keys key(keys+(k*KEY_HEADS+side)*DIM, extents<int, DIM, 128>(), array<int, 2>{1, KEY_HEADS*DIM});
+            look.run(query, key, s);
+            s.store(scores);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = sg; r < 32; r += 4) {
+            uint t = first+r/SAME, seen = pos+t+1, i = k+lane*4;
+            bool pool = r < SAME*SPAN && t < count && (!POOLS || seen < 2052 || i >= seen/4*4 || ((chosen[t*words+k/128] >> lane) & 1));
+            bool4 open = pool && i+uint4(0,1,2,3) < seen;
+            float4 v = select(float4(lowest), score[r*32+lane]*rsqrt(float(DIM)), open);
+            float old = peak[r], high = max(old, simd_max(max(max(v.x,v.y), max(v.z,v.w))));
+            v = select(float4(0.0f), exp(v-high), open);
+            score[r*32+lane] = v;
+            float added = simd_sum(dot(v, 1.0f));
+            if (lane == 0) {
+                shrink[r] = exp(old-high);
+                total[r] = total[r]*shrink[r]+added;
+                peak[r] = high;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] *= shrink[sum.get_multidimensional_index(i)[1]];
+        // Leave out values past the end, which may be stale.
+        const int seen = min(128u, end-k);
+        Weights weights(reinterpret_cast<threadgroup float *>(score), dextents<int, 2>(seen, 32), array<int, 2>{1, 128});
+        Values value(values+(k*KEY_HEADS+side)*DIM, dextents<int, 2>(DIM, seen), array<int, 2>{1, KEY_HEADS*DIM});
+        take.run(weights, value, sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    UNROLL for (ushort i = 0; i < sum.get_capacity(); ++i) {
+        if (!sum.is_valid_element(i)) continue;
+        auto at = sum.get_multidimensional_index(i);
+        const uint r = at[1], t = first+r/SAME, head = side*SAME+r%SAME;
+        if (r >= SAME*SPAN || t >= count) continue;
+        const float gate = GATED ? q4_sigmoid(both[((t*HEADS+head)*2+1)*DIM+at[0]]) : 1.0f;
+        out[(t*HEADS+head)*DIM+at[0]] = sum[i]/total[r]*gate;
+    }
+}
+#define PROMPT_ATTEND(HEADS, KEY_HEADS, DIM, T, GATED, POOLS) template [[host_name("prompt_attend")]] kernel void \\
+    prompt_attend<HEADS, KEY_HEADS, DIM, T, GATED, POOLS>(device float *, device T *, device T *, device const uint *, device const float *, \\
+    constant uint *, device float *, uint2, uint, uint, uint);
+"""

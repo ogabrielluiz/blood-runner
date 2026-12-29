@@ -1,0 +1,235 @@
+namespace brunner
+
+priv const CHUNK: u64 = 64
+
+// The most likely token. All scores wait in a row on the GPU until the next
+// forward.
+@derive(Copy)
+priv struct Best {
+    priv token: u64
+    priv row: u64
+}
+
+/// All mutable decoding state belongs to a session, so the weights can
+/// serve independent sequences. KV layout is [layer, position, head, dim].
+priv struct Session {
+    priv capacity: u64
+    priv gpu: Option<GpuSession> = .None
+    priv prefill: GpuTiming = GpuTiming {}
+    priv timing: GpuTiming = GpuTiming {}
+    // Until when the session holds its GPU memory while it is idle. Empty once
+    // it has handed the memory back.
+    priv hold_until: Option<u64> = .None
+    priv experts: ExpertRing = ExpertRing {}
+    priv ahead: Ahead = Ahead {}
+    priv lead: Lead = Lead {}
+    // Set by a caller that only wants the most likely token. If the GPU can
+    // pick it, forward leaves it in best and does not update logits.
+    priv greedy: bool = false
+    priv best: Option<Best> = .None
+    // The tokens behind the state are the first pos of history. The copies of
+    // the recurrent state hold that many tokens each, or 0 for an empty place.
+    // Without recurrent layers a session can go back to any position.
+    priv pos: u64 = 0
+    priv history: Vec<u64> = []
+    priv rewinds: bool
+    priv copies: Vec<u64> = []
+    priv saved: Vec<Recurrent> = []
+    priv recurrent: Recurrent
+    priv delta: DeltaBuffers
+    priv gated_query: Vec<f32>
+    priv keys: Vec<f32>
+    priv values: Vec<f32>
+    priv rotary: Vec<f32>
+    priv scores: Vec<f32>
+    priv state: Vec<f32>
+    priv normalized: Vec<f32>
+    priv query: Vec<f32>
+    priv context: Vec<f32>
+    priv gate: Vec<f32>
+    priv up: Vec<f32>
+    priv logits: Vec<f32>
+}
+
+priv fn session(c: Config, capacity: u64, metal: bool = false, places: u64 = COPIES) -> Session fails { Problem } {
+    if c.qwen4 && !metal { fail Problem { message: "Qwen4-35B-A3B requires --metal" } }
+    if capacity == 0 || capacity > c.limit || capacity > 32768 {
+        fail Problem { message: "context must fit the model and be between 1 and 32768 tokens" }
+    }
+    let full = if c.hybrid is .Some(h) { c.layers/h.interval } else { c.layers }
+    let cache_elements = capacity * full * c.kv_heads * c.head_dim
+    let small = metal && !c.qwen4
+    if small { small_check(c)? }
+    // On the GPU, small models keep half floats.
+    let bytes = 2*cache_elements*if small { 2 } else { 4 }
+    let most: u64 = if small { 4 } else { 2 }
+    if bytes > most*1073741824 { fail Problem { message: "KV cache would exceed $most GiB, reduce --ctx" } }
+    let rewinds = c.hybrid.is_none()
+    let copies: Vec<u64> = if rewinds { [] } else { Vec.filled(places, 0) }
+    if metal {
+        return Session {
+            history: Vec.filled(capacity, 0)
+            rewinds
+            copies: move copies
+            capacity
+            hold_until: .Some(std.perf.now_ns()+KEEP_NS)
+            recurrent: Recurrent {}
+            delta: DeltaBuffers {}
+            gated_query: []
+            keys: []
+            values: []
+            rotary: []
+            scores: []
+            state: []
+            normalized: []
+            query: []
+            context: []
+            gate: []
+            up: []
+            logits: Vec.filled(c.vocab, 0.0)
+        }
+    }
+    let saved: Vec<Recurrent> = []
+    for _ in copies { saved.push(Recurrent {}) }
+    Session {
+        history: Vec.filled(capacity, 0)
+        rewinds
+        copies: move copies
+        saved: move saved
+        capacity
+        recurrent: recurrent(c)?
+        delta: delta_buffers(c)
+        gated_query: if c.hybrid.is_some() { Vec.filled(CHUNK * c.heads * c.head_dim * 2, 0.0) } else { [] }
+        keys: Vec.filled(cache_elements, 0.0)
+        values: Vec.filled(cache_elements, 0.0)
+        rotary: rotary_table(rotary_width(c), c.theta, capacity)
+        scores: Vec.filled(capacity, 0.0)
+        state: Vec.filled(CHUNK * c.width, 0.0)
+        normalized: Vec.filled(CHUNK * c.width, 0.0)
+        query: Vec.filled(CHUNK * c.heads * c.head_dim, 0.0)
+        context: Vec.filled(CHUNK * c.heads * c.head_dim, 0.0)
+        gate: Vec.filled(CHUNK * c.hidden, 0.0)
+        up: Vec.filled(CHUNK * c.hidden, 0.0)
+        logits: Vec.filled(c.vocab, 0.0)
+    }
+}
+
+priv fn full_attention(c: Config, layer: FullAttention, index: u64, mut s: Session, n: u64) needs { blas.Blas } fails { blas.Error } {
+    let q = c.heads * c.head_dim
+    let kv = c.kv_heads * c.head_dim
+    let ordinal = if c.hybrid is .Some(h) { index/h.interval } else { index }
+    let base = ordinal * s.capacity * kv
+    let begin = base + s.pos * kv
+    let end = begin + n * kv
+    let rotary = rotary_width(c)
+    let table = s.rotary.view_of()[s.pos*rotary..(s.pos+n)*rotary]
+    if c.hybrid.is_some() {
+        // Qwen3.5 interleaves query and output gate per head.
+        project(s.normalized, layer.query, mut s.gated_query, n, c.width, 2*q, false)?
+        for i in 0..n*q { s.query[i] = s.gated_query[i + (i/c.head_dim)*c.head_dim] }
+    } else {
+        project(s.normalized, layer.query, mut s.query, n, c.width, q, false)?
+    }
+    prepare_heads(mut s.query, layer.query_bias, layer.query_norm, table, c.heads, c.head_dim, n, c.eps, rotary)
+
+    let k = s.keys.slice_mut(begin, end)
+    let v = s.values.slice_mut(begin, end)
+    project(s.normalized, layer.key, mut k, n, c.width, kv, false)?
+    project(s.normalized, layer.value, mut v, n, c.width, kv, false)?
+    prepare_heads(mut k, layer.key_bias, layer.key_norm, table, c.kv_heads, c.head_dim, n, c.eps, rotary)
+    if !layer.value_bias.is_empty() {
+        for t in 0..n {
+            for j in 0..kv { v[t*kv+j] += layer.value_bias[j] }
+        }
+    }
+    attend(c, s.query, s.keys.view_of()[base..end], s.values.view_of()[base..end],
+        mut s.scores, mut s.context, s.pos, n)
+    if c.hybrid.is_some() {
+        for i in 0..n*q {
+            let gate = s.gated_query[i + (i/c.head_dim+1)*c.head_dim]
+            s.context[i] *= sigmoid(gate)
+        }
+    }
+    project(s.context, layer.output, mut s.state, n, q, c.width, true)?
+}
+
+priv fn block(c: Config, layer: Layer, index: u64, mut s: Session, n: u64) needs { blas.Blas } fails { blas.Error } {
+    normalize(s.state, layer.attention_norm, mut s.normalized, n, c.eps)
+    match layer.mixer {
+        .Attention { weights } => { full_attention(c, weights, index, mut s, n)? }
+        .Delta { weights } => { delta_layer(c, weights, index, mut s, n)? }
+    }
+    normalize(s.state, layer.mlp_norm, mut s.normalized, n, c.eps)
+    project(s.normalized, layer.gate, mut s.gate, n, c.width, c.hidden, false)?
+    project(s.normalized, layer.up, mut s.up, n, c.width, c.hidden, false)?
+    swiglu(mut s.gate, s.up, n*c.hidden)
+    project(s.gate, layer.down, mut s.state, n, c.hidden, c.width, true)?
+}
+
+/// Run tokens through the model and leave the logits after the last one. Save
+/// copies of the recurrent state on the way. On the CPU, prompts and single
+/// tokens share one causal path, and only the final row of the final chunk
+/// needs a vocabulary projection. A failure forgets the conversation.
+priv fn forward(engine: Engine, mut s: Session, ids: [u64], saves: Vec<Save> = []) needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+    let model = engine.model
+    let c = model.config
+    if ids.is_empty() || ids.len() > s.capacity - s.pos {
+        fail Problem { message: "empty input or exhausted context" }
+    }
+    for id in ids {
+        if id >= c.vocab { fail Problem { message: "token $id is outside the vocabulary" } }
+    }
+    errdefer forget(mut s)
+    for save in saves { s.copies[save.place] = 0 }
+    for i in 0..ids.len() { s.history[s.pos+i] = ids[i] }
+    run_tokens(engine, mut s, ids, saves)?
+    for save in saves { s.copies[save.place] = save.at }
+}
+
+priv fn run_tokens(engine: Engine, mut s: Session, ids: [u64], saves: Vec<Save>) needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+    let model = engine.model
+    let c = model.config
+    if s.gpu is .Some(gpu) {
+        defer {
+            s.hold_until = .Some(std.perf.now_ns()+KEEP_NS)
+        }
+        let row: u64 = 0
+        s.best = .None
+        if gpu.qwen4 is .Some(q) {
+            let .Some(files) = engine.files else { fail Problem { message: "missing Qwen4 weight files" } }
+            row = q4_forward(gpu, q, c, files, mut s.history, s.pos, ids.len(), saves, mut s.ahead, mut s.experts, mut s.timing)?
+        } else if gpu.small is .Some(small) {
+            row = small_forward(gpu, small, c, mut s.lead, s.pos, ids, saves, s.greedy, mut s.timing)?
+        }
+        let token = gpu_token(gpu, c.vocab, row)?
+        if s.greedy { s.best = .Some(Best { token, row }) } else { gpu_row(gpu.logits, row, mut s.logits) }
+        s.pos += ids.len()
+        return
+    }
+    let start: u64 = 0
+    while start < ids.len() {
+        let part = parts_of(saves, s.pos, std.num.min(CHUNK, ids.len()-start))[0]
+        let n = part.count
+        for i in 0..n {
+            let offset = ids[start+i] * c.width
+            for j in 0..c.width { s.state[i*c.width+j] = model.embedding[offset+j] }
+        }
+        for i in 0..c.layers { block(c, model.layers[i], i, mut s, n)? }
+        s.pos += n
+        start += n
+        if part.place is .Some(k) { s.saved[k] = s.recurrent.clone() }
+        if start == ids.len() {
+            normalize(s.state.view_of()[(n-1)*c.width..n*c.width], model.norm, mut s.normalized, 1, c.eps)
+            let weights = if c.tied { model.embedding.view_of() } else { model.classifier.view_of() }
+            project(s.normalized, weights, mut s.logits, 1, c.width, c.vocab, false)?
+        }
+    }
+}
+
+/// Turn down the best token that the GPU picked, and get all scores.
+priv fn fetch_scores(mut s: Session) needs { Metal, std.Unsafe } {
+    let .Some(gpu) = s.gpu else { return }
+    let .Some(best) = s.best else { return }
+    gpu_row(gpu.logits, best.row, mut s.logits)
+    s.best = .None
+}

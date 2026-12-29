@@ -1,0 +1,237 @@
+namespace brunner
+
+priv struct Problem { priv message: str }
+
+priv struct Config {
+    priv width: u64
+    priv hidden: u64
+    priv layers: u64
+    priv heads: u64
+    priv kv_heads: u64
+    priv head_dim: u64
+    priv vocab: u64
+    priv limit: u64
+    priv eps: f32
+    priv theta: f32
+    priv tied: bool
+    priv qk_norm: bool
+    priv hybrid: Option<Hybrid> = .None
+    priv qwen4: bool = false
+}
+
+priv fn validate(c: Config) fails { Problem } {
+    if c.width == 0 || c.width > 16384 || c.hidden == 0 || c.hidden > 65536 ||
+        c.layers == 0 || c.layers > 128 || c.heads == 0 || c.heads > 256 ||
+        c.kv_heads == 0 || c.heads % c.kv_heads != 0 ||
+        c.head_dim < 2 || c.head_dim > 512 || c.head_dim % 2 != 0 ||
+        c.vocab < 256 || c.vocab > 512000 || c.limit == 0 ||
+        !std.f32.is_finite(c.theta) || c.theta < 1.0 ||
+        !std.f32.is_finite(c.eps) || c.eps <= 0.0 {
+        fail Problem { message: "invalid or unsupported model dimensions" }
+    }
+}
+
+priv fn parse_config(bytes: [u8]) -> Config fails { Problem, std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let nested = root.field("model_type")?.as_str()? == "qwen3_5"
+    let j = if nested { root.field("text_config")? } else { root }
+    let arch = j.field("model_type")?.as_str()?
+    let hybrid = arch == "qwen3_5_text"
+    if (nested && !hybrid) || (!hybrid && arch != "qwen2" && arch != "qwen3") {
+        fail Problem { message: "unsupported model_type '$arch' (expected dense Qwen2, Qwen3 or Qwen3.5)" }
+    }
+    if j.bool_or("use_sliding_window", false)? || j.str_or("hidden_act", "silu")? != "silu" ||
+        j.opt_field("quantization_config")?.is_some() || root.opt_field("quantization_config")?.is_some() {
+        fail Problem { message: "expected dense SiLU weights and full causal attention" }
+    }
+    if j.opt_field("rope_scaling")? is .Some(scaling) {
+        if !(scaling.kind()? is .Null) { fail Problem { message: "scaled RoPE is unsupported" } }
+    }
+    let width = j.field("hidden_size")?.as_u64()?
+    let heads = j.field("num_attention_heads")?.as_u64()?
+    if heads == 0 || (arch == "qwen2" && width % heads != 0) {
+        fail Problem { message: "invalid attention head count" }
+    }
+    let head_dim = j.u64_or("head_dim", width / heads)?
+    let layers = j.field("num_hidden_layers")?.as_u64()?
+    let rope = if hybrid { j.field("rope_parameters")? } else { j }
+    let config = Config {
+        width
+        hidden: j.field("intermediate_size")?.as_u64()?
+        layers
+        heads
+        kv_heads: j.field("num_key_value_heads")?.as_u64()?
+        head_dim
+        vocab: j.field("vocab_size")?.as_u64()?
+        limit: j.field("max_position_embeddings")?.as_u64()?
+        eps: j.field("rms_norm_eps")?.as_f64()?.to_f32()
+        theta: rope.field("rope_theta")?.as_f64()?.to_f32()
+        tied: j.bool_or("tie_word_embeddings", false)?
+        qk_norm: arch != "qwen2"
+        hybrid: if hybrid { .Some(hybrid_config(j, nested, head_dim, layers)?) } else { .None }
+    }
+    validate(config)?
+    config
+}
+
+priv fn load_config(dir: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError, Problem, std.json.Bad } {
+    if dir.ends_with(".gguf") { return gg_config(gg_open(dir)?)? }
+    let data = std.sys.Fs.read_regular_bounded(std.path.join(dir, "config.json"), 1048576)?
+    parse_config(data.view_of())?
+}
+
+@derive(Copy)
+priv enum Format { BF16, F16, F32, Q4, Q8, Q4K, Q5K, Q6K, IQ4XS }
+
+@derive(Copy)
+priv struct Tensor {
+    priv offset: u64
+    priv end: u64
+    priv format: Format
+    priv rows: u64
+    priv cols: u64  // zero means a rank-one vector
+    priv banks: u64 = 1
+}
+
+priv struct Index {
+    priv tensors: Map<str, Tensor>
+    priv elements: u64
+    priv next_token: u64 = 0
+}
+
+priv fn byte_range(j: std.json.Cursor) -> (u64, u64) fails { Problem, std.json.Bad } {
+    let cur = j
+    let .Some(first) = cur.next_elem()? else { fail Problem { message: "empty tensor descriptor" } }
+    let a = first.as_u64()?
+    if cur.next_elem()? is .Some(second) {
+        let b = second.as_u64()?
+        if cur.next_elem()?.is_some() {
+            fail Problem { message: "invalid tensor descriptor" }
+        }
+        return (a, b)
+    }
+    fail Problem { message: "missing tensor end offset" }
+}
+
+// A Qwen3.5 image tower shares the checkpoint with the language model.
+// Validate every byte range but materialize only language-model tensors.
+priv fn matrix_shape(j: std.json.Cursor, name: str, auxiliary: bool) -> (u64, u64) fails { std.json.Bad, Problem } {
+    let dims = j
+    let count: u64 = 0
+    let rows: u64 = 0
+    let cols: u64 = 1
+    while true {
+        let .Some(field) = dims.next_elem()? else { break }
+        let d = field.as_u64()?
+        if count >= 8 || d == 0 || d > 524288 || cols > 524288/d {
+            fail Problem { message: "invalid dimensions for $name" }
+        }
+        if count == 0 { rows = d } else {
+            if count == 1 && name.ends_with(".linear_attn.conv1d.weight") && d != 1 {
+                fail Problem { message: "expected depthwise convolution" }
+            }
+            cols *= d
+        }
+        count += 1
+    }
+    let conv = name.ends_with(".linear_attn.conv1d.weight")
+    if count == 0 || (!auxiliary && ((conv && count != 3) || (!conv && count > 2))) {
+        fail Problem { message: "bad rank for $name" }
+    }
+    (rows, if count == 1 { 0 } else { cols })
+}
+
+/// Validate all descriptors before allocating model buffers. Offsets in a
+/// safetensors file start at the end of the padded JSON header.
+priv fn index_weights(data: [u8], hybrid: bool = false) -> Index fails { Problem, std.json.Bad } {
+    if data.len() < 8 { fail Problem { message: "truncated safetensors file" } }
+    let size = std.bytes.load_u64_le(data, 0)
+    if size < 2 || size > 16777216 || size > data.len() - 8 {
+        fail Problem { message: "invalid safetensors header length" }
+    }
+    let base = 8 + size
+    let header = std.json.Cursor.new(data[8..base])
+    let tensors: Map<str, Tensor> = Map.new()
+    let spans: Vec<Tensor> = []
+    let elements: u64 = 0
+    while true {
+        let .Some(entry) = header.next_field()? else { break }
+        let name = entry.key_str()?
+        if name == "__metadata__" { continue }
+        if tensors.contains(name) || spans.len() >= 4096 {
+            fail Problem { message: "duplicate or excessive tensor entries at $name" }
+        }
+        let spec = entry.value
+        let dtype = spec.field("dtype")?.as_str()?
+        let format: Format = match dtype {
+            "BF16" => .BF16
+            "F16" => .F16
+            "F32" => .F32
+            _ => { fail Problem { message: "unsupported type $dtype in $name" } }
+        }
+        let auxiliary = hybrid && (name.starts_with("model.visual.") || name.starts_with("mtp."))
+        let shape = matrix_shape(spec.field("shape")?, name, auxiliary)?
+        let bounds = byte_range(spec.field("data_offsets")?)?
+        let stride: u64 = if format is .F32 { 4 } else { 2 }
+        if shape.0 == 0 || shape.0 > 524288 || shape.1 > 524288 ||
+            bounds.0 >= bounds.1 || bounds.1 > data.len() - base ||
+            bounds.1 - bounds.0 != stride * shape.0 * std.num.max(1, shape.1) {
+            fail Problem { message: "invalid shape or byte range for $name" }
+        }
+        if !auxiliary { elements += (bounds.1 - bounds.0) / stride }
+        let t = Tensor { offset: base + bounds.0, end: base + bounds.1, format, rows: shape.0, cols: shape.1 }
+        spans.push(t)
+        tensors.insert(move name, t)
+    }
+    spans.sort_by { a, b => a.offset.cmp(b.offset) }
+    let cursor = base
+    for t in spans {
+        if t.offset != cursor { fail Problem { message: "gap or overlap in model weights" } }
+        cursor = t.end
+    }
+    if cursor != data.len() || elements == 0 {
+        fail Problem { message: "unexpected payload size in model.safetensors" }
+    }
+    Index { tensors: move tensors, elements }
+}
+
+priv fn tensor(index: Index, name: str, rows: u64, cols: u64, banks: u64 = 1) -> Tensor fails { Problem } {
+    let .Some(t) = index.tensors.lookup(name) else {
+        fail Problem { message: "missing tensor $name" }
+    }
+    if t.rows != rows || t.cols != cols || t.banks != banks {
+        fail Problem { message: "wrong shape for $name (expected $banks × $rows × $cols)" }
+    }
+    t
+}
+
+priv fn decode_tensor(data: [u8], t: Tensor) -> Vec<f32> fails { Problem } {
+    if t.banks != 1 { fail Problem { message: "cannot expand an expert bank" } }
+    let raw = data[t.offset..t.end]
+    let n = t.rows * std.num.max(1, t.cols)
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    let dst = out.view_of_mut()
+    match t.format {
+        .IQ4XS => { unpack_iq4(raw, mut dst, true) }
+        .Q4 => { unpack_small(raw, mut dst, 4) }
+        .Q8 => { unpack_small(raw, mut dst, 8) }
+        .Q4K => { unpack_k(raw, mut dst, false) }
+        .Q5K => { unpack_k(raw, mut dst, true) }
+        .Q6K => { unpack_q6(raw, mut dst) }
+        .BF16 => {
+            for i in 0..n {
+                dst[i] = std.f32.from_bits(std.bytes.load_u16_le(raw, 2*i).to_u32() << 16)
+            }
+        }
+        .F16 => {
+            for i in 0..n { dst[i] = std.f16.from_bits(std.bytes.load_u16_le(raw, 2*i)).to_f32() }
+        }
+        .F32 => {
+            for i in 0..n { dst[i] = std.f32.from_bits(std.bytes.load_u32_le(raw, 4*i)) }
+        }
+    }
+    for x in dst {
+        if !std.f32.is_finite(x) { fail Problem { message: "non-finite weight" } }
+    }
+    move out
+}

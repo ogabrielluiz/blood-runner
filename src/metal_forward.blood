@@ -1,0 +1,78 @@
+namespace brunner
+
+// The GPU's matrix units need the Metal 4 language, from macOS 26 on.
+priv fn has_tiles(d: GpuObject) -> bool needs { Metal } { Metal.supports(d, 5002) }
+
+priv fn tile_language() -> GpuObject needs { Metal } fails { Problem } {
+    let .Some(class) = Metal.class(c"MTLCompileOptions") else { fail Problem { message: "Metal has no compiler" } }
+    let options = owned_gpu(Metal.create(class), "describe a shader library")?
+    Metal.language(options, 262144)
+    options
+}
+
+// A kernel for the matrix units, by the format of the weights.
+@derive(Copy)
+priv struct TileKernel {
+    priv kind: u32
+    priv kernel: GpuObject
+}
+
+priv fn tile_kernels(d: GpuObject, lib: GpuObject, kinds: Vec<u32>) -> Vec<TileKernel> needs { Metal, TextSystem } fails { Problem } {
+    let found: Vec<TileKernel> = []
+    for kind in kinds { found.push(TileKernel { kind, kernel: gpu_pipeline(d, lib, "tiles_$kind")? }) }
+    move found
+}
+
+priv fn tile_kernel(tiles: Vec<TileKernel>, w: GpuMatrix) -> Option<GpuObject> {
+    if w.cols%128 != 0 { return .None }
+    for item in tiles { if item.kind == w.kind { return .Some(item.kernel) } }
+    .None
+}
+
+// Tiles of 64 rows by 64 tokens. The input must have room for whole tiles.
+priv fn encode_tiles(e: GpuObject, kernel: GpuObject, w: GpuMatrix, input: GpuObject, out: GpuObject, batch: u64, to: u64,
+    mode: u32 = 0, bias: Option<GpuObject> = .None) needs { Metal } {
+    Metal.bind(e, w.data, w.offset, 0)
+    Metal.bind(e, input, 0, 1)
+    Metal.bind(e, out, to, 2)
+    Metal.bind(e, bias ?? input, 0, 3)
+    let args = Args { a: w.rows.to_u32(), b: w.cols.to_u32(), c: batch.to_u32(), d: mode }
+    dispatch(e, kernel, args, (w.rows+63)/64, (batch+63)/64, 128)
+}
+
+priv fn gpu_norm(e: GpuObject, g: GpuSession, c: Config, norm: GpuObject, batch: u64) needs { Metal } {
+    Metal.bind(e, g.state, 0, 0)
+    Metal.bind(e, norm, 0, 1)
+    Metal.bind(e, g.normalized, 0, 2)
+    dispatch(e, g.kernel.norm, Args { a: c.width.to_u32(), b: c.eps.to_bits() }, batch, 1, 32)
+}
+
+priv fn gpu_activate(e: GpuObject, g: GpuSession, count: u64) needs { Metal } {
+    Metal.bind(e, g.gate, 0, 0)
+    Metal.bind(e, g.up, 0, 1)
+    dispatch(e, g.kernel.activate, Args { a: count.to_u32() }, (count+127)/128, 1, 128)
+}
+
+// The words for a row of logits: its best entry, then that of each group of
+// 4,096. An entry has a value, a token and a mark for a logit that was not a
+// number.
+priv fn best_groups(entries: u64) -> u64 { (entries+4095)/4096 }
+priv fn best_words(entries: u64) -> u64 { 3*(1+best_groups(entries)) }
+
+// Find the best token of n rows of logits, from the given one on.
+priv fn gpu_best(e: GpuObject, g: GpuSession, logits: GpuObject, entries: u64, n: u64, row: u64 = 0) needs { Metal } {
+    let args = Args { a: entries.to_u32(), b: best_groups(entries).to_u32() }
+    Metal.bind(e, logits, row*entries*4, 0)
+    Metal.bind(e, g.best, row*best_words(entries)*4, 1)
+    dispatch(e, g.kernel.best_groups, args, best_groups(entries), n, 32)
+    gpu_then(e)
+    Metal.bind(e, g.best, row*best_words(entries)*4, 0)
+    dispatch(e, g.kernel.best_token, args, n, 1, 32)
+}
+
+priv fn gpu_token(g: GpuSession, entries: u64, row: u64) -> u64 needs { Metal, std.Unsafe } fails { Problem } {
+    let words: Vec<u32> = Vec.filled(3, 0)
+    let _ = Metal.peek(mut words, Metal.contents(g.best).byte_add(row*best_words(entries)*4), 12)
+    if words[2] != 0 { fail Problem { message: "non-finite model output" } }
+    words[1].to_u64()
+}

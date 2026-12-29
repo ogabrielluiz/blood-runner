@@ -1,0 +1,59 @@
+namespace brunner
+
+@derive(Copy)
+priv struct Hybrid {
+    priv interval: u64
+    priv rotary: u64
+    priv kernel: u64
+    priv key_heads: u64
+    priv value_heads: u64
+    priv dk: u64
+    priv dv: u64
+    priv nested: bool
+}
+
+priv fn delta_channels(h: Hybrid) -> u64 {
+    2*h.key_heads*h.dk + h.value_heads*h.dv
+}
+
+priv fn is_delta_layer(h: Hybrid, layer: u64) -> bool {
+    (layer+1) % h.interval != 0
+}
+
+priv fn hybrid_config(j: std.json.Cursor, nested: bool, head_dim: u64, layers: u64) -> Hybrid fails { std.json.Bad, Problem } {
+    let rope = j.field("rope_parameters")?
+    let fraction = rope.field("partial_rotary_factor")?.as_f64()?
+    if !(fraction > 0.0 && fraction <= 1.0) || head_dim > 512 ||
+        rope.str_or("rope_type", "default")? != "default" || j.bool_or("attention_bias", false)? ||
+        !j.bool_or("attn_output_gate", true)? {
+        fail Problem { message: "expected Qwen3.5 partial RoPE with gated attention" }
+    }
+    let h = Hybrid {
+        interval: j.field("full_attention_interval")?.as_u64()?
+        rotary: (fraction * head_dim.to_f64()).to_u64()
+        kernel: j.field("linear_conv_kernel_dim")?.as_u64()?
+        key_heads: j.field("linear_num_key_heads")?.as_u64()?
+        value_heads: j.field("linear_num_value_heads")?.as_u64()?
+        dk: j.field("linear_key_head_dim")?.as_u64()?
+        dv: j.field("linear_value_head_dim")?.as_u64()?
+        nested
+    }
+    if h.interval < 2 || h.interval > layers || layers > 128 || h.rotary < 2 || h.rotary % 2 != 0 ||
+        h.kernel == 0 || h.kernel > 16 || h.key_heads == 0 || h.key_heads > 128 ||
+        h.value_heads == 0 || h.value_heads > 128 || h.value_heads % h.key_heads != 0 ||
+        h.dk == 0 || h.dk > 512 || h.dv == 0 || h.dv > 512 || delta_channels(h) > 49152 {
+        fail Problem { message: "invalid Qwen3.5 linear attention dimensions" }
+    }
+    let types = j.field("layer_types")?
+    for i in 0..layers {
+        let expected = if is_delta_layer(h, i) { "linear_attention" } else { "full_attention" }
+        let .Some(kind) = types.next_elem()? else { fail Problem { message: "incomplete Qwen3.5 layer list" } }
+        if kind.as_str()? != expected { fail Problem { message: "unsupported attention schedule at layer $i" } }
+    }
+    if types.next_elem()?.is_some() { fail Problem { message: "excess Qwen3.5 layers" } }
+    h
+}
+
+priv fn rotary_width(c: Config) -> u64 {
+    if c.hybrid is .Some(h) { h.rotary } else { c.head_dim }
+}

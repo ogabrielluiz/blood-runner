@@ -1,0 +1,241 @@
+namespace brunner
+
+priv const QWEN4_EFFORT: str = "Reasoning effort is set to off."
+priv const DEFAULT_SYSTEM: str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+
+priv fn add_text(t: Tokenizer, mut ids: Vec<u64>, text: str) needs { TextSystem } fails { Problem } {
+    let extra = encode(t, text, false)?
+    for id in extra { ids.push(id) }
+}
+
+priv fn message(t: Tokenizer, mut ids: Vec<u64>, role: str, content: str) needs { TextSystem } fails { Problem } {
+    if t.qwen4 && role == "assistant" {
+        assistant_prefix(t, mut ids, true)?
+        add_text(t, mut ids, content.trim())?
+        ids.push(t.end_msg)
+        add_text(t, mut ids, "\n")?
+        return
+    }
+    ids.push(t.start_msg)
+    let body = if t.trim_chat { content.trim() } else { content }
+    add_text(t, mut ids, "$role\n$body")?
+    ids.push(t.end_msg)
+    add_text(t, mut ids, "\n")?
+}
+
+/// Only this function supplies role delimiters. A user typing a delimiter
+/// in ordinary chat cannot inject a control token.
+///
+/// Finished messages come first, in the form that the model's template gives
+/// to the past.
+priv fn user_prompt(t: Tokenizer, opts: Options, finished: Vec<u64>, text: str, qwen3: bool) -> Prompt needs { TextSystem } fails { Problem } {
+    if text.is_empty() { fail Problem { message: "prompt must not be empty" } }
+    if opts.raw { return Prompt { ids: encode(t, text, true)? } }
+    let ids = finished.clone()
+    if ids.is_empty() { system_prefix(t, mut ids, opts, qwen3)? }
+    let user = ids.len()
+    message(t, mut ids, "user", text)?
+    let reply = ids.len()
+    assistant_prefix(t, mut ids, qwen3)?
+    Prompt { ids: move ids, marks: prompt_marks(0, user, reply), reply }
+}
+
+priv fn system_prefix(t: Tokenizer, mut ids: Vec<u64>, opts: Options, qwen3: bool) needs { TextSystem } fails { Problem } {
+    if t.qwen4 { message(t, mut ids, "system", QWEN4_EFFORT)? }
+    if opts.system is .Some(system) {
+        if !system.is_empty() { message(t, mut ids, "system", system)? }
+    } else if !qwen3 { message(t, mut ids, "system", DEFAULT_SYSTEM)? }
+}
+
+priv fn assistant_prefix(t: Tokenizer, mut ids: Vec<u64>, qwen3: bool) needs { TextSystem } fails { Problem } {
+    ids.push(t.start_msg)
+    add_text(t, mut ids, "assistant\n")?
+    if qwen3 {
+        let prefix = encode(t, if t.qwen4 { "<think></think>" } else { "<think>\n\n</think>\n\n" }, true)?
+        for id in prefix { ids.push(id) }
+    }
+}
+
+priv fn is_greedy(opts: Options) -> bool { opts.temperature == 0.0 || opts.top_k == 1 }
+
+// The best tokens that fit, at most k of them, from the best one down.
+priv fn best_tokens(logits: [f32], k: u64, fits: u64 -> bool) -> Vec<u64> fails { Problem } {
+    let found: Vec<u64> = []
+    for i in 0..logits.len() {
+        let x = logits[i]
+        if !std.f32.is_finite(x) { fail Problem { message: "non-finite model output" } }
+        if (found.len() == k && x <= logits[found[k-1]]) || !fits(i) { continue }
+        if found.len() == k { found.truncate(k-1) }
+        let j = found.len()
+        found.push(i)
+        while j > 0 && x > logits[found[j-1]] {
+            found[j] = found[j-1]
+            j -= 1
+        }
+        found[j] = i
+    }
+    move found
+}
+
+// The best token that fits, or one drawn from the best ones. Whether a token
+// fits takes longer to find out than its rank, so look at the best ones first.
+priv fn sample(logits: [f32], opts: Options, mut rng: std.rand.Rng, fits: u64 -> bool) -> u64 fails { Problem } {
+    let k = if is_greedy(opts) { 1 } else { opts.top_k }
+    let tokens = best_tokens(logits, k, { _ => true })?
+    tokens.retain(fits)
+    if tokens.is_empty() { tokens = best_tokens(logits, k, fits)? }
+    if tokens.is_empty() { fail Problem { message: "the reply cannot go on, because no token fits the schema here" } }
+    if tokens.len() == 1 { return tokens[0] }
+    let weights: Vec<f32> = []
+    for token in tokens { weights.push((logits[token] - logits[tokens[0]]) / opts.temperature) }
+    softmax(mut weights, tokens.len())
+    let draw = rng.unit_f32()
+    for i in 0..tokens.len() {
+        if draw < weights[i] { return tokens[i] }
+        draw -= weights[i]
+    }
+    tokens[tokens.len()-1]
+}
+
+priv fn is_end(t: Tokenizer, id: u64) -> bool { id == t.end_msg || id == t.end_text }
+
+priv fn token_fits(t: Tokenizer, schema: Option<Schema>, mut g: Guide, id: u64) -> bool {
+    let .Some(s) = schema else { return true }
+    if is_end(t, id) { guide_done(g) } else { guide_fits(s, mut g, t.pieces[id]) && !t.special.contains(id) }
+}
+
+priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, mut rng: std.rand.Rng, mut g: Guide) -> u64
+    needs { Metal, std.Unsafe } fails { Problem } {
+    if state.best is .Some(best) {
+        if token_fits(t, opts.schema, mut g, best.token) { return best.token }
+        fetch_scores(mut state)
+    }
+    sample(state.logits, opts, mut rng, { id => token_fits(t, opts.schema, mut g, id) })?
+}
+
+@derive(std.Json)
+priv struct Completion {
+    priv text: str
+    priv input_ids: Vec<u64>
+    priv output_ids: Vec<u64>
+    priv stop_id: Option<u64>
+    priv finish_reason: str
+    priv cached_tokens: u64
+    priv load_ms: f64
+    priv ttft_ms: f64
+    priv decode_tps: f64
+}
+
+// The command line's conversation. The session remembers on its own which
+// tokens it has read.
+priv struct Conversation {
+    priv state: Session
+    priv rng: std.rand.Rng
+    priv finished: Vec<u64> = []
+}
+
+priv fn restart(mut chat: Conversation, opts: Options) {
+    forget(mut chat.state)
+    chat.finished.clear()
+    chat.rng = std.rand.seeded(opts.seed)
+}
+
+priv fn turn(engine: Engine, t: Tokenizer, opts: Options, mut chat: Conversation, text: str, load_ms: f64) needs { std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.sys.IoError } {
+    let started = std.perf.now_ns()
+    let prompt = user_prompt(t, opts, chat.finished, text, engine.model.config.qk_norm)?
+    let reply = generate(engine, t, opts, mut chat.state, mut chat.rng, prompt, started, load_ms, { part =>
+        if !opts.json { std.sys.Stdio.write_out(part)? }
+    })?
+    if opts.chat {
+        chat.finished = prompt.ids.slice(0, prompt.reply)
+        message(t, mut chat.finished, "assistant", reply.text)?
+    }
+    if opts.json { std.sys.Stdio.write_out(std.json.encode(reply))? }
+    std.sys.Stdio.write_out("\n")?
+    if opts.stats { print_stats(reply, chat.state) }
+}
+
+priv fn sampled_count(reply: Completion) -> u64 {
+    reply.output_ids.len() + if reply.stop_id.is_some() { 1 } else { 0 }
+}
+
+priv fn print_stats(reply: Completion, state: Session) needs { std.sys.Stdio } {
+    gpu_stats("Prefill", state.prefill)
+    gpu_stats("Decode", state.timing)
+    let speed = (reply.decode_tps*10.0).round()/10.0
+    std.sys.Stdio.eprintln("${reply.input_ids.len()} input, ${reply.cached_tokens} cached, ${sampled_count(reply)} sampled • ${reply.ttft_ms.to_u64()} ms first token • $speed tok/s • ${reply.finish_reason}")
+}
+
+// Every token hands its text to emit, which can be empty.
+priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session, mut rng: std.rand.Rng,
+    prompt: Prompt, started: u64, load_ms: f64, emit: str -> () fails E
+) -> Completion needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, E } {
+    state.timing = GpuTiming {}
+    state.greedy = is_greedy(opts)
+    if prompt.ids.len() >= state.capacity {
+        fail Problem { message: "the prompt does not fit the context of ${state.capacity} tokens. Shorten it or raise --ctx. In a chat, /reset makes room" }
+    }
+    let budget = std.num.min(opts.limit, state.capacity - prompt.ids.len())
+    // The last token of the reply does not run.
+    state.lead.until = prompt.ids.len()+budget-1
+    let cached = read_prompt(engine, mut state, prompt)?
+    state.prefill = state.timing
+    state.timing = GpuTiming {}
+    let output: Vec<u64> = []
+    let bytes = std.bytes.Bytes.new()
+    let stop_id: Option<u64> = .None
+    let first: u64 = 0
+    let last: u64 = 0
+    let emitted: u64 = 0
+    let step: Vec<u64> = [0]
+    let g = guide()
+    let whole = false
+    for i in 0..budget {
+        let id = next_token(t, opts, mut state, mut rng, mut g) catch {
+            // After scores that are no numbers, nothing in the state is sound.
+            Problem { message } => { forget(mut state); fail Problem { message } }
+        }
+        last = std.perf.now_ns()
+        if i == 0 { first = last }
+        if is_end(t, id) {
+            stop_id = .Some(id)
+            break
+        }
+        if t.pieces[id].is_empty() { fail Problem { message: "generated unmapped token $id" } }
+        if opts.schema is .Some(schema) {
+            guide_take(schema, mut g, t.pieces[id])?
+            whole = guide_closed(g)
+        }
+        output.push(id)
+        bytes.push_bytes(t.pieces[id])
+        // A UTF-8 scalar can span several BPE tokens.
+        let tail = bytes.view_of()[emitted..bytes.len()]
+        let part = if std.bytes.is_valid_utf8(tail) { std.text.from_utf8_lossy(tail) } else { "" }
+        emitted += part.len()
+        emit(part)?
+        if whole { break }
+        if i+1 < budget {
+            step[0] = id
+            forward(engine, mut state, step)?
+        }
+    }
+    let stopped = stop_id.is_some()
+    let finish = if stopped || whole { "stop" } else if budget < opts.limit { "context" } else { "length" }
+    let count = output.len() + if stopped { 1 } else { 0 }
+    let elapsed = last - first
+    let ttft_ms = (first-started).to_f64() / 1000000.0
+    let tps: f64 = if elapsed == 0 || count < 2 { 0.0 } else { (count-1).to_f64() * 1000000000.0 / elapsed.to_f64() }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    if emitted < bytes.len() { emit(std.text.from_utf8_lossy(bytes.view_of()[emitted..bytes.len()]))? }
+    Completion {
+        text: move text
+        input_ids: prompt.ids.slice(cached, prompt.ids.len())
+        output_ids: move output
+        stop_id
+        finish_reason: move finish
+        cached_tokens: cached
+        load_ms
+        ttft_ms
+        decode_tps: tps
+    }
+}

@@ -1,0 +1,107 @@
+namespace brunner
+
+test "generation flags enforce bounds, exclusive modes and literal arguments" {
+    let batch = parse_options(["--batch", "--raw"])?
+    assert batch.batch && batch.json && !batch.chat
+    assert (try parse_options(["--batch", "--chat"])).is_err()
+    assert (try parse_options(["--batch", "hello"])).is_err()
+    let opts = parse_options(["--ctx", "1024", "-n", "3", "--", "--prompt"])?
+    assert opts.capacity == 1024 && opts.limit == 3 && opts.prompt == "--prompt"
+    assert (try parse_options(["--serve", "65536"])).is_err()
+    assert (try parse_options(["--serve", "0", "--stdin"])).is_err()
+    assert (try parse_options(["--chat", "--raw"])).is_err()
+    assert (try parse_options(["--top-k", "0", "hello"])).is_err()
+    assert (try parse_options(["-n", "0", "hello"])).is_err()
+    assert (try parse_options(["--seed", "-1", "hello"])).is_err()
+    assert (try parse_options(["--temperature", "NaN", "hello"])).is_err()
+}
+
+test "a reply can take the rest of the context where it has to be whole" {
+    assert parse_options(["hello"])?.limit == 128
+    assert parse_options(["--ctx", "1024", "--schema", "a.json", "hello"])?.limit == 1024
+    assert parse_options(["--serve", "0", "--ctx", "512"])?.limit == 512
+    assert parse_options(["--serve", "0", "-n", "9"])?.limit == 9
+    let named = parse_options(["--serve", "0", "--alias", "a,default_model"])?
+    assert named.names == ["a", "default_model"]
+    assert (try parse_options(["--serve", "0", "--alias", "a,"])).is_err()
+    assert (try parse_options(["--alias", "a", "hello"])).is_err()
+    assert (try parse_options(["--serve", "0", "--schema", "a.json"])).is_err()
+    assert (try parse_options(["--schema", "a.json", "--inspect"])).is_err()
+}
+
+test "sampling stays in the top k and reproduces a fixed seed" {
+    let opts = Options { temperature: 0.8, top_k: 2 }
+    let a = std.rand.seeded(13)
+    let b = std.rand.seeded(13)
+    let scores: Vec<f32> = [0.1, 0.9, 0.8, 0.2]
+    for _ in 0..80 {
+        let id = sample(scores, opts, mut a, { _ => true })?
+        assert id == 1 || id == 2
+        assert id == sample(scores, opts, mut b, { _ => true })?
+    }
+    assert sample(scores, Options {}, mut a, { _ => true })? == 1
+    assert sample([1.0, 1.0, 0.5], Options {}, mut a, { _ => true })? == 0
+    assert (try sample([0.0, std.f32.from_bits(0x7fc00000)], Options {}, mut a, { _ => true })).is_err()
+}
+
+test "sampling only sees the tokens that fit" {
+    let rng = std.rand.seeded(13)
+    let scores: Vec<f32> = [0.1, 0.9, 0.8, 0.2]
+    assert sample(scores, Options {}, mut rng, { id => id != 1 })? == 2
+    // The first and the last token fit. They are drawn from the best k, and only
+    // if none of those fits, from the best that do.
+    let expected: Vec<(u64, bool, bool)> = [(4, true, true), (3, false, true), (2, true, true)]
+    for item in expected {
+        let opts = Options { temperature: 5.0, top_k: item.0 }
+        let drawn: Vec<u64> = [0, 0, 0, 0]
+        for _ in 0..200 { drawn[sample(scores, opts, mut rng, { id => id == 0 || id == 3 })?] += 1 }
+        assert drawn[0]+drawn[3] == 200 && (drawn[0] > 50) == item.1 && (drawn[3] > 50) == item.2
+    }
+    assert (try sample(scores, Options {}, mut rng, { _ => false })).is_err()
+}
+
+test "invalid architectures and KV allocations fail before allocation" {
+    let c = tiny_config()
+    assert (try session(c, 33)).is_err()
+    c.kv_heads = 3
+    assert (try validate(c)).is_err()
+    c.heads = 64
+    c.kv_heads = 64
+    c.head_dim = 128
+    c.layers = 64
+    c.limit = 32768
+    assert (try session(c, 32768)).is_err()
+    let bad_arch: Option<Config> = try parse_config(r#"{"model_type":"unknown"}"#)
+    assert !bad_arch.is_some()
+    let bad_attention: Option<Config> = try parse_config(r#"{"model_type":"qwen2","use_sliding_window":true}"#)
+    assert !bad_attention.is_some()
+}
+
+test "safetensors rejects corrupt byte ranges, duplicate names and missing dimensions" {
+    let headers: Vec<str> = [
+        r#"{"x":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#
+        r#"{"x":{"dtype":"F16","shape":[1],"data_offsets":[2,4]}}"#
+        r#"{"x":{"dtype":"F32","shape":[],"data_offsets":[0,4]}}"#
+        r#"{"x":{"dtype":"F16","shape":[1],"data_offsets":[0,2]},"x":{"dtype":"F16","shape":[1],"data_offsets":[2,4]}}"#
+        r#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"y":{"dtype":"F16","shape":[1],"data_offsets":[2,4]}}"#
+    ]
+    for header in headers {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u64_le(header.len())
+        bytes.push_str(header)
+        bytes.push_u32_le(0)
+        let bad_weights: Option<Index> = try index_weights(bytes)
+        assert !bad_weights.is_some()
+    }
+    let short_file: Option<Index> = try index_weights("short")
+    assert !short_file.is_some()
+    assert (try gg_header("GGUF", 4)).is_err()
+}
+
+test "float weights decode little endian values and reject infinities" {
+    let half = Tensor { offset: 0, end: 4, format: .F16, rows: 2, cols: 0 }
+    let f32spec = Tensor { offset: 0, end: 4, format: .F32, rows: 1, cols: 0 }
+    assert decode_tensor([0, 60, 0, 192], half)? == [1.0, -2.0]
+    assert decode_tensor([0, 0, 128, 63], f32spec)? == [1.0]
+    assert (try decode_tensor([0, 0, 128, 127], f32spec)).is_err()
+}

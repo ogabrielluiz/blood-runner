@@ -1,0 +1,10 @@
+/blood-runner
+/models/
+/.tools/
+/.build/
+/.blood/
+*.gguf
+*.safetensors
+__pycache__/
+.ruff_cache/
+.DS_Store

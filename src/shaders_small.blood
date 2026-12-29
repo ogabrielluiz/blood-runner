@@ -1,0 +1,379 @@
+namespace brunner
+
+// Kernels for the small models, compiled for the sizes of the model at hand
+// (see small_library). Each lane multiplies 32 weights of a row at a time, and
+// neighboring rows share the inputs that it has read. A format says which
+// inputs those weights belong to.
+priv const SMALL_SHADERS: str = """
+struct Inputs { float4 x[8]; float4 sum; };
+
+// The GPU turns bytes into fractions of 255 while it loads them.
+inline float4 fractions(uint q) { return unpack_unorm4x8_to_float(q); }
+
+// Q4_K and Q5_K: 16 weights from each of the two groups that share their bytes.
+template <bool FIVE> struct KRow {
+    static constexpr constant uint weights = 256, bytes = FIVE ? 176 : 144;
+    static inline uint at(uint part, uint j) { return part/8*64 + part%8/2*16 + part%2*4 + j/4*8 + j%4; }
+    static inline float4 sums(thread const Inputs &in) {
+        return float4(dot(in.x[0]+in.x[1]+in.x[2]+in.x[3], 1.0f), dot(in.x[4]+in.x[5]+in.x[6]+in.x[7], 1.0f), 0, 0);
+    }
+    static inline float add(Packed row, uint part, thread const Inputs &in) {
+        Packed p = row+part/8*bytes;
+        Halves q = k_halves<FIVE>(p, part%8/2, part%2);
+        float a = 0, b = 0;
+        UNROLL for (uint j = 0; j < 4; ++j) {
+            a += dot(fractions(q.low[j]), in.x[j]);
+            b += dot(fractions(q.high[j]), in.x[4+j]);
+        }
+        return dot(k_scales(p, part%8/2), float4(255.0f*a, 255.0f*b, -in.sum.xy));
+    }
+};
+// Q6_K: eight weights from each of four planes.
+struct Q6Row {
+    static constexpr constant uint weights = 256, bytes = 210;
+    static inline uint at(uint part, uint j) { return part/8*64 + part%8/4*32 + part%4/2*4 + part%2*2 + j/2*8 + j%2; }
+    static inline float4 sums(thread const Inputs &in) {
+        return 32.0f/255.0f*float4(dot(in.x[0]+in.x[1], 1.0f), dot(in.x[2]+in.x[3], 1.0f), dot(in.x[4]+in.x[5], 1.0f), dot(in.x[6]+in.x[7], 1.0f));
+    }
+    static inline float add(Packed row, uint part, thread const Inputs &in) {
+        Packed p = row+part/8*bytes;
+        Planes q = q6k_planes(p, part%8/2, part%2);
+        float4 sum = -in.sum;
+        UNROLL for (uint j = 0; j < 2; ++j)
+            sum += float4(dot(fractions(q.q[0][j]), in.x[j]), dot(fractions(q.q[1][j]), in.x[2+j]),
+                          dot(fractions(q.q[2][j]), in.x[4+j]), dot(fractions(q.q[3][j]), in.x[6+j]));
+        return 255.0f*dot(q6k_scales(p, part%8/2), sum);
+    }
+};
+// The other formats keep 32 neighbors together.
+#define NEIGHBORS \\
+    static inline uint at(uint part, uint j) { return part*8+j; } \\
+    static inline float4 sums(thread const Inputs &in) { return 0; }
+struct Q8Row {
+    NEIGHBORS
+    static constexpr constant uint weights = 32, bytes = 34;
+    static inline float add(Packed row, uint part, thread const Inputs &in) {
+        Packed p = row+part*34;
+        float sum = 0;
+        UNROLL for (uint i = 0; i < 4; ++i) {
+            uint2 q = packed_words(p+2+8*i);
+            sum += dot(signed_bytes(q.x), in.x[2*i]) + dot(signed_bytes(q.y), in.x[2*i+1]);
+        }
+        return sum*fp16_at(p);
+    }
+};
+struct Q4Row {
+    NEIGHBORS
+    static constexpr constant uint weights = 32, bytes = 18;
+    static inline float add(Packed row, uint part, thread const Inputs &in) {
+        Packed p = row+part*18;
+        uint4 q = uint4(packed_words(p+2), packed_words(p+10));
+        float sum = 0;
+        UNROLL for (uint i = 0; i < 4; ++i)
+            sum += dot(plain_bytes(q[i] & 0x0F0F0F0F)-8.0f, in.x[i]) + dot(plain_bytes((q[i] >> 4) & 0x0F0F0F0F)-8.0f, in.x[4+i]);
+        return sum*fp16_at(p);
+    }
+};
+template <typename T> struct FloatRow {
+    NEIGHBORS
+    static constexpr constant uint weights = 4, bytes = sizeof(T);
+    static inline float add(Packed row, uint part, thread const Inputs &in) {
+        device const T *p = reinterpret_cast<device const T *>(row)+part*8;
+        float sum = 0;
+        UNROLL for (uint j = 0; j < 8; ++j) sum += dot(plain_floats(p[j]), in.x[j]);
+        return sum;
+    }
+};
+typedef FloatRow<float4> Row0;
+typedef FloatRow<half4> Row1;
+typedef Q4Row Row2;
+typedef Q8Row Row8;
+typedef KRow<false> Row12;
+typedef KRow<true> Row13;
+typedef Q6Row Row14;
+typedef FloatRow<ushort4> Row30;
+
+// Read the inputs of a lane. With NORM they still need their RMS norm: a gain
+// for each channel now, and one for the whole row that comes after the sums.
+template <class F, bool NORM>
+inline Inputs take(device const float4 *x, device const float4 *scale, uint part, thread float &square) {
+    Inputs in;
+    UNROLL for (uint j = 0; j < 8; ++j) {
+        const uint at = F::at(part, j);
+        in.x[j] = x[at];
+        if (NORM) { square += dot(in.x[j], in.x[j]); in.x[j] *= scale[at]; }
+    }
+    in.sum = F::sums(in);
+    return in;
+}
+inline float norm_gain(float square) { return rsqrt(simd_sum(square)/float(WIDTH) + EPS); }
+
+#define SIMD_GROUPS uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \\
+    uint teams [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+
+// The product with a matrix for each token, two rows per SIMD group.
+constexpr constant uint ADD = 1, BIAS = 2, HALF = 4;
+template <class F, uint COLS, bool NORM>
+kernel void rows(Packed w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+                 device const float4 *scale [[buffer(3)]], device const float *bias [[buffer(4)]], constant uint *p [[buffer(5)]], SIMD_GROUPS) {
+    const uint count = p[0], mode = p[1], first = (group.x*teams+sg)*2, stride = COLS/F::weights*F::bytes;
+    if (first >= count) return;
+    float sum[2] = {0, 0}, square = 0;
+    x += group.y*(COLS/4);
+    for (uint part = lane; part < COLS/32; part += 32) {
+        const Inputs in = take<F, NORM>(x, scale, part, square);
+        UNROLL for (uint r = 0; r < 2; ++r) sum[r] += F::add(w+min(first+r, count-1)*stride, part, in);
+    }
+    const float gain = NORM ? norm_gain(square) : 1.0f;
+    UNROLL for (uint r = 0; r < 2; ++r) {
+        const uint row = first+r, at = group.y*count+row;
+        float v = simd_sum(sum[r])*gain;
+        if (lane > 0 || row >= count) continue;
+        if (mode & BIAS) v += bias[row];
+        if (mode & ADD) v += out[at];
+        if (mode & HALF) reinterpret_cast<device half *>(out)[at] = half(v);
+        else out[at] = v;
+    }
+}
+
+#define ROWS(KIND, COLS, NORM) template [[host_name("rows_" #KIND "_" #COLS "_" #NORM)]] kernel void rows<Row##KIND, COLS, NORM>(Packed, \\
+    device const float4 *, device float *, device const float4 *, device const float *, constant uint *, uint2, uint, uint, uint);
+
+// Both products of the gated input, three rows per SIMD group.
+template <class F, class G>
+kernel void gated(Packed gate [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+                  device const float4 *scale [[buffer(3)]], Packed up [[buffer(4)]], SIMD_GROUPS) {
+    const uint first = (group.x*teams+sg)*3;
+    if (first >= HIDDEN) return;
+    float g[3] = {0, 0, 0}, u[3] = {0, 0, 0}, square = 0, again = 0;
+    x += group.y*(WIDTH/4);
+    for (uint part = lane; part < WIDTH/32; part += 32) {
+        const Inputs in = take<F, true>(x, scale, part, square);
+        const Inputs other = is_same_v<F, G> ? in : take<G, true>(x, scale, part, again);
+        UNROLL for (uint r = 0; r < 3; ++r) {
+            const uint row = min(first+r, HIDDEN-1);
+            g[r] += F::add(gate+row*(WIDTH/F::weights*F::bytes), part, in);
+            u[r] += G::add(up+row*(WIDTH/G::weights*G::bytes), part, other);
+        }
+    }
+    const float gain = norm_gain(square);
+    UNROLL for (uint r = 0; r < 3; ++r) {
+        const float a = simd_sum(g[r])*gain, b = simd_sum(u[r])*gain;
+        if (lane == 0 && first+r < HIDDEN) out[group.y*HIDDEN+first+r] = a*q4_sigmoid(a)*b;
+    }
+}
+
+#define GATES(GATE, UP) template [[host_name("gated_" #GATE "_" #UP)]] kernel void gated<Row##GATE, Row##UP>(Packed, \\
+    device const float4 *, device float *, device const float4 *, Packed, uint2, uint, uint, uint);
+
+// The channels of a head. Each lane holds C vectors of W.
+constexpr constant uint W = DIM < 128 ? DIM/32 : 4, C = DIM/32/W;
+typedef vec<float, W> V;
+typedef vec<half, W> H;
+struct Head { V x[C]; };
+template <typename T> inline Head head_at(device const T *p, uint lane) {
+    Head h;
+    UNROLL for (uint c = 0; c < C; ++c) h.x[c] = V(p[c*32+lane]);
+    return h;
+}
+
+// Normalize a head if the model does, and rotate it by its position. The first
+// half of the TURN channels rotates against the second.
+inline Head turned(Head h, device const V *scale, device const V *angles, uint lane) {
+    if (HEAD_NORM) {
+        float square = 0;
+        UNROLL for (uint c = 0; c < C; ++c) square += dot(h.x[c], h.x[c]);
+        const float gain = rsqrt(simd_sum(square)/float(DIM) + EPS);
+        UNROLL for (uint c = 0; c < C; ++c) h.x[c] *= gain*scale[c*32+lane];
+    }
+    constexpr uint half_ = TURN/2/W;
+    const V other = simd_shuffle(h.x[0], ushort(lane^half_));
+    if (lane < 2*half_) {
+        const uint at = lane%half_;
+        h.x[0] = h.x[0]*angles[at] + (lane < half_ ? -other : other)*angles[half_+at];
+    }
+    return h;
+}
+
+kernel void turn_keys(device const V *raw [[buffer(0)]], device H *keys [[buffer(1)]], device const V *scale [[buffer(2)]],
+                      device const V *angles [[buffer(3)]], SIMD_GROUPS) {
+    const uint at = (group.y*KEY_HEADS+group.x)*C*32;
+    const Head k = turned(head_at(raw+at, lane), scale, angles+group.y*(TURN/W), lane);
+    UNROLL for (uint c = 0; c < C; ++c) keys[at+c*32+lane] = H(k.x[c]);
+}
+
+// Queries for prompt_attend, where heads with the same keys lie together.
+kernel void turn_queries(device const V *raw [[buffer(0)]], device V *out [[buffer(1)]], device const V *scale [[buffer(2)]],
+                         device const V *angles [[buffer(3)]], constant uint *p [[buffer(5)]], SIMD_GROUPS) {
+    constexpr uint same = HEADS/KEY_HEADS;
+    raw += (group.y*HEADS+group.x)*C*32*(GATED ? 2 : 1);
+    out += ((group.x/same*p[0]+group.y)*same+group.x%same)*C*32+lane;
+    const Head q = turned(head_at(raw, lane), scale, angles+group.y*(TURN/W), lane);
+    UNROLL for (uint c = 0; c < C; ++c) out[c*32] = q.x[c];
+}
+
+// What some of the keys contribute to a head: the weighted sum of their values,
+// then the highest score and the total of the weights relative to it.
+constexpr constant uint PART = C*32+1;
+template <typename P> inline void keep(P part, thread const Head &sum, float peak, float total, uint lane) {
+    UNROLL for (uint c = 0; c < C; ++c) part[c*32+lane] = sum.x[c];
+    if (lane == 0) part[C*32].xy = float2(peak, total);
+}
+template <typename P> inline Head gather(P parts, uint count, uint stride, uint lane, thread float &peak, thread float &total) {
+    peak = -1e30f;
+    total = 0;
+    for (uint i = 0; i < count; ++i) peak = max(peak, parts[i*stride+C*32].x);
+    Head sum;
+    UNROLL for (uint c = 0; c < C; ++c) sum.x[c] = 0;
+    for (uint i = 0; i < count; ++i) {
+        const float weight = exp(parts[i*stride+C*32].x-peak);
+        total += weight*parts[i*stride+C*32].y;
+        UNROLL for (uint c = 0; c < C; ++c) sum.x[c] += weight*parts[i*stride+c*32+lane];
+    }
+    return sum;
+}
+
+// Attention for a token and SHARED heads that have the same keys. p[2] groups
+// share those keys, and their SIMD groups take turns with four at a time. The
+// softmax runs along: whenever a larger score appears, what came before
+// shrinks. While the key of the last token is still on its way to the cache,
+// this turns it itself.
+kernel void attend(device const V *queries [[buffer(0)]], device const H *keys [[buffer(1)]], device const H *values [[buffer(2)]],
+                   device V *shares [[buffer(3)]], device const V *angles [[buffer(4)]], constant uint *p [[buffer(5)]],
+                   device const V *query_scale [[buffer(6)]], device const V *key_scale [[buffer(7)]],
+                   device const V *raw [[buffer(8)]], SIMD_GROUPS) {
+    threadgroup V parts[TEAMS*SHARED*PART];
+    const uint split = p[2], share = group.y%split, token = group.y/split, units = split*teams, unit = share*teams+sg;
+    const uint first = token*HEADS+group.x*SHARED, key_head = group.x*SHARED/(HEADS/KEY_HEADS), seen = p[0]+token+1;
+    const bool on_its_way = p[1] && (seen-1)/4%units == unit;
+    angles += token*(TURN/W);
+    Head q[SHARED], sum[SHARED], last;
+    float peak[SHARED], total[SHARED];
+    UNROLL for (uint h = 0; h < SHARED; ++h) {
+        q[h] = turned(head_at(queries+(first+h)*C*32*(GATED ? 2 : 1), lane), query_scale, angles, lane);
+        UNROLL for (uint c = 0; c < C; ++c) { q[h].x[c] *= rsqrt(float(DIM)); sum[h].x[c] = 0; }
+        peak[h] = -1e30f;
+        total[h] = 0;
+    }
+    if (on_its_way) last = turned(head_at(raw+key_head*C*32, lane), key_scale, angles, lane);
+    keys += key_head*C*32;
+    values += key_head*C*32;
+    for (uint i = unit*4; i < seen; i += units*4) {
+        const uint n = min(4u, seen-i);
+        float4 s[SHARED];
+        UNROLL for (uint h = 0; h < SHARED; ++h) s[h] = 0;
+        UNROLL for (uint k = 0; k < 4; ++k) if (k < n) {
+            Head key = head_at(keys+(i+k)*KEY_HEADS*C*32, lane);
+            if (on_its_way && i+k+1 == seen) UNROLL for (uint c = 0; c < C; ++c) key.x[c] = V(H(last.x[c]));
+            UNROLL for (uint h = 0; h < SHARED; ++h) UNROLL for (uint c = 0; c < C; ++c) s[h][k] += dot(q[h].x[c], key.x[c]);
+        }
+        UNROLL for (uint h = 0; h < SHARED; ++h) {
+            s[h] = select(simd_sum(s[h]), float4(-1e30f), uint4(0, 1, 2, 3) >= n);
+            const float high = max(peak[h], max(max(s[h].x, s[h].y), max(s[h].z, s[h].w))), fade = exp(peak[h]-high);
+            s[h] = exp(s[h]-high);
+            total[h] = total[h]*fade + dot(s[h], 1.0f);
+            UNROLL for (uint c = 0; c < C; ++c) sum[h].x[c] *= fade;
+            peak[h] = high;
+        }
+        UNROLL for (uint k = 0; k < 4; ++k) if (k < n) {
+            const Head value = head_at(values+(i+k)*KEY_HEADS*C*32, lane);
+            UNROLL for (uint h = 0; h < SHARED; ++h) UNROLL for (uint c = 0; c < C; ++c) sum[h].x[c] += s[h][k]*value.x[c];
+        }
+    }
+    UNROLL for (uint h = 0; h < SHARED; ++h) keep(parts+(sg*SHARED+h)*PART, sum[h], peak[h], total[h], lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint h = sg; h < SHARED; h += teams) {
+        const Head all = gather(parts+h*PART, teams, SHARED*PART, lane, peak[0], total[0]);
+        keep(shares+((first+h)*split+share)*PART, all, peak[0], total[0], lane);
+    }
+}
+kernel void join(device const V *shares [[buffer(0)]], device const V *queries [[buffer(1)]], device V *out [[buffer(2)]],
+                 constant uint *p [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint head = group.y*HEADS+group.x;
+    float peak, total;
+    const Head all = gather(shares+head*p[0]*PART, p[0], PART, lane, peak, total);
+    UNROLL for (uint c = 0; c < C; ++c) {
+        V v = all.x[c]/total;
+        if (GATED) v /= 1.0f+exp(-queries[(head*2+1)*C*32+c*32+lane]);
+        out[(head*C+c)*32+lane] = v;
+    }
+}
+"""
+
+// The layers with a recurrent memory, for any number of tokens. Channels lie
+// in vectors of four: queries, then keys, then values.
+priv const SMALL_DELTA_SHADERS: str = """
+constexpr constant uint ROW = (2*KEYS*128+VALUES*DV)/4;
+
+// A causal filter over four tokens, then SiLU. Queries and keys also get their
+// norm. Each SIMD group carries 128 channels through the tokens. The ring
+// keeps the raw inputs of the last four.
+kernel void delta_open(device float4 *qkv [[buffer(0)]], device const float4 *filter [[buffer(1)]], device float4 *ring [[buffer(2)]],
+                       constant uint *p [[buffer(5)]], SIMD_GROUPS) {
+    const uint unit = group.x*teams+sg, at = unit*32+lane, pos = p[0], count = p[1];
+    if (at >= ROW) return;
+    const float4x4 taps = transpose(float4x4(filter[at*4], filter[at*4+1], filter[at*4+2], filter[at*4+3]));
+    float4 past[3];
+    UNROLL for (uint k = 0; k < 3; ++k) past[k] = pos+k >= 3 ? ring[(pos+k+1)%4*ROW+at] : float4(0);
+    for (uint t = 0; t < count; ++t) {
+        const float4 x = qkv[t*ROW+at];
+        float4 y = taps[0]*past[0] + taps[1]*past[1] + taps[2]*past[2] + taps[3]*x;
+        y /= 1.0f+exp(-y);
+        if (unit < 2*KEYS) y *= rsqrt(simd_sum(dot(y, y))+1e-6f)*(unit < KEYS ? rsqrt(128.0f) : 1.0f);
+        qkv[t*ROW+at] = y;
+        past[0] = past[1];
+        past[1] = past[2];
+        past[2] = x;
+    }
+    UNROLL for (uint k = 0; k < 3; ++k) if (count+k >= 3) ring[(pos+count+k+1)%4*ROW+at] = past[k];
+}
+
+// The memory of one value head. Each SIMD group carries eight of its columns
+// through the tokens, then normalizes and gates what they return. The old
+// memory stays as it was, unless both are the same.
+kernel void delta_scan(device const float4 *qkv [[buffer(0)]], device const float *decay [[buffer(1)]], device const float *beta [[buffer(2)]],
+                       device const float4 *memory [[buffer(3)]], device float4 *out [[buffer(4)]], constant uint *p [[buffer(5)]],
+                       device float4 *next [[buffer(6)]], device const float *rate [[buffer(7)]], device const float *bias [[buffer(8)]],
+                       device const float4 *z [[buffer(9)]], device const float4 *scale [[buffer(10)]], SIMD_GROUPS) {
+    threadgroup float squares[DV/8];
+    const uint value = group.x, first = value*DV+sg*8, head = value/(VALUES/KEYS);
+    float4 state[8];
+    UNROLL for (uint c = 0; c < 8; ++c) state[c] = p[0] == 0 ? float4(0) : memory[(first+c)*32+lane];
+    for (uint t = 0; t < p[1]; ++t) {
+        device const float4 *row = qkv+t*ROW;
+        const float4 query = row[head*32+lane], key = row[(KEYS+head)*32+lane];
+        const float4 v0 = row[KEYS*64+first/4], v1 = row[KEYS*64+first/4+1];
+        const float a = decay[t*VALUES+value]+bias[value];
+        const float fade = exp(rate[value]*(max(a, 0.0f)+log(1.0f+exp(-abs(a))))), step = q4_sigmoid(beta[t*VALUES+value]);
+        float4 s0, s1;
+        UNROLL for (uint c = 0; c < 4; ++c) {
+            state[c] *= fade;
+            state[4+c] *= fade;
+            s0[c] = dot(key, state[c]);
+            s1[c] = dot(key, state[4+c]);
+        }
+        s0 = (v0-simd_sum(s0))*step;
+        s1 = (v1-simd_sum(s1))*step;
+        UNROLL for (uint c = 0; c < 4; ++c) {
+            state[c] += key*s0[c];
+            state[4+c] += key*s1[c];
+            s0[c] = dot(query, state[c]);
+            s1[c] = dot(query, state[4+c]);
+        }
+        s0 = simd_sum(s0);
+        s1 = simd_sum(s1);
+        if (lane == 0) squares[sg] = dot(s0, s0)+dot(s1, s1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float square = 0;
+        UNROLL for (uint i = 0; i < DV/8; ++i) square += squares[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane > 0) continue;
+        const float gain = rsqrt(square/float(DV) + EPS);
+        const uint at = (t*VALUES*DV+first)/4;
+        const float4 z0 = z[at], z1 = z[at+1];
+        out[at] = s0*gain*scale[sg*2]*z0/(1.0f+exp(-z0));
+        out[at+1] = s1*gain*scale[sg*2+1]*z1/(1.0f+exp(-z1));
+    }
+    UNROLL for (uint c = 0; c < 8; ++c) next[(first+c)*32+lane] = state[c];
+}
+"""

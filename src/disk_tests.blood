@@ -1,0 +1,105 @@
+namespace brunner
+
+priv fn push_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+// A GGUF file with one 2 × 2048 matrix. It starts within the first page and
+// ends within the second.
+priv fn tiny_gguf() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(1)
+    b.push_u64_le(1)
+    push_text(mut b, "general.architecture")
+    b.push_u32_le(8)
+    push_text(mut b, "test")
+    push_text(mut b, "x")
+    b.push_u32_le(2)
+    b.push_u64_le(2048)
+    b.push_u64_le(2)
+    b.push_u32_le(0)
+    b.push_u64_le(0)
+    while b.len()%32 != 0 { b.push_byte(0) }
+    for i in 0..4096 { b.push_u32_le(i.to_f32().to_bits()) }
+    move b
+}
+
+priv fn header_error(data: [u8], size: u64) -> str {
+    let _ = gg_header(data, size) catch { Problem { message } => { return message } }
+    ""
+}
+
+test "a GGUF header is read without the weights" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("brunner", |dir| {
+            let path = "$dir/tiny.gguf"
+            let file = tiny_gguf()
+            std.sys.Fs.write_atomic(path, file.view_of())?
+            // The first read ends inside the header, the second one covers it.
+            let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let head = gg_head(fd, 48)?
+            assert head.size == file.len() && head.bytes.len() == 192
+            let x = tensor(gg_weights(head.bytes, head.size, true)?, "x", 2, 2048)?
+            assert x.end == file.len() && x.end-x.offset == 16384
+            // A download can end in the header or in the weights.
+            for kept in [4u64, 20, 100] { assert header_error(head.bytes[..kept], kept).contains("not complete") }
+            assert header_error(head.bytes, head.size-4).contains("not complete")
+            assert (try gg_open("$dir/missing.gguf")).is_err()
+        })?
+    }
+}
+
+priv extern service HeldBuffers {
+    @objc("containsAllocation:") priv fn contains(set: GpuObject, b: GpuObject) -> bool
+}
+
+test "weights are used in place, held in memory, decoded and copied from one file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, HeldBuffers, TextSystem, std.Unsafe } {
+        std.test.with_temp_dir("brunner", |dir| {
+            let path = "$dir/tiny.gguf"
+            std.sys.Fs.write_atomic(path, tiny_gguf().view_of())?
+            let head = gg_open(path)?
+            let index = gg_weights(head.bytes, head.size, true)?
+            let x = tensor(index, "x", 2, 2048)?
+            let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let file = share_file(fd.borrow().raw_fd(), head.size)?
+            defer {
+                let _ = Disk.unmap(file.start, file.size)
+            }
+            let src = Source { data: "", index: move index, inspect: false, file: .Some(file) }
+            let values = gpu_values(src, "x", 2, 2048)?
+            for i in 0..4096 { assert values[i] == i.to_f32() }
+
+            let pool = Metal.pool()
+            defer Metal.drain(pool)
+            let b = kernel_bench()?
+            let held = gpu_set(b.d)?
+            src.held = .Some(held)
+            let w = gpu_matrix(b.d, src, "x", 2, 2048)?
+            assert HeldBuffers.contains(held, w.data)
+            assert w.offset == x.offset && (try gpu_matrix(b.d, src, "x", 2, 1024)).is_err()
+            let streams = gpu_buffer(b.d, 8192)?
+            let got: Vec<f32> = Vec.filled(8192, 0.0)
+            let cmd = gpu_command(b.queue)?
+            Metal.bind(cmd.1, w.data, w.offset+8192, 0)
+            Metal.bind(cmd.1, streams, 0, 1)
+            dispatch(cmd.1, gpu_pipeline(b.d, b.lib, "q4_repeat")?, Args {}, 64, 1, 128)
+            complete_gpu(cmd.0, cmd.1)?
+            gpu_output(streams, mut got)
+            for i in 0..8192 { assert got[i] == (2048+i%2048).to_f32() }
+
+            let rows: Vec<Piece> = []
+            for i in 0..4 { rows.push(Piece { at: x.offset+4096*(3-i), bytes: 4096, to: gpu_range(streams, 4096*i, 4096)? }) }
+            Reader.copy(fd.borrow().raw_fd(), rows)?
+            gpu_output(streams, mut got)
+            for i in 0..4096 { assert got[i] == (1024*(3-i/1024)+i%1024).to_f32() }
+            rows[2].at = head.size-4095
+            assert (try Reader.copy(fd.borrow().raw_fd(), rows)).is_err()
+        })?
+    }
+}

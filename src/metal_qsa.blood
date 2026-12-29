@@ -1,0 +1,103 @@
+namespace brunner
+
+priv struct GpuIndexer {
+    priv k: GpuMatrix
+    priv q: GpuMatrix
+    priv k_norm: GpuObject
+    priv q_norm: GpuObject
+}
+
+priv struct SparseIndex {
+    priv weights: Vec<GpuIndexer>
+    priv raw: GpuObject
+    priv pooled: GpuObject
+    priv query: GpuObject
+    priv scores: GpuObject
+    priv pool: GpuObject
+    priv score: GpuObject
+    priv select: GpuObject
+}
+
+// A context of at most 2,048 tokens never drops a pool, so it needs no
+// index. The attention kernels are the same either way. Those for a single
+// token follow a list of the chosen pools, the one for prompts a bit for each.
+priv struct SparseAttention {
+    priv index: Option<SparseIndex>
+    priv selected: GpuObject
+    priv chosen: GpuObject
+    priv words: u64
+}
+
+priv fn qsa_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, cap: u64, batch: u64) -> SparseAttention
+    needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    let words = (cap+127)/128
+    SparseAttention {
+        index: if cap > 2048 { .Some(qsa_index_session(d, lib, src, full, cap, batch)?) } else { .None }
+        selected: gpu_buffer(d, batch*512)?
+        chosen: gpu_buffer(d, batch*words)?
+        words
+    }
+}
+
+priv fn qsa_index_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, cap: u64, batch: u64) -> SparseIndex
+    needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    let weights: Vec<GpuIndexer> = []
+    for layer in full {
+        let p = "blk.$layer.indexer"
+        weights.push(GpuIndexer {
+            k: gpu_matrix(d, src, "$p.k_proj.weight", 128, 2048)?
+            q: gpu_matrix(d, src, "$p.q_proj.weight", 512, 2048)?
+            k_norm: gpu_vector(d, src, "$p.k_norm.weight", 128)?
+            q_norm: gpu_vector(d, src, "$p.q_norm.weight", 128)?
+        })
+    }
+    SparseIndex {
+        weights: move weights
+        raw: gpu_buffer(d, full.len()*cap*128)?
+        pooled: gpu_buffer(d, full.len()*(cap/4)*128)?
+        query: gpu_buffer(d, batch*512)?
+        scores: gpu_buffer(d, batch*(cap/4))?
+        pool: gpu_pipeline(d, lib, "qsa_pool")?
+        score: gpu_pipeline(d, lib, "qsa_score")?
+        select: gpu_pipeline(d, lib, "qsa_select")?
+    }
+}
+
+// Raw keys are position-addressed, just like the KV cache. When chat
+// rewinds a prefix, each newly completed pool is rebuilt before selection.
+priv fn qsa_remember(e: GpuObject, g: GpuSession, q: GpuQwen4, a: SparseAttention, c: Config, input: GpuObject, ordinal: u64,
+    pos: u64, n: u64, exact: bool) needs { Metal } {
+    let .Some(s) = a.index else { return }
+    let w = s.weights[ordinal]
+    let raw = ordinal*g.capacity*128
+    q4_rows(e, q, w.k, input, s.raw, n, raw+pos*128, exact)
+    let completed = (pos+n)/4-pos/4
+    if completed == 0 { return }
+    Metal.bind(e, s.raw, raw*4, 0)
+    Metal.bind(e, w.k_norm, 0, 1)
+    Metal.bind(e, g.rotary, 0, 2)
+    Metal.bind(e, s.pooled, ordinal*(g.capacity/4)*128*4, 3)
+    dispatch(e, s.pool, Args { a: (pos/4).to_u32(), b: c.eps.to_bits() }, completed, 1, 32)
+}
+
+// Choose 512 pools for each token that has more of them behind it. Until then
+// all completed pools and the tail fit without pruning.
+priv fn qsa_choose(e: GpuObject, g: GpuSession, q: GpuQwen4, a: SparseAttention, c: Config, input: GpuObject, ordinal: u64,
+    pos: u64, n: u64, exact: bool, from: u64 = 0) needs { Metal } {
+    let .Some(s) = a.index else { return }
+    let count = (pos+n)/4
+    if count <= 512 { return }
+    let w = s.weights[ordinal]
+    let stride = g.capacity/4
+    q4_rows(e, q, w.q, input, s.query, n, 0, exact, from)
+    q4_heads(e, g, q, c, s.query, w.q_norm, 4, 0, pos, n, 128)
+    let args = Args { a: pos.to_u32(), b: stride.to_u32(), c: a.words.to_u32() }
+    Metal.bind(e, s.query, 0, 0)
+    Metal.bind(e, s.pooled, ordinal*stride*128*4, 1)
+    Metal.bind(e, s.scores, 0, 2)
+    dispatch(e, s.score, args, (count+3)/4, n, 128)
+    Metal.bind(e, s.scores, 0, 0)
+    Metal.bind(e, a.selected, 0, 1)
+    Metal.bind(e, a.chosen, 0, 2)
+    dispatch(e, s.select, args, n, 1, 256)
+}

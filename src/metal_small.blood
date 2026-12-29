@@ -1,0 +1,488 @@
+namespace brunner
+
+// Qwen2.5, Qwen3 and Qwen3.5 on the GPU. Their kernels are compiled for the
+// sizes and formats of the model at hand.
+
+// How many tokens of a prompt run at once.
+priv const SMALL_BATCH: u64 = 256
+
+// About how many groups share the attention of a token. One for each set of
+// keys would leave most of the GPU's cores without work. With 16 cores and with
+// 30, no other number was more than 4% faster.
+priv const GROUPS: u64 = 24
+
+// What a product does with its results besides storing them.
+priv const ADD: u32 = 1
+priv const BIAS: u32 = 2
+priv const HALF: u32 = 4
+
+@derive(Copy)
+priv struct RowKernel {
+    priv kind: u32
+    priv cols: u64
+    priv norm: bool
+    priv kernel: GpuObject
+}
+
+@derive(Copy)
+priv struct GatedKernel {
+    priv gate: u32
+    priv up: u32
+    priv kernel: GpuObject
+}
+
+// What prompts need besides, where they can use the GPU's matrix units.
+priv struct SmallPrompt {
+    priv tiles: Vec<TileKernel>
+    priv queries: GpuObject
+    priv attend: GpuObject
+    priv turned: GpuObject
+}
+
+@derive(Copy)
+priv struct SmallDelta {
+    priv open: GpuObject
+    priv scan: GpuObject
+}
+
+priv struct GpuSmall {
+    priv rows: Vec<RowKernel>
+    priv gated: Vec<GatedKernel>
+    priv keys: GpuObject
+    priv attend: GpuObject
+    // The most SIMD groups that such a group can have.
+    priv teams: u64
+    priv join: GpuObject
+    priv shares: GpuObject
+    priv delta: Option<SmallDelta>
+    priv prompt: Option<SmallPrompt>
+    // The keys of the current tokens before they are normalized and rotated.
+    priv raw: GpuObject
+}
+
+// The step for one more token. The GPU can start it before the CPU knows the
+// token, because it finds its own pick in the place that the step reads. It can
+// outlive the reply. Later commands run after it, and the CPU waits for it
+// before it writes to memory that the step uses.
+@derive(Copy)
+priv struct NextStep {
+    priv command: GpuObject
+    priv pos: u64
+    priv started: bool
+}
+
+@derive(Copy)
+priv struct Lead {
+    // Nobody will ask for a token from this position on.
+    priv until: u64 = 0
+    priv next: Option<NextStep> = .None
+    // Which of its two memories a recurrent model reads. A step writes the
+    // other one, so it can still be thrown away.
+    priv side: u64 = 0
+}
+
+// The tokens that run together, and the memories that they read and write.
+@derive(Copy)
+priv struct Run {
+    priv pos: u64
+    priv n: u64
+    priv tiles: bool
+    priv from: u64
+    priv to: u64
+}
+
+// Say what the kernels cannot do before anything is loaded.
+priv fn small_check(c: Config) fails { Problem } {
+    if c.head_dim != 64 && c.head_dim != 128 && c.head_dim != 256 { fail Problem { message: "Metal needs attention heads of 64, 128 or 256 channels" } }
+    let turn = rotary_width(c)
+    if turn < 8 || turn > std.num.min(c.head_dim, 128) || turn & (turn-1) != 0 {
+        fail Problem { message: "Metal can only rotate 8, 16, 32, 64 or 128 channels of a head" }
+    }
+    if c.width%32 != 0 || c.hidden%32 != 0 { fail Problem { message: "Metal needs layers whose width is a multiple of 32" } }
+    if c.hybrid is .Some(h) {
+        if h.dk != 128 || h.kernel != 4 || h.dv%32 != 0 || h.dv > 256 {
+            fail Problem { message: "Metal needs recurrent heads of 128 channels, a filter over 4 tokens, and values of 32 to 256 channels" }
+        }
+    }
+}
+
+// How many heads with the same keys one threadgroup can serve. Each of its 16
+// SIMD groups keeps a sum for each of them in threadgroup memory.
+priv fn shared_heads(c: Config) -> u64 {
+    let same = c.heads/c.kv_heads
+    let count = std.num.min(same, 448/c.head_dim)
+    while same%count != 0 { count -= 1 }
+    count
+}
+
+// The products of a layer, and which of them take the normalized state.
+priv fn small_products(w: GpuLayer) -> Vec<(GpuMatrix, bool)> {
+    match w.mixer {
+        .Full { weights } => [(weights.q, true), (weights.k, true), (weights.v, true), (weights.out, false), (w.down, false)]
+        .Delta { weights } => [(weights.qkv, true), (weights.z, true), (weights.a, true), (weights.b, true), (weights.output, false), (w.down, false)]
+    }
+}
+
+// The formats and widths that a model's matrices come in.
+priv struct SmallShapes {
+    priv rows: Vec<(u32, u64, bool)> = []
+    priv gated: Vec<(u32, u32)> = []
+    // Without any, prompts run like generated tokens.
+    priv tiles: Vec<u32> = []
+}
+
+priv fn small_shapes(c: Config, layers: [GpuLayer], classifier: GpuMatrix, tiles: bool) -> SmallShapes {
+    let found = SmallShapes { rows: [(classifier.kind, classifier.cols, true)] }
+    let wide = tiles && c.heads/c.kv_heads <= 32
+    for w in layers {
+        for item in small_products(w) {
+            let shape = (item.0.kind, item.0.cols, item.1)
+            if !found.rows.contains(shape) { found.rows.push(shape) }
+            if !found.tiles.contains(item.0.kind) { found.tiles.push(item.0.kind) }
+            wide = wide && item.0.cols%128 == 0
+        }
+        if !found.gated.contains((w.gate.kind, w.up.kind)) { found.gated.push((w.gate.kind, w.up.kind)) }
+        for kind in [w.gate.kind, w.up.kind] { if !found.tiles.contains(kind) { found.tiles.push(kind) } }
+    }
+    if !wide { found.tiles.clear() }
+    move found
+}
+
+priv fn small_library(d: GpuObject, c: Config, shapes: SmallShapes) -> GpuObject needs { Metal, TextSystem } fails { Problem } {
+    let gated = c.hybrid.is_some()
+    let sizes = "constexpr constant uint WIDTH = ${c.width}, HIDDEN = ${c.hidden}, HEADS = ${c.heads}, KEY_HEADS = ${c.kv_heads}, DIM = ${c.head_dim};
+constexpr constant uint TURN = ${rotary_width(c)}, SHARED = ${shared_heads(c)}, TEAMS = 16;
+constexpr constant bool HEAD_NORM = ${c.qk_norm}, GATED = $gated;
+#define EPS as_type<float>(${c.eps.to_bits()}u)"
+    let made = ""
+    for w in shapes.rows { made = "${made}ROWS(${w.0}, ${w.1}, ${w.2})\n" }
+    for w in shapes.gated { made = "${made}GATES(${w.0}, ${w.1})\n" }
+    for kind in shapes.tiles { made = "${made}TILES($kind)\n" }
+    let delta = ""
+    if c.hybrid is .Some(h) {
+        sizes = "$sizes\nconstexpr constant uint KEYS = ${h.key_heads}, VALUES = ${h.value_heads}, DV = ${h.dv};"
+        delta = SMALL_DELTA_SHADERS
+    }
+    let picks = "$EXACT_MATH\n$PICK_SHADERS"
+    if shapes.tiles.is_empty() { return gpu_library(d, "$sizes\n$SHADERS\n$SMALL_SHADERS\n$delta\n$made\n$picks")? }
+    made = "${made}PROMPT_ATTEND(${c.heads}, ${c.kv_heads}, ${c.head_dim}, half, $gated, false)\n"
+    gpu_library(d, "$sizes\n$SHADERS\n$TILE_SHADERS\n$SMALL_SHADERS\n$delta\n$made\n$picks", .Some(tile_language()?))?
+}
+
+priv fn small_session(d: GpuObject, lib: GpuObject, c: Config, shapes: SmallShapes, batch: u64) -> GpuSmall needs { Metal, TextSystem } fails { Problem } {
+    let rows: Vec<RowKernel> = []
+    for w in shapes.rows { rows.push(RowKernel { kind: w.0, cols: w.1, norm: w.2, kernel: gpu_pipeline(d, lib, "rows_${w.0}_${w.1}_${w.2}")? }) }
+    let gated: Vec<GatedKernel> = []
+    for w in shapes.gated { gated.push(GatedKernel { gate: w.0, up: w.1, kernel: gpu_pipeline(d, lib, "gated_${w.0}_${w.1}")? }) }
+    let attend = gpu_pipeline(d, lib, "attend")?
+    let delta: Option<SmallDelta> = .None
+    if c.hybrid is .Some(h) {
+        let scan = gpu_pipeline(d, lib, "delta_scan")?
+        if Metal.most_threads(scan) < h.dv*4 { fail Problem { message: "this GPU has too few threads for the recurrent layers" } }
+        delta = .Some(SmallDelta { open: gpu_pipeline(d, lib, "delta_open")?, scan })
+    }
+    GpuSmall {
+        rows: move rows
+        gated: move gated
+        keys: gpu_pipeline(d, lib, "turn_keys")?
+        attend
+        teams: std.num.min(16, Metal.most_threads(attend)/32)
+        join: gpu_pipeline(d, lib, "join")?
+        shares: gpu_buffer(d, c.heads*std.num.max(batch, GROUPS)*(c.head_dim+4))?
+        delta
+        prompt: if shapes.tiles.is_empty() { .None } else { .Some(SmallPrompt {
+            tiles: tile_kernels(d, lib, shapes.tiles)?
+            queries: gpu_pipeline(d, lib, "turn_queries")?
+            attend: gpu_pipeline(d, lib, "prompt_attend")?
+            // The matrix units read 32 queries at a time, even from the last one on.
+            turned: gpu_buffer(d, (batch*c.heads+32)*c.head_dim)?
+        }) }
+        raw: gpu_buffer(d, batch*c.kv_heads*c.head_dim)?
+    }
+}
+
+priv fn row_kernel(s: GpuSmall, w: GpuMatrix, norm: bool) -> GpuObject {
+    let i: u64 = 0
+    while s.rows[i].kind != w.kind || s.rows[i].cols != w.cols || s.rows[i].norm != norm { i += 1 }
+    s.rows[i].kernel
+}
+
+priv fn gated_kernel(s: GpuSmall, w: GpuLayer) -> GpuObject {
+    let i: u64 = 0
+    while s.gated[i].gate != w.gate.kind || s.gated[i].up != w.up.kind { i += 1 }
+    s.gated[i].kernel
+}
+
+// Multiply n rows of x, normalizing them on the way if there is a norm.
+priv fn small_rows(e: GpuObject, s: GpuSmall, w: GpuMatrix, x: GpuObject, from: u64, out: GpuObject, to: u64, n: u64,
+    mode: u32, norm: Option<GpuObject>, bias: Option<GpuObject> = .None) needs { Metal } {
+    Metal.bind(e, w.data, w.offset, 0)
+    Metal.bind(e, x, from, 1)
+    Metal.bind(e, out, to, 2)
+    Metal.bind(e, norm ?? x, 0, 3)
+    Metal.bind(e, bias ?? x, 0, 4)
+    dispatch(e, row_kernel(s, w, norm.is_some()), Args { a: w.rows.to_u32(), b: mode }, (w.rows+7)/8, n, 128)
+}
+
+// Multiply the state, which needs the given norm first, or another input. The
+// matrix units have a kernel for every matrix or are not used at all.
+priv fn small_product(e: GpuObject, g: GpuSession, s: GpuSmall, run: Run, w: GpuMatrix, out: GpuObject, mode: u32 = 0,
+    norm: Option<GpuObject> = .None, input: Option<GpuObject> = .None, bias: Option<GpuObject> = .None, to: u64 = 0) needs { Metal } {
+    let all = if bias.is_some() { mode | BIAS } else { mode }
+    if run.tiles && s.prompt is .Some(p) && tile_kernel(p.tiles, w) is .Some(kernel) {
+        encode_tiles(e, kernel, w, input ?? g.normalized, out, run.n, to, all, bias)
+        return
+    }
+    small_rows(e, s, w, input ?? g.state, 0, out, to, run.n, all, norm, bias)
+}
+
+// The matrix units take a state that is normalized already.
+priv fn small_norm(e: GpuObject, g: GpuSession, c: Config, run: Run, norm: GpuObject) needs { Metal } {
+    if !run.tiles { return }
+    gpu_norm(e, g, c, norm, run.n)
+    gpu_then(e)
+}
+
+// The cache keeps half floats. Its layout is [layer, position, head, channel].
+priv fn small_attention(e: GpuObject, g: GpuSession, s: GpuSmall, c: Config, w: GpuAttention, norm: GpuObject, i: u64, run: Run) needs { Metal } {
+    let stride = c.kv_heads*c.head_dim*2
+    let base = (if c.hybrid is .Some(h) { i/h.interval } else { i })*g.capacity*stride
+    let at = base+run.pos*stride
+    let queries = if g.hybrid is .Some(b) { b.qkv } else { g.q }
+    let biased = !c.qk_norm
+    small_norm(e, g, c, run, norm)
+    small_product(e, g, s, run, w.q, queries, 0, .Some(norm), .None, if biased { .Some(w.q_param) } else { .None })
+    small_product(e, g, s, run, w.k, s.raw, 0, .Some(norm), .None, if biased { .Some(w.k_param) } else { .None })
+    small_product(e, g, s, run, w.v, g.values, HALF, .Some(norm), .None, if biased { .Some(w.v_bias) } else { .None }, at)
+    gpu_then(e)
+    Metal.bind(e, s.raw, 0, 0)
+    Metal.bind(e, g.keys, at, 1)
+    Metal.bind(e, w.k_param, 0, 2)
+    Metal.bind(e, g.rotary, run.pos*rotary_width(c)*4, 3)
+    dispatch(e, s.keys, Args {}, c.kv_heads, run.n, 32)
+    if s.prompt is .Some(p) && run.tiles { small_prompt_attend(e, g, c, w, p, queries, base, run) }
+    else { small_attend(e, g, s, c, w, queries, base, run) }
+    gpu_then(e)
+    small_product(e, g, s, run, w.out, g.state, ADD, .None, .Some(g.attention))
+}
+
+priv fn small_attend(e: GpuObject, g: GpuSession, s: GpuSmall, c: Config, w: GpuAttention, queries: GpuObject, base: u64, run: Run) needs { Metal } {
+    // One token attends to its own key while that goes to the cache.
+    let single = run.n == 1
+    if !single { gpu_then(e) }
+    let seen = run.pos+run.n
+    let sets = c.heads/shared_heads(c)
+    let split = if single { (GROUPS+sets-1)/sets } else { 1 }
+    Metal.bind(e, queries, 0, 0)
+    Metal.bind(e, g.keys, base, 1)
+    Metal.bind(e, g.values, base, 2)
+    Metal.bind(e, s.shares, 0, 3)
+    Metal.bind(e, g.rotary, run.pos*rotary_width(c)*4, 4)
+    Metal.bind(e, w.q_param, 0, 6)
+    Metal.bind(e, w.k_param, 0, 7)
+    Metal.bind(e, s.raw, 0, 8)
+    let args = Args { a: run.pos.to_u32(), b: if single { 1 } else { 0 }, c: split.to_u32() }
+    dispatch(e, s.attend, args, sets, split*run.n, 32*std.num.min((seen+split*4-1)/(split*4), s.teams))
+    gpu_then(e)
+    Metal.bind(e, s.shares, 0, 0)
+    Metal.bind(e, queries, 0, 1)
+    Metal.bind(e, g.attention, 0, 2)
+    dispatch(e, s.join, Args { a: split.to_u32() }, c.heads, run.n, 32)
+}
+
+priv fn small_prompt_attend(e: GpuObject, g: GpuSession, c: Config, w: GpuAttention, p: SmallPrompt, queries: GpuObject, base: u64, run: Run) needs { Metal } {
+    Metal.bind(e, queries, 0, 0)
+    Metal.bind(e, p.turned, 0, 1)
+    Metal.bind(e, w.q_param, 0, 2)
+    Metal.bind(e, g.rotary, run.pos*rotary_width(c)*4, 3)
+    dispatch(e, p.queries, Args { a: run.n.to_u32() }, c.heads, run.n, 32)
+    gpu_then(e)
+    let span = 32/(c.heads/c.kv_heads)
+    Metal.bind(e, p.turned, 0, 0)
+    Metal.bind(e, g.keys, base, 1)
+    Metal.bind(e, g.values, base, 2)
+    Metal.bind(e, queries, 0, 4)
+    Metal.bind(e, g.attention, 0, 6)
+    dispatch(e, p.attend, Args { a: run.pos.to_u32(), b: run.n.to_u32() }, (run.n+span-1)/span, c.kv_heads, 128)
+}
+
+// A recurrent layer. Where a part of the tokens ends, a copy of the state is
+// wanted.
+priv fn small_delta(e: GpuObject, g: GpuSession, s: GpuSmall, c: Config, w: GpuDelta, b: GpuHybrid, norm: GpuObject, i: u64, run: Run, parts: Vec<Part>) needs { Metal } {
+    let .Some(kernel) = s.delta else { return }
+    let h = b.shape
+    let ordinal = i-i/h.interval
+    let channels = delta_channels(h)
+    let values = h.value_heads*h.dv
+    let ring = ordinal*channels*h.kernel
+    let memory = ordinal*values*h.dk
+    small_norm(e, g, c, run, norm)
+    for item in [(w.qkv, b.qkv), (w.z, b.z), (w.a, b.decay), (w.b, b.beta)] {
+        small_product(e, g, s, run, item.0, item.1, 0, .Some(norm))
+    }
+    gpu_then(e)
+    for part in parts {
+        Metal.bind(e, b.qkv, part.first*channels*4, 0)
+        Metal.bind(e, w.conv, 0, 1)
+        Metal.bind(e, b.ring, ring*4, 2)
+        dispatch(e, kernel.open, Args { a: (run.pos+part.first).to_u32(), b: part.count.to_u32() }, (channels+511)/512, 1, 128)
+        gpu_then(e)
+        if part.place is .Some(k) {
+            gpu_copy(e, g.kernel.copy, b.ring, b.saved[k].ring, ring, channels*h.kernel)
+            gpu_then(e)
+        }
+    }
+    for part in parts {
+        Metal.bind(e, b.qkv, part.first*channels*4, 0)
+        Metal.bind(e, b.decay, part.first*h.value_heads*4, 1)
+        Metal.bind(e, b.beta, part.first*h.value_heads*4, 2)
+        Metal.bind(e, gpu_memory(b, run.from), memory*4, 3)
+        Metal.bind(e, b.out, part.first*values*4, 4)
+        Metal.bind(e, gpu_memory(b, run.to), memory*4, 6)
+        Metal.bind(e, w.rate, 0, 7)
+        Metal.bind(e, w.bias, 0, 8)
+        Metal.bind(e, b.z, part.first*values*4, 9)
+        Metal.bind(e, w.norm, 0, 10)
+        dispatch(e, kernel.scan, Args { a: (run.pos+part.first).to_u32(), b: part.count.to_u32() }, h.value_heads, 1, h.dv*4)
+        gpu_then(e)
+        if part.place is .Some(k) {
+            gpu_copy(e, g.kernel.copy, gpu_memory(b, run.to), b.saved[k].memory, memory, values*h.dk)
+            gpu_then(e)
+        }
+    }
+    small_product(e, g, s, run, w.output, g.state, ADD, .None, .Some(b.out))
+}
+
+// Both products that open a feedforward layer, on n rows of x.
+priv fn small_gated(e: GpuObject, s: GpuSmall, w: GpuLayer, x: GpuObject, out: GpuObject, hidden: u64, n: u64) needs { Metal } {
+    Metal.bind(e, w.gate.data, w.gate.offset, 0)
+    Metal.bind(e, x, 0, 1)
+    Metal.bind(e, out, 0, 2)
+    Metal.bind(e, w.mid, 0, 3)
+    Metal.bind(e, w.up.data, w.up.offset, 4)
+    dispatch(e, gated_kernel(s, w), Args {}, (hidden+11)/12, n, 128)
+}
+
+priv fn small_ffn(e: GpuObject, g: GpuSession, s: GpuSmall, c: Config, w: GpuLayer, run: Run) needs { Metal } {
+    if run.tiles {
+        small_norm(e, g, c, run, w.mid)
+        small_product(e, g, s, run, w.gate, g.gate, 0, .Some(w.mid))
+        small_product(e, g, s, run, w.up, g.up, 0, .Some(w.mid))
+        gpu_then(e)
+        gpu_activate(e, g, run.n*c.hidden)
+    } else {
+        small_gated(e, s, w, g.state, g.gate, c.hidden, run.n)
+    }
+    gpu_then(e)
+    small_product(e, g, s, run, w.down, g.state, ADD, .None, .Some(g.gate))
+}
+
+priv fn small_layers(e: GpuObject, g: GpuSession, s: GpuSmall, c: Config, run: Run, parts: Vec<Part>) needs { Metal } {
+    for i in 0..c.layers {
+        let w = g.layers[i]
+        match w.mixer {
+            .Full { weights } => { small_attention(e, g, s, c, weights, w.norm, i, run) }
+            .Delta { weights } => { if g.hybrid is .Some(b) { small_delta(e, g, s, c, weights, b, w.norm, i, run, parts) } }
+        }
+        gpu_then(e)
+        small_ffn(e, g, s, c, w, run)
+        gpu_then(e)
+    }
+}
+
+// Score what follows the last of n tokens, which is at pos, and pick the best.
+// Two rows of scores take turns, so the next step can run while the CPU still
+// reads these.
+priv fn small_scores(e: GpuObject, g: GpuSession, s: GpuSmall, c: Config, n: u64, pos: u64) needs { Metal } {
+    let row = pos%2
+    small_rows(e, s, g.classifier, g.state, (n-1)*c.width*4, g.logits, row*c.vocab*4, 1, 0, .Some(g.final_norm))
+    gpu_then(e)
+    gpu_best(e, g, g.logits, c.vocab, 1, row)
+}
+
+// Where the GPU leaves its pick for the token at pos, in bytes.
+priv fn pick_place(c: Config, pos: u64) -> u64 { ((pos+1)%2*best_words(c.vocab)+1)*4 }
+
+// The command that runs the token at pos, whichever is in that place by then.
+priv fn small_step(g: GpuSession, s: GpuSmall, c: Config, pos: u64, side: u64) -> GpuObject needs { Metal } fails { Problem } {
+    let work = gpu_side_by_side(g.queue)?
+    let e = work.1
+    Metal.bind(e, g.token.data, g.token.offset, 0)
+    Metal.bind(e, g.state, 0, 1)
+    Metal.bind(e, g.best, pick_place(c, pos), 2)
+    dispatch(e, g.kernel.embed, Args { a: c.width.to_u32(), b: g.token.kind, c: c.vocab.to_u32() }, (c.width+127)/128, 1, 128)
+    gpu_then(e)
+    small_layers(e, g, s, c, Run { pos, n: 1, tiles: false, from: side, to: 1-side }, [Part { first: 0, count: 1 }])
+    small_scores(e, g, s, c, 1, pos)
+    Metal.end(e)
+    work.0
+}
+
+priv fn small_prompt(mut line: GpuLine, g: GpuSession, s: GpuSmall, c: Config, side: u64, pos: u64, ids: [u64], saves: Vec<Save>) needs { Metal } fails { Problem } {
+    let done: u64 = 0
+    while done < ids.len() {
+        let n = std.num.min(g.batch, ids.len()-done)
+        let first = pos+done
+        let tokens: Vec<u32> = []
+        for id in ids[done..done+n] { tokens.push(id.to_u32()) }
+        let e = line_encoder(mut line, g.queue)?
+        gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, tokens, c.width)
+        gpu_then(e)
+        small_layers(e, g, s, c, Run { pos: first, n, tiles: s.prompt.is_some(), from: side, to: side }, parts_of(saves, first, n))
+        done += n
+        if done == ids.len() { small_scores(e, g, s, c, n, pos+done-1) }
+        line_send(mut line, 0)
+    }
+}
+
+// Take the step that was prepared, if it is the right one. If the GPU has
+// already run it with a pick that the reply does not take, it goes to waste.
+priv fn small_take(g: GpuSession, c: Config, mut lead: Lead, pos: u64, id: Option<u64>) -> Option<GpuObject> needs { Metal, std.Unsafe } fails { Problem } {
+    let .Some(next) = lead.next else { return .None }
+    lead.next = .None
+    let _ = Metal.autorelease(next.command)
+    let .Some(token) = id else {
+        if next.started { Metal.wait(next.command) }
+        return .None
+    }
+    if next.pos == pos && !next.started {
+        gpu_write_words(g.best, pick_place(c, pos), [token.to_u32()])?
+        Metal.commit(next.command)
+        return .Some(next.command)
+    }
+    if next.pos == pos && gpu_token(g, c.vocab, (pos+1)%2)? == token { return .Some(next.command) }
+    if next.started { Metal.wait(next.command) }
+    .None
+}
+
+/// Run tokens through the model and prepare the step for the one after them.
+/// Return the row of the scores after the last token.
+priv fn small_forward(g: GpuSession, s: GpuSmall, c: Config, mut lead: Lead, pos: u64, ids: [u64], saves: Vec<Save>, greedy: bool, mut timing: GpuTiming) -> u64
+    needs { Metal, std.Unsafe } fails { Problem } {
+    let begun = std.perf.now_ns()
+    let end = pos+ids.len()
+    with_line(.None, { line =>
+        line.side_by_side = true
+        if ids.len() == 1 && saves.is_empty() {
+            let ready = small_take(g, c, mut lead, pos, .Some(ids[0]))?
+            if ready is .Some(command) { line.sent.push((command, 0)) } else {
+                gpu_write_words(g.best, pick_place(c, pos), [ids[0].to_u32()])?
+                let command = small_step(g, s, c, pos, lead.side)?
+                Metal.commit(command)
+                line.sent.push((command, 0))
+            }
+            lead.side = 1-lead.side
+        } else {
+            let _ = small_take(g, c, mut lead, pos, .None)?
+            small_prompt(mut line, g, s, c, lead.side, pos, ids, saves)?
+        }
+        if end < lead.until {
+            let command = small_step(g, s, c, end, lead.side)?
+            lead.next = .Some(NextStep { command: Metal.retain(command), pos: end, started: greedy })
+            if greedy { Metal.commit(command) }
+        }
+        line_wait(mut line, mut timing)?
+    })?
+    timing.wall_ns += std.perf.now_ns()-begun
+    (end-1)%2
+}

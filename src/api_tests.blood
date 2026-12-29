@@ -1,0 +1,98 @@
+namespace brunner
+
+priv fn api_request(extra: str, base: Options = Options {}) -> ApiPrompt needs { TextSystem } fails { Problem, std.json.Bad } {
+    api_prompt(talk([("user", "Hi")], extra), byte_tokenizer()?, base, false)?
+}
+
+// Why a request is refused, or nothing.
+priv fn request_error(extra: str, base: Options = Options {}) -> str needs { TextSystem } {
+    try {
+        let _ = api_request(extra, base)?
+        ""
+    } catch {
+        Problem { message } => message
+        std.json.Bad { at, expected, .. } => "expected $expected near byte $at"
+    }
+}
+
+// What a reply can be under the response format of a request, in the notation
+// of check_replies.
+priv fn check_format(format: str, replies: [str]) needs { std.test.Asserts, TextSystem } fails { Problem, std.json.Bad } {
+    let request = api_request(",\"response_format\":$format")?
+    let .Some(s) = request.options.schema else { std.test.fail_msg("$format gives no schema"); return }
+    for reply in replies { std.test.assert_eq_str(format, judged(s, reply.replace("¦", "").replace("…", ""))?, reply) }
+}
+
+test "a request can bring a schema for its reply" {
+    provide { TextSystem } {
+        for extra in ["", ",\"response_format\":null", ",\"response_format\":{\"type\":\"text\"}"] {
+            assert api_request(extra)?.options.schema.is_none()
+        }
+        let object: Vec<str> = ["{\"a\":[1]}", "¦[1]"]
+        check_format(r#"{"type":"json_object"}"#, object)?
+        check_format(r#"{"type":"json_schema"}"#, object)?
+        check_format(r#"{"type":"json_schema","json_schema":{"name":"x"}}"#, object)?
+        let number: Vec<str> = ["1", "¦{}"]
+        check_format(r#"{"type":"json_object","schema":{"type":"integer"}}"#, number)?
+        for strict in ["", ",\"strict\":true", ",\"strict\":false,\"description\":\"d\""] {
+            check_format("{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\"$strict,\"schema\":{\"type\":\"integer\"}}}", number)?
+        }
+        let refused: Vec<(str, str)> = [
+            (r#"{"type":"grammar"}"#, "unknown response format 'grammar'")
+            (r#"{"type":"json_schema","json_schema":{"schema":{"type":"array","uniqueItems":true}}}"#, "the schema uses 'uniqueItems' at #, which is not supported")
+        ]
+        for case in refused { std.test.assert_eq_str(case.0, request_error(",\"response_format\":${case.0}"), case.1) }
+        for format in ["{}", "[]", "\"json_object\"", r#"{"type":"json_schema","json_schema":[]}"#, r#"{"type":"json_schema","json_schema":{"schema":5}}"#] {
+            std.test.assert_msg(!request_error(",\"response_format\":$format").is_empty(), format)
+        }
+    }
+}
+
+test "a request can ask for more than fits, by any of the server's names" {
+    provide { TextSystem } {
+        let base = Options { names: ["big", "default_model"], capacity: 100, limit: 100 }
+        assert api_request("", base)?.model == "big"
+        assert api_request(",\"model\":\"default_model\"", base)?.model == "default_model"
+        std.test.assert_eq_str("model", request_error(",\"model\":\"blood-runner\"", base), "use model 'big'")
+        let limits: Vec<(str, u64)> = [("", 100), ("\"max_tokens\":64000,", 64000)]
+        for item in limits {
+            assert api_prompt(talk([("user", "Hi")], "", item.0), byte_tokenizer()?, base, false)?.options.limit == item.1
+        }
+        assert request_error(",\"reasoning_effort\":\"none\"").is_empty() && !request_error(",\"reasoning_effort\":\"low\"").is_empty()
+        // Clients look for these words.
+        assert request_error("", Options { capacity: 40 }).contains("maximum context length of 40 tokens")
+    }
+}
+
+// The tokens of a conversation whose first message has this role and content.
+priv fn api_ids(role: str, content: str) -> Vec<u64> needs { TextSystem } fails { Problem, std.json.Bad } {
+    let body = "{\"messages\":[{\"role\":\"$role\",\"content\":$content},{\"role\":\"user\",\"content\":\"Hi\"}]}"
+    api_prompt(std.bytes.of_str(body), byte_tokenizer()?, Options {}, false)?.prompt.ids
+}
+
+test "a request can have its texts in lists and settings that are off" {
+    provide { TextSystem } {
+        let plain = api_ids("system", "\"Be brief.\"")?
+        let list = r#"[{"type":"text","text":"Be "},{"type":"text","text":"brief."}]"#
+        assert api_ids("system", list)? == plain && api_ids("developer", list)? == plain && api_ids("user", list)? != plain
+        assert api_ids("system", "[]")? == api_ids("system", "\"\"")?
+        for part in [r#"{"type":"image_url","image_url":{"url":"data:"}}"#, r#"{"type":"text"}"#, "\"Be brief.\""] {
+            let got: Option<Vec<u64>> = try api_ids("user", "[$part]")
+            std.test.assert_msg(got.is_none(), part)
+        }
+        for name in ["tools", "logprobs", "metadata"] {
+            for off in ["null", "false", "[]", "{}", "[ ]", "{\n}"] { std.test.assert_eq_str(name, request_error(",\"$name\":$off"), "") }
+            for on in ["true", "[1]", "{\"a\":1}", "0", "\"\""] {
+                std.test.assert_eq_str(name, request_error(",\"$name\":$on"), "unsupported request field '$name'")
+            }
+        }
+    }
+}
+
+test "the server takes this Mac's own names only, and lists its models" {
+    for host in ["127.0.0.1", "localhost:80", "host.docker.internal", "host.docker.internal:80"] { assert is_local(host, 80) }
+    for host in ["", "example.com", "localhost:81", "host.docker.internal.example.com", "127.0.0.1.example.com:80"] { assert !is_local(host, 80) }
+    let list = model_list(["a", "b\"c"])
+    let at = std.json.Cursor.new(list).field("data")?
+    assert at.index(0)?.field("id")?.as_str()? == "a" && at.index(1)?.field("id")?.as_str()? == "b\"c"
+}

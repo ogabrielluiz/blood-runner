@@ -1,0 +1,136 @@
+namespace brunner
+
+priv const PERSON: str = r#"{"type":"object","properties":{"name":{"type":"string","maxLength":6},"age":{"type":"integer","minimum":0,"maximum":130},"mood":{"enum":["good","bad",null]},"tags":{"type":"array","items":{"type":"string","pattern":"^[a-z]{1,3}$"},"maxItems":2}},"required":["name","age","mood"]}"#
+
+priv fn json_request(messages: [(str, str)], schema: str, extra: str = "") -> str {
+    talk(messages, ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":$schema}}$extra", "\"max_tokens\":800,")
+}
+
+// These models have learned nothing, so the guide alone makes their replies
+// whole.
+priv fn check_json_talk(engine: Engine, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+    let t = byte_tokenizer()?
+    let person = schema_of(PERSON)?
+    let list: Vec<(str, str)> = [("system", RULES), ("user", FIRST)]
+    let texts: Vec<str> = []
+    for run in 0..6 {
+        let extra = if run == 0 { "" } else { ",\"temperature\":1.5,\"seed\":$run" }
+        let body = json_request(list, PERSON, extra)
+        let reply = ask(engine, t, mut s, body)?
+        std.test.assert_eq_str("run $run", judged(person, reply.text)?, reply.text)
+        // Nothing can follow the last bracket, so no token is spent on the end.
+        assert reply.finish_reason == "stop" && reply.stop_id.is_none()
+        assert ask(engine, t, mut s, body.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == reply.output_ids
+        texts.push(reply.text.clone())
+    }
+    assert texts[1] != texts[2]
+
+    // The conversation goes on from such a reply, with or without a schema.
+    let next = list.clone()
+    next.push(("assistant", texts[0].clone()))
+    next.push(("user", SECOND))
+    for body in [talk(next), json_request(next, r#"{"type":"integer","minimum":1,"maximum":50}"#)] {
+        let known = ask(engine, t, mut s, body)?
+        assert known.cached_tokens > 0
+        assert ask(engine, t, mut s, body.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == known.output_ids
+    }
+
+    // The caller hears of every token, even within a character. That is how the
+    // server notices a client that has left.
+    let signs = json_request(list, r#"{"const":"é😀"}"#)
+    assert ask(engine, t, mut s, signs, 8)?.output_ids.len() == 8
+    std.test.assert_eq_str("left", ask_failure(engine, t, mut s, signs, 7)?, "the client is gone")
+
+    // No text of two characters matches this pattern.
+    let stuck = json_request(list, r#"{"type":"string","pattern":"^abc$","maxLength":2}"#)
+    std.test.assert_eq_str("stuck", ask_failure(engine, t, mut s, stuck, 1000)?, "the reply cannot go on, because no token fits the schema here")
+    assert s.pos == 0
+    // The first bracket has too many meanings here, so the caller never sees it.
+    let choices = "{\"const\":{}}"
+    for i in 0..256 { choices.push(",{\"properties\":{\"f$i\":{}},\"required\":[\"f$i\"]}") }
+    let crowded = json_request(list, "{\"anyOf\":[$choices]}")
+    std.test.assert_eq_str("crowded", ask_failure(engine, t, mut s, crowded, 0)?, "the schema leaves more than 256 ways to read the reply")
+    assert ask(engine, t, mut s, json_request(list, PERSON))?.text == texts[0]
+}
+
+// Why a request gets no reply, or nothing.
+priv fn ask_failure(engine: Engine, t: Tokenizer, mut s: Session, body: str, parts: u64) -> str needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { blas.Error, std.json.Bad } {
+    try {
+        let _ = ask(engine, t, mut s, body, parts)?
+        ""
+    } catch {
+        Problem { message } => message
+        _ => ?
+    }
+}
+
+test "every reply under a schema is whole and fits" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        for kind in 0..3 {
+            let c = talk_config(kind)
+            c.limit = 1024
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 1024)?
+            check_json_talk(engine, mut s)?
+        }
+    }
+}
+
+test "every reply under a schema is whole and fits on Metal too" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let _ = owned_gpu(found, "find a GPU")?
+        for kind in 0..3 {
+            let c = talk_config(kind)
+            c.limit = 1024
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 1024, true)?
+            s.gpu = .Some(gpu_session(move src, c, 1024)?)
+            check_json_talk(engine, mut s)?
+        }
+    }
+}
+
+// As many tokens as the small Qwen4 has, some with several parts of a value.
+priv fn json_tokenizer() -> Tokenizer fails { Problem } {
+    let t = byte_tokenizer()?
+    for piece in ["{\"", "\":", "\": ", "\": \"", "\", \"", "\"}", ", \"", "\n", "\n  \"", " {", " [", " [\"", "\"]", "]}", "null", " null", "name", "age", "mood", "good"] {
+        t.pieces.push(std.bytes.of_str(piece))
+    }
+    while t.pieces.len() < 512 { t.pieces.push(std.bytes.of_str("${t.pieces.len()%130}")) }
+    t
+}
+
+@tag("slow")
+test "guesses change nothing in a small Qwen4's reply under a schema" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            if !small_guesses(s)? { std.test.skip("no early writes") }
+            let t = json_tokenizer()?
+            let person = schema_of(PERSON) catch { _ => { fail Problem { message: "bad schema" } } }
+            let prompt = Prompt { ids: small_tokens(60, 41) }
+            for run in 0..4 {
+                let opts = Options { limit: 800, schema: .Some(person.clone()), temperature: if run == 0 { 0.0 } else { 1.0 }, top_k: 40 }
+                let texts: Vec<str> = []
+                for rest in [0u64, 1000000] {
+                    forget(mut s)
+                    s.ahead.rest = rest
+                    let rng = std.rand.seeded(run)
+                    let reply = generate(engine, t, opts, mut s, mut rng, prompt, 0, 0.0, { _ => })?
+                    assert reply.finish_reason == "stop" && (s.timing.guesses > 0) == (rest == 0)
+                    std.test.assert_eq_str("run $run", judged(person, reply.text)?, reply.text)
+                    texts.push(reply.text.clone())
+                }
+                assert texts[0] == texts[1]
+                s.ahead.rest = 0
+            }
+        })?
+    }
+}

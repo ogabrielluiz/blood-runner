@@ -1,0 +1,466 @@
+namespace brunner
+
+// What a kernel test needs: a GPU, a queue and the compiled Qwen4 kernels.
+@derive(Copy)
+priv struct Bench {
+    priv d: GpuObject
+    priv queue: GpuObject
+    priv lib: GpuObject
+}
+
+priv fn kernel_bench() -> Bench needs { std.test.Asserts, Metal, TextSystem } fails { Problem } {
+    let found = Metal.acquire()
+    if !found.is_some() { std.test.skip("no Metal device") }
+    let d = owned_gpu(found, "find a GPU")?
+    if !has_tiles(d) { std.test.skip("no Metal 4") }
+    Bench { d, queue: owned_gpu(Metal.queue(d), "create queue")?, lib: q4_library(d)? }
+}
+
+// Hold a buffer that kernels only know by its address.
+priv fn reach(b: Bench, buffer: GpuObject) needs { Metal } fails { Problem } {
+    let set = gpu_set(b.d)?
+    Metal.include(set, buffer)
+    gpu_hold(set, b.queue)
+}
+
+// Run one kernel by itself, with each buffer bound to the given slot.
+priv fn run_kernel(b: Bench, name: str, buffers: [(u64, GpuObject)], args: Args, groups: u64, batch: u64, threads: u64)
+    needs { Metal, TextSystem } fails { Problem } {
+    let kernel = gpu_pipeline(b.d, b.lib, name)?
+    let work = gpu_command(b.queue)?
+    for item in buffers { Metal.bind(work.1, item.1, 0, item.0) }
+    dispatch(work.1, kernel, args, groups, batch, threads)
+    complete_gpu(work.0, work.1)?
+}
+
+priv fn gpu_words(d: GpuObject, words: [u32]) -> GpuObject needs { Metal, std.Unsafe } fails { Problem } {
+    let buffer = gpu_buffer(d, words.len())?
+    gpu_write_words(buffer, 0, words)?
+    buffer
+}
+
+priv fn floats_of(buffer: GpuObject, count: u64) -> Vec<f32> needs { Metal } {
+    let values: Vec<f32> = Vec.filled(count, 0.0)
+    gpu_output(buffer, mut values)
+    move values
+}
+
+priv fn words_of(buffer: GpuObject, count: u64) -> Vec<u32> needs { Metal } {
+    let words: Vec<u32> = Vec.filled(count, 0)
+    let _ = Metal.peek(mut words, Metal.contents(buffer), count*4)
+    move words
+}
+
+// Multiples of 1/8 between -2 and 2, which half floats hold exactly.
+priv fn noise(i: u64) -> f32 { ((i*37+i/7*11+i/251*5)%32).to_f32()/8.0-2.0 }
+
+priv fn noises(count: u64, scale: f32 = 1.0) -> Vec<f32> {
+    let values: Vec<f32> = []
+    for i in 0..count { values.push(noise(i)*scale) }
+    move values
+}
+
+// The half float for a value that has one, as a word's lower or upper part.
+priv fn half_bits(x: f32) -> u32 {
+    if x == 0.0 { return 0 }
+    if std.f32.is_nan(x) { return 0x7E00 }
+    let bits = x.to_bits()
+    ((bits >> 16) & 0x8000) | (((bits >> 13) & 0x3FFFF)-0x1C000)
+}
+
+priv fn silu(x: f32) -> f32 { x/(1.0+std.f32.exp(-x)) }
+
+// Unlike those of quant_bytes, these blocks differ between rows and experts.
+priv fn mixed_bytes(format: Format, stride: u64, count: u64) -> Vec<u8> {
+    let bytes = quant_bytes(format, stride, count)
+    let fixed: u64 = if format is .Q8 { 2 } else { 4 }
+    let end = if format is .Q6K { stride-2 } else { stride }
+    for i in 0..count {
+        for j in fixed..end {
+            bytes[i*stride+j] = ((bytes[i*stride+j].to_u64()+i*41+i/256*7)%256).to_u8()
+        }
+    }
+    move bytes
+}
+
+priv fn row_of(data: [u8], format: Format, span: u64, row: u64, cols: u64) -> Vec<f32> fails { Problem } {
+    decode_tensor(data, Tensor { offset: row*span, end: (row+1)*span, format, rows: 1, cols })?
+}
+
+// The dot product and the sum of its absolute terms, which bounds the error.
+priv fn dot_of(w: [f32], x: [f32], start: u64) -> (f32, f32) {
+    let sum: f64 = 0.0
+    let size: f64 = 0.0
+    for j in 0..w.len() {
+        let v = w[j].to_f64()*x[start+j].to_f64()
+        sum += v
+        size += std.f64.abs(v)
+    }
+    (sum.to_f32(), size.to_f32())
+}
+
+test "a prompt's picks are sorted by expert and keep the order of their tokens" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let n: u64 = 75
+        let routes: Vec<u32> = []
+        for t in 0..n {
+            for k in 0..8 {
+                // Every token picks expert 7, whose picks fill several bundles.
+                let expert = if k == 3 { 7 } else { 8+k*30+(t*(k+1))%30 }
+                routes.push(expert.to_u32())
+                routes.push(0)
+            }
+        }
+        // Some experts are missing, among them the seventh, or none, or all.
+        let cases: Vec<(u64, u32)> = [(32, 0x5A3C0FA5), (64, 0), (33, 0xFFFFFFFF)]
+        for item in cases {
+            let size = item.0
+            let order: Vec<u32> = []
+            let now: Vec<u32> = []
+            let later: Vec<u32> = []
+            for e in 0..256 {
+                let at = order.len()
+                for i in 0..n*8 { if routes[2*i].to_u64() == e { order.push(i.to_u32()) } }
+                while at < order.len() {
+                    for word in [e, at, std.num.min(size, order.len()-at)] {
+                        if (item.1 >> (e%32).to_u32()) & 1 == 1 { later.push(word.to_u32()) } else { now.push(word.to_u32()) }
+                    }
+                    at += size
+                }
+            }
+            let picks = gpu_buffer(b.d, n*8)?
+            let places = gpu_buffer(b.d, n*8)?
+            let most = most_bundles(n)
+            let bundles = gpu_buffer(b.d, 2*3*most)?
+            let shifts: Vec<u32> = Vec.filled(20, item.1)
+            let groups = gpu_words(b.d, shifts)?
+            run_kernel(b, "prompt_group", [
+                (0, gpu_words(b.d, routes)?), (2, picks), (3, places), (4, bundles), (6, groups)
+            ], Args { a: n.to_u32(), b: size.to_u32(), c: most.to_u32() }, 1, 1, 32)?
+            let found = words_of(places, n*8)
+            for j in 0..n*8 { assert found[order[j].to_u64()].to_u64() == j }
+            assert words_of(picks, n*8) == order
+            let all = words_of(bundles, 2*3*most)
+            assert all.slice(0, now.len()) == now && all.slice(3*most, 3*most+later.len()) == later
+            let first = (now.len()/3).to_u32()
+            let second = (later.len()/3).to_u32()
+            assert words_of(groups, 12) == [8, first, 1, 32, first, 1, 8, second, 1, 32, second, 1]
+        }
+    }
+}
+
+// The first bundle needs both halves of a tile and the second only one. The
+// gate and up weights overlap by all but one expert, so that a mix-up shows.
+test "Qwen4 expert bundles agree with independent unpacked dots" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let cases: Vec<(str, Format, u64, u64, u64)> = [
+            ("prompt_gate_up_32", .IQ4XS, 512, 2048, 32), ("prompt_gate_up_64", .IQ4XS, 512, 2048, 64)
+            ("prompt_down_32", .Q4K, 2048, 512, 32), ("prompt_down_64", .Q4K, 2048, 512, 64)
+        ]
+        for item in cases {
+            let gated = item.1 is .IQ4XS
+            let rows = item.2
+            let cols = item.3
+            let stride: u64 = if gated { 136 } else { 144 }
+            let span = cols/256*stride
+            let data = mixed_bytes(item.1, stride, 4*rows*cols/256)
+            let weights = gpu_upload(b.d, data)?
+            reach(b, weights)?
+            let count = item.4+8
+            let split = item.4-2
+            let x = noises(count*cols, if gated { 1.0/1024.0 } else { 1.0 })
+            // The last bundle can start at the last pick and still reads 32 rows.
+            assert pick_rows(count/8) >= count-1+32
+            while x.len() < pick_rows(count/8)*cols { x.push(std.f32.NAN) }
+            let halves: Vec<u32> = []
+            for i in 0..x.len()/2 { halves.push(half_bits(x[2*i]) | (half_bits(x[2*i+1]) << 16)) }
+            let input = if gated { gpu_words(b.d, halves)? } else { gpu_floats(b.d, x)? }
+            let bundles: Vec<u32> = [2, 0, split.to_u32(), 1, split.to_u32(), 10]
+            let found: Vec<u32> = []
+            // The up weights start one expert after the gate weights.
+            for e in 0..3 { for shift in [0u64, 1, 0] { push_address(mut found, Metal.address(weights)+(e+shift)*rows*span) } }
+            let blank: Vec<f32> = Vec.filled((count+1)*rows, -2.0)
+            let out = gpu_floats(b.d, blank)?
+            let kernel = gpu_pipeline(b.d, b.lib, item.0)?
+            let work = gpu_command(b.queue)?
+            Metal.bind(work.1, gpu_words(b.d, found)?, 0, 0)
+            Metal.bind(work.1, input, 0, if gated { 2 } else { 1 })
+            Metal.bind(work.1, gpu_words(b.d, bundles)?, 0, 3)
+            Metal.bind(work.1, out, 0, 4)
+            dispatch(work.1, kernel, Args {}, rows/64, 2, 128)
+            complete_gpu(work.0, work.1)?
+            let actual = floats_of(out, blank.len())
+            for row in 0..rows {
+                assert actual[count*rows+row] == -2.0
+                for part in 0..2 {
+                    let slot = 2-part
+                    let first = row_of(data, item.1, span, slot*rows+row, cols)?
+                    let second = if gated { row_of(data, item.1, span, (slot+1)*rows+row, cols)? } else { [] }
+                    for pick in if part == 0 { 0..split } else { split..count } {
+                        if (pick*5+row)%29 != 0 { continue }
+                        let a = dot_of(first, x, pick*cols)
+                        let expected = a.0
+                        let allowed = a.1
+                        if gated {
+                            let u = dot_of(second, x, pick*cols)
+                            expected = silu(a.0)*u.0
+                            allowed = 1.1*a.1*std.f32.abs(u.0)+std.f32.abs(silu(a.0))*u.1
+                        }
+                        assert std.f32.abs(actual[pick*rows+row]-expected) <= 0.0006*allowed+0.00001
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "every token gets back the weighted outputs of its own experts" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let n: u64 = 3
+        let picks: Vec<u32> = Vec.filled(n*8, 0)
+        let places: Vec<u32> = []
+        let routes: Vec<u32> = []
+        for i in 0..n*8 {
+            let place = (i*7+5)%(n*8)
+            places.push(place.to_u32())
+            picks[place] = i.to_u32()
+            routes.push(255)
+            routes.push(((i%8+1).to_f32()/64.0).to_bits())
+        }
+        let x = noises(n*2048)
+        let gathered = gpu_buffer(b.d, n*8*1024)?
+        run_kernel(b, "prompt_gather", [(0, gpu_floats(b.d, x)?), (1, gpu_words(b.d, picks)?), (2, gathered)], Args {}, 4, n*8, 128)?
+        let halves = words_of(gathered, n*8*1024)
+        for place in 0..n*8 {
+            let from = picks[place].to_u64()/8*2048
+            for j in 0..1024 {
+                assert halves[place*1024+j] == half_bits(x[from+2*j]) | (half_bits(x[from+2*j+1]) << 16)
+            }
+        }
+        let outputs = noises(n*8*2048, 3.0)
+        let shared = noises(n*2048, -5.0)
+        let gates: Vec<f32> = [-1.5, 0.0, 2.0]
+        let sum = gpu_floats(b.d, shared)?
+        run_kernel(b, "prompt_combine", [
+            (0, gpu_floats(b.d, outputs)?), (1, gpu_words(b.d, places)?), (2, gpu_words(b.d, routes)?), (3, gpu_floats(b.d, gates)?), (4, sum)
+        ], Args {}, 4, n, 128)?
+        let actual = floats_of(sum, n*2048)
+        for t in 0..n {
+            for j in 0..2048 {
+                let expected = shared[t*2048+j]/(1.0+std.f32.exp(-gates[t]))
+                for k in 0..8 { expected += (k+1).to_f32()/64.0*outputs[places[t*8+k].to_u64()*2048+j] }
+                assert std.f32.abs(actual[t*2048+j]-expected) < 0.00001
+            }
+        }
+    }
+}
+
+test "Qwen4 prompt queries are normalized, rotated and grouped by key head" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let n: u64 = 3
+        let both = noises(n*16*512)
+        let scale: Vec<f32> = []
+        for i in 0..256 { scale.push(0.5+i.to_f32()/256.0) }
+        let rope: Vec<f32> = []
+        for i in 0..n*64 { rope.push(noise(i*3)/2.0) }
+        let eps: f32 = 0.000001
+        let out = gpu_buffer(b.d, n*4096)?
+        run_kernel(b, "prompt_queries", [
+            (0, gpu_floats(b.d, both)?), (1, gpu_floats(b.d, scale)?), (2, gpu_floats(b.d, rope)?), (3, out)
+        ], Args { a: n.to_u32(), b: eps.to_bits() }, 16, n, 32)?
+        let actual = floats_of(out, n*4096)
+        for t in 0..n {
+            for head in 0..16 {
+                let q: Vec<f32> = []
+                let square: f32 = 0.0
+                for j in 0..256 {
+                    let v = both[(t*16+head)*512+j]
+                    square += v*v
+                    q.push(v*scale[j])
+                }
+                let rms = std.f32.sqrt(square/256.0+eps)
+                for j in 0..256 {
+                    let v = q[j]
+                    if j < 32 { v = q[j]*rope[t*64+j]-q[j+32]*rope[t*64+j+32] }
+                    else if j < 64 { v = q[j]*rope[t*64+j-32]+q[j-32]*rope[t*64+j] }
+                    assert std.f32.abs(actual[((head/8*n+t)*8+head%8)*256+j]-v/rms) < 0.00001
+                }
+            }
+        }
+    }
+}
+
+// Past 2,051 visible keys a token only sees the chosen pools and the last
+// incomplete one. Nobody chooses from the third block of 128 keys, so it is
+// not even read, or from the last block, whose incomplete pool still counts.
+// Every other token also ignores the first block, which its neighbors need.
+// Unread keys and those past the last token are not numbers. Scores grow
+// along the prompt for some heads and fall for others.
+test "Qwen4 prompt attention sees the chosen keys up to each token and no others" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let n: u64 = 6
+        let starts: Vec<u64> = [0, 125, 2048, 2055]
+        for pos in starts {
+            let words = (pos+n+127)/128
+            let chosen: Vec<u32> = Vec.filled(n*words, 0)
+            for t in 0..n {
+                for p in 0..(pos+t+1)/4 {
+                    if p/32 == 2 || p/32 == 16 || (p < 32 && t%2 == 0) { continue }
+                    if (p*7+t)%5 > 0 { chosen[t*words+p/32] |= 1u32 << (p%32).to_u32() }
+                }
+            }
+            let rows = (pos+n+127)/128*128
+            let keys: Vec<f32> = Vec.filled(rows*512, std.f32.NAN)
+            let values: Vec<f32> = Vec.filled(rows*512, std.f32.NAN)
+            for i in 0..pos+n {
+                if pos > 2050 && i/128 == 2 { continue }
+                let slope = 6.0*i.to_f32()/(pos+n).to_f32()
+                for j in 0..512 {
+                    keys[i*512+j] = if j%256 == 0 { slope } else { noise(i*512+j)/8.0 }
+                    values[i*512+j] = noise(i*77+j*5)
+                }
+            }
+            let queries = noises(n*4096, 0.5)
+            for h in 0..n*16 { queries[h*256] = if h%3 == 0 { -16.0 } else { 16.0 } }
+            // The last four tokens are read as a whole.
+            while queries.len() < (n+(n+3)/4*4)*2048 { queries.push(std.f32.NAN) }
+            let both = noises(n*16*512)
+            let out = gpu_buffer(b.d, n*4096)?
+            run_kernel(b, "prompt_attend", [
+                (0, gpu_floats(b.d, queries)?), (1, gpu_floats(b.d, keys)?), (2, gpu_floats(b.d, values)?)
+                (3, gpu_words(b.d, chosen)?), (4, gpu_floats(b.d, both)?), (6, out)
+            ], Args { a: pos.to_u32(), b: n.to_u32(), c: words.to_u32() }, (n+3)/4, 2, 128)?
+            let actual = floats_of(out, n*4096)
+            let heads: Vec<u64> = if pos > 2000 { [0, 7, 8, 13] } else { [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] }
+            for t in 0..n {
+                let seen = pos+t+1
+                for head in heads {
+                    let side = head/8
+                    let q = queries.view_of()[((side*n+t)*8+head%8)*256..((side*n+t)*8+head%8+1)*256]
+                    let sum: Vec<f64> = Vec.filled(256, 0.0)
+                    let total: f64 = 0.0
+                    for i in 0..seen {
+                        let p = i/4
+                        if seen >= 2052 && p < seen/4 && (chosen[t*words+p/32] >> (p%32).to_u32()) & 1 == 0 { continue }
+                        let score = dot_of(q, keys, i*512+side*256).0
+                        let weight = std.f64.exp(score.to_f64()/16.0)
+                        total += weight
+                        for j in 0..256 { sum[j] += weight*values[i*512+side*256+j].to_f64() }
+                    }
+                    for j in 0..256 {
+                        let gate = both[(t*16+head)*512+256+j]
+                        let expected = (sum[j]/total).to_f32()/(1.0+std.f32.exp(-gate))
+                        assert std.f32.abs(actual[(t*16+head)*256+j]-expected) < 0.002
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Two prompts in a row, the first from position zero, where old memory from
+// another conversation must not count.
+test "Qwen4 recurrent memory continues across prompts and starts out empty" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let stale: Vec<f32> = Vec.filled(4096*128, 9.0)
+        let memory = gpu_floats(b.d, stale)?
+        let columns: Vec<u64> = [0, 9, 127, 128, 2047, 2048, 4095]
+        let states: Vec<f32> = Vec.filled(columns.len()*128, 0.0)
+        let pos: u64 = 0
+        let sizes: Vec<u64> = [5, 3]
+        for n in sizes {
+            let qkv = noises(n*8192, 0.0625)
+            for t in 0..n { qkv[t*8192+5] = pos.to_f32()/16.0 }
+            let decay: Vec<f32> = []
+            let beta: Vec<f32> = []
+            for i in 0..n*32 {
+                decay.push(0.5+(i%16).to_f32()/32.0)
+                beta.push((i*5%16).to_f32()/16.0)
+            }
+            let out = gpu_buffer(b.d, n*4096)?
+            run_kernel(b, "prompt_scan", [
+                (0, gpu_floats(b.d, qkv)?), (1, gpu_floats(b.d, decay)?), (2, gpu_floats(b.d, beta)?), (3, memory), (4, out)
+            ], Args { a: n.to_u32(), b: pos.to_u32() }, 128, 1, 128)?
+            let actual = floats_of(out, n*4096)
+            for t in 0..n {
+                for i in 0..columns.len() {
+                    let column = columns[i]
+                    let head = column/128
+                    let query = t*8192+head%16*128
+                    let fade = decay[t*32+head]
+                    let found: f32 = 0.0
+                    for j in 0..128 { found += qkv[query+2048+j]*states[i*128+j]*fade }
+                    let step = (qkv[t*8192+4096+column]-found)*beta[t*32+head]
+                    let expected: f32 = 0.0
+                    for j in 0..128 {
+                        states[i*128+j] = states[i*128+j]*fade+qkv[query+2048+j]*step
+                        expected += qkv[query+j]*states[i*128+j]
+                    }
+                    assert std.f32.abs(actual[t*4096+column]-expected) < 0.00001
+                }
+            }
+            pos += n
+        }
+    }
+}
+
+// The kernel for generated tokens shares the ring with the one for prompts, so
+// let them take turns. Old values from another conversation must not count.
+test "Qwen4 causal filter agrees between prompts and generated tokens" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let input = noises(12*8192)
+        let filter = noises(8192*4, 0.25)
+        let weights = gpu_floats(b.d, filter)?
+        let zeros = gpu_buffer(b.d, 128)?
+        let parts: Vec<Vec<u64>> = [[1, 1, 1, 1, 1, 1], [2, 1, 1, 5, 1], [1, 3, 2, 4, 1], [3, 2, 2, 5]]
+        for sizes in parts {
+            let stale: Vec<f32> = Vec.filled(4*8192, 64.0)
+            let ring = gpu_floats(b.d, stale)?
+            let rows = gpu_buffer(b.d, KEPT_ROWS)?
+            let pos: u64 = 0
+            for n in sizes {
+                let qkv = gpu_floats(b.d, input.view_of()[pos*8192..(pos+n)*8192])?
+                let args = Args { a: pos.to_u32(), b: n.to_u32() }
+                let few = n < 3
+                if few { run_kernel(b, "step_conv", [(0, qkv), (1, weights), (2, ring), (3, zeros), (4, rows), (6, zeros), (7, zeros)], args, 16, 1, 128)? }
+                else { run_kernel(b, "prompt_conv", [(0, qkv), (1, weights), (2, ring)], args, 64, 1, 128)? }
+                let actual = if few { floats_of(rows, KEPT_ROWS) } else { floats_of(qkv, n*8192) }
+                // The first kernel also normalizes queries and keys, and keeps
+                // the last four tokens apart from each other.
+                for t in 0..n {
+                    let at = if few { (pos+t)%4*KEPT_ROWS/4 } else { t*8192 }
+                    let first: u64 = if few { 4096 } else { 0 }
+                    for i in first..8192 {
+                        let sum: f32 = 0.0
+                        for k in 0..4 {
+                            if pos+t+k >= 3 { sum += input[(pos+t+k-3)*8192+i]*filter[i*4+k] }
+                        }
+                        assert std.f32.abs(actual[at+i]-silu(sum)) < 0.00001
+                    }
+                }
+                pos += n
+            }
+        }
+    }
+}

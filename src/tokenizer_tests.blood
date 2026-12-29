@@ -1,0 +1,27 @@
+namespace brunner
+
+test "Qwen split preserves spaces, unicode, contractions, digit boundaries" {
+    let scanner = splitter()?
+    let text = "Hello, São Paulo's 42!\n\n世界"
+    let pieces: Vec<str> = ["Hello", ",", " São", " Paulo", "'s", " ", "4", "2", "!\n\n", "世界"]
+    let start: u64 = 0
+    for piece in pieces {
+        let end = regex.end(scanner, text, start)
+        assert text[start..end] == piece
+        start = end
+    }
+    assert start == text.len()
+}
+
+test "GPT byte alphabet is a bijection including spaces and newlines" {
+    let a = byte_alphabet()
+    let seen: Vec<bool> = Vec.filled(256, false)
+    for b in a {
+        if b < 256 {
+            assert !seen[b]
+            seen[b] = true
+        }
+    }
+    for flag in seen { assert flag }
+    assert piece_bytes("ĠaĊ", a)? == std.bytes.of_str(" a\n")
+}

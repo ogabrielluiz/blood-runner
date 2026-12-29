@@ -1,0 +1,204 @@
+namespace brunner
+
+// Why a schema is refused, or nothing.
+priv fn refusal(source: str) -> str {
+    try {
+        let _ = schema_of(source)?
+        ""
+    } catch {
+        Problem { message } => message
+        std.json.Bad { at, expected, .. } => "expected $expected near byte $at"
+    }
+}
+
+test "rules that the guide cannot promise are refused by name and place" {
+    for word in ["not", "if", "then", "else", "patternProperties", "minProperties", "maxProperties", "dependentRequired", "dependentSchemas",
+        "dependencies", "unevaluatedProperties", "unevaluatedItems", "contains", "minContains", "maxContains", "$$dynamicRef", "$$recursiveRef"] {
+        let message = "the schema uses '$word' at #/properties/a, which is not supported"
+        std.test.assert_eq_str(word, refusal("{\"properties\":{\"a\":{\"$word\":{}}}}"), message)
+    }
+    let cases: Vec<(str, str)> = [
+        (r#"{"type":"array","uniqueItems":true}"#, "the schema uses 'uniqueItems' at #, which is not supported")
+        (r#"{"type":"object","propertyNames":{"pattern":"^a"}}"#, "the schema uses 'pattern' for property names at #, which is not supported")
+        (r#"{"anyOf":[{"type":"null"},{"type":"text"}]}"#, "unknown type 'text' at #/anyOf/1")
+        (r#"{"$ref":"https://example.com/a.json"}"#, "the schema refers to 'https://example.com/a.json', and only references like '#/$$defs/name' are supported")
+        (r##"{"items":{"$ref":"#/$defs/x"}}"##, "the schema has nothing at '#/$$defs/x'")
+        (r#"{"multipleOf":0}"#, "the step of 'multipleOf' at # is not supported")
+        (r#"{"multipleOf":100.5}"#, "the step of 'multipleOf' at # is not supported")
+        (r#"{"multipleOf":0.12345678901234567}"#, "the step of 'multipleOf' at # is not supported")
+        (r#"{"allOf":[{"type":"integer"},{"multipleOf":2.5}]}"#, "a number has to be a multiple of two steps, which is not supported")
+        (r#"{"properties":{"a":{},"a":{}}}"#, "the schema has 'a' twice at #")
+        (r#"{"items":{"allOf":[{}],"allOf":[{}]}}"#, "the schema has 'allOf' twice at #/items")
+        (r#"{"type":"string","type":null}"#, "the schema has 'type' twice at #")
+        (r#"{"type":null,"type":"string"}"#, "the schema has 'type' twice at #")
+        (r#"{"propertyNames":{"enum":["a"],"enum":["b"]}}"#, "the schema has 'enum' twice at #/propertyNames")
+        (r##"{"$defs":{"a":{"enum":["a"]}},"propertyNames":{"$ref":"#/$defs/a","enum":["b"]}}"##, "the schema uses '$$ref' for property names at #, which is not supported")
+        (r#"{"properties":{},"required":["a"],"additionalProperties":false}"#, "the schema requires 'a' at # and rules it out")
+    ]
+    for case in cases { std.test.assert_eq_str(case.0, refusal(case.0), case.1) }
+    assert refusal(r#"{"properties":{"a":{"pattern":"("}}}"#).starts_with("the pattern at #/properties/a is not supported: ")
+    std.test.assert_eq_str("no class", refusal(r#"{"pattern":"^[].]$"}"#), "the pattern at # has an empty class")
+    // The end of a text and the bell in other languages, nothing in JavaScript.
+    for pattern in [r"^a\\z", r"\\a", r"^[\\a]$", r"^[b-\\z]$"] {
+        std.test.assert_eq_str(pattern, refusal("{\"pattern\":\"$pattern\"}"), "the pattern at # is not supported: an unknown escape")
+    }
+    assert refusal(r#"{"type":"array","uniqueItems":false}"#).is_empty()
+}
+
+test "a schema that no value fits is refused" {
+    let schemas: Vec<str> = [
+        "false"
+        r##"{"type":"object","properties":{"me":{"$ref":"#"}},"required":["me"]}"##
+        r##"{"$ref":"#"}"##
+        r#"{"enum":[]}"#
+        r#"{"type":"integer","enum":["a",1.5]}"#
+        r#"{"type":"integer","minimum":5,"maximum":4}"#
+        r#"{"type":"integer","minimum":1.2,"maximum":1.9}"#
+        r#"{"type":"number","minimum":3,"exclusiveMaximum":3}"#
+        r#"{"type":"integer","multipleOf":7,"minimum":8,"maximum":13}"#
+        r#"{"type":"string","minLength":3,"maxLength":2}"#
+        r#"{"type":"array","minItems":2,"maxItems":1}"#
+        r#"{"type":"array","items":false,"minItems":1}"#
+        r#"{"allOf":[{"type":"string"},{"type":"number"}]}"#
+        r#"{"properties":{"a":{"const":1,"type":"string"}},"required":["a"]}"#
+        // Values with more digits than the guide counts.
+        r#"{"type":"integer","const":9e-17}"#
+        r#"{"maximum":1e-16,"const":1.1e-16}"#
+        r#"{"multipleOf":1e-16,"const":1.1e-16}"#
+        r#"{"type":"integer","enum":[12345678901234567890.5]}"#
+        r#"{"multipleOf":8,"const":10000000000000000001}"#
+    ]
+    for source in schemas { std.test.assert_eq_str(source, refusal(source), "no value fits the schema") }
+}
+
+// A request brings its schema from outside, so nothing in it may stop the
+// server.
+test "a schema with values of the wrong kind is refused, not trusted" {
+    let schemas: Vec<str> = [
+        "5", "[]", r#""a""#
+        r#"{"type":5}"#, r#"{"type":[5]}"#, r#"{"properties":[]}"#, r#"{"properties":{"a":5}}"#, r#"{"required":"a"}"#, r#"{"required":[1]}"#
+        r#"{"enum":"a"}"#, r#"{"anyOf":{}}"#, r#"{"allOf":5}"#, r#"{"items":5}"#, r#"{"prefixItems":{}}"#, r#"{"additionalProperties":5}"#
+        r#"{"propertyNames":5}"#, r#"{"$ref":5}"#, r#"{"pattern":5}"#, r#"{"format":{}}"#, r#"{"minLength":"2"}"#, r#"{"maxLength":1.5}"#
+        r#"{"minItems":-1}"#, r#"{"minimum":"3"}"#, r#"{"exclusiveMaximum":[1]}"#, r#"{"multipleOf":"2"}"#, r#"{"uniqueItems":"yes"}"#
+    ]
+    for source in schemas { std.test.assert_msg(!refusal(source).is_empty(), source) }
+}
+
+// As many copies of a part, each with its number in the place of @.
+priv fn numbered(count: u64, part: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0..count { parts.push(part.replace("@", "$i")) }
+    std.text.join(parts, ",")
+}
+
+// A short request can still ask for gigabytes or minutes of work.
+test "a schema that takes too much work is refused" {
+    let long = "\"${std.text.repeat("a", 600000)}\""
+    assert !refusal("${std.text.repeat("{\"items\":", 150)}{}${std.text.repeat("}", 150)}").is_empty()
+    std.test.assert_eq_str("a long text in 100 lists", refusal("${std.text.repeat("{\"items\":", 100)}{\"description\":$long}${std.text.repeat("}", 100)}"), "the schema is too large")
+    let string = r#"{"type":"string"}"#
+    std.test.assert_eq_str("16384 choices", refusal("{\"anyOf\":[${numbered(16384, string)}]}"), "the schema is too large")
+    let shared = r##"{"$ref":"#/$defs/D"}"##
+    let copied = r##"{"$ref":"#/$defs/D","type":"string"}"##
+    let texts = numbered(1100, "\"t@\"")
+    let short_lists = numbered(200, "{\"enum\":[${numbered(32, "@")}]}")
+    let copies = numbered(12, r##"{"allOf":[{"$ref":"#/$defs/D/U"},{"minLength":@}]}"##)
+    // What the fields share, and how each of them uses it.
+    let cases = [
+        ("1100 copies of 1100 texts", "{\"enum\":[$texts]}", 1100u64, "$copied")
+        ("60 copies of a long text", "{\"enum\":[$long]}", 60, "$copied")
+        ("200 copies of 200 short lists", "{\"anyOf\":[$short_lists]}", 200, "{\"anyOf\":[$shared]}")
+        ("2000 choices with 1000 other parts", "$string", 1, "{\"anyOf\":[${numbered(2000, shared)}],\"allOf\":[${numbered(1000, string)}]}")
+        ("2000 items with 1000 rules each", "true", 1, "{\"items\":{\"allOf\":[${numbered(1000, string)}]},\"allOf\":[{\"prefixItems\":[${numbered(2000, "true")}]}]}")
+        ("40000 texts in both of two lists", "{\"enum\":[${numbered(40000, "\"t@\"")}]}", 1, "{\"allOf\":[$shared],\"enum\":[${numbered(40000, "\"@t\"")}]}")
+        ("1000 copies of 1500 choices", "{\"anyOf\":[${numbered(1500, r#"{"type":"string","minLength":@}"#)}]}", 1000, "{\"anyOf\":[$shared]}")
+        ("2000 searches in a long schema", "{\"properties\":{${numbered(2000, "\"x@\":true")}},\"description\":$long}", 2000, r##"{"$ref":"#/$defs/D/properties/x@"}"##)
+        ("1000 copies of 20000 choices that nothing fits", "{\"anyOf\":[${numbered(20000, "false")},true]}", 1000, "{\"allOf\":[$shared,{\"minLength\":@}]}")
+        ("2000 searches for names", "{\"description\":$long,\"names\":{\"type\":\"string\"}}", 2000, r##"{"propertyNames":{"$ref":"#/$defs/D/names"}}"##)
+        ("300 readings of 20000 unknown keywords", "{${numbered(20000, "\"x@\":0")}}", 300, "{\"propertyNames\":$shared}")
+        ("30000 schemas under a long name", "{\"properties\":{$long:{\"allOf\":[${numbered(30000, "false")}]}}}", 1, "$shared")
+        ("4000 fields that share 12 copies of 20000 choices", "{\"U\":{\"anyOf\":[${numbered(20000, "false")},true]},\"anyOf\":[$copies]}", 4000, "{\"anyOf\":[$shared]}")
+    ]
+    for (label, common, count, field) in cases {
+        std.test.assert_eq_str(label, refusal("{\"$$defs\":{\"D\":$common},\"properties\":{${numbered(count, "\"f@\":$field")}}}"), "the schema is too large")
+    }
+    // The same list again and again, because its name is spelled in other ways.
+    // Reading stops before it gets to the mistake at the end.
+    let names: Vec<str> = [r##"{"$ref":"#/$defs/"##]
+    for _ in 0..6 {
+        let longer: Vec<str> = []
+        for name in names {
+            longer.push("${name}D")
+            longer.push("$name%44")
+        }
+        names = move longer
+    }
+    let list = "\"$$defs\":{\"DDDDDD\":{\"enum\":[${numbered(30000, "\"t@\"")}]}}"
+    std.test.assert_eq_str("64 spellings", refusal("{$list,\"prefixItems\":[${std.text.join(names, "\"},")}\"},{\"not\":{}}]}"), "the schema is too large")
+    // A long list is no problem if nothing has to copy it. A large object is none
+    // either.
+    std.test.assert_eq_str("a shared list", refusal("{\"$$defs\":{\"D\":{\"enum\":[$texts]}},\"properties\":{${numbered(1100, "\"f@\":$shared")}}}"), "")
+    std.test.assert_eq_str("5000 fields", refusal("{\"properties\":{${numbered(5000, "\"f@\":$string")}},\"required\":[${numbered(5000, "\"f@\"")}]}"), "")
+}
+
+// Every new name is compared with those before it, and every text is tried with
+// every pattern.
+@tag("slow")
+test "a schema with too many names or texts is refused" {
+    let names = numbered(50000, "\"f@\"")
+    let patterns = numbered(99, r#"{"pattern":"^t[0-9]*(x@)?$"}"#)
+    let cases: Vec<(str, str)> = [
+        ("needed names", "{\"required\":[$names]}")
+        ("allowed names", "{\"propertyNames\":{\"enum\":[$names]}}")
+        ("fields", "{\"properties\":{${numbered(50000, "\"f@\":true")}}}")
+        ("texts", "{\"allOf\":[$patterns,{\"enum\":[${numbered(100000, "\"t@\"")}]}]}")
+    ]
+    for case in cases { std.test.assert_eq_str(case.0, refusal(case.1), "the schema is too large") }
+}
+
+test "a schema can use a pattern often, but not many patterns" {
+    std.test.assert_eq_str("one pattern", refusal("{\"properties\":{${numbered(101, r#""f@":{"pattern":"^a$"}"#)}}}"), "")
+    std.test.assert_eq_str("3300 dates", refusal("{\"properties\":{${numbered(3300, r#""f@":{"format":"date"}"#)}}}"), "")
+    let patterns = numbered(99, r#"{"pattern":"^(yes|@)$"}"#)
+    let others = "${numbered(40000, "@")},${numbered(40000, "\"text@\"")}"
+    std.test.assert_eq_str("80000 choices that no pattern has to look at", refusal("{\"allOf\":[$patterns,{\"maxLength\":3},{\"enum\":[$others,\"yes\"]}]}"), "")
+    std.test.assert_eq_str("101 patterns", refusal("{\"properties\":{${numbered(101, r#""f@":{"pattern":"^@$"}"#)}}}"), "the schema has more than 100 different patterns")
+}
+
+test "a pattern that several parts repeat is checked once" {
+    let source = r#"{"allOf":[{"type":"string","pattern":"a"},{"type":"string","pattern":"b"},{"type":"string","pattern":"a","maxLength":9}]}"#
+    check_replies(source, [r#""ab""#, r#""a¦""#, r#""b¦""#])?
+    let s = schema_of(source)?
+    let found: Vec<u64> = if s.shapes[s.root] is .Text { patterns, .. } { patterns.clone() } else { [] }
+    assert found.len() == 2 && found[0] != found[1]
+}
+
+test "references lead to any part of the schema" {
+    check_replies(r##"{"$defs":{"a b/c~d":{"type":"integer"}},"$ref":"#/$defs/a%20b~1c~0d"}"##, ["1", "¦true"])?
+    check_replies(r##"{"anyOf":[{"type":"integer"},{"type":"array","items":{"$ref":"#/anyOf/0"}}]}"##, ["1", "[1]", "[¦[1]]"])?
+    // Two references that only lead to each other hold no value.
+    let ring = r##"{"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"anyOf":[{"$ref":"#/$defs/a"},{"type":"null"}]}"##
+    check_replies(ring, ["null", "¦1"])?
+}
+
+test "a type that is there twice counts once" {
+    let s = schema_of(r#"{"type":["string","string"]}"#)?
+    assert s.shapes[s.root] is .Text { .. }
+}
+
+// Some clients send every keyword that they know.
+test "a keyword that is null counts as missing, except for a constant" {
+    let nulls: Vec<str> = []
+    for name in ENFORCED { if name != "const" && name != "type" { nulls.push("\"$name\":null") } }
+    for name in REFUSED { nulls.push("\"$name\":null") }
+    let list = std.text.join(nulls, ",")
+    check_replies("{$list,\"type\":null}", ["1", "[1]", r#"{"a":"b"}"#])?
+    check_replies("{$list,\"type\":[\"object\",\"array\",\"string\"]}", [r#""a""#, "[1]", "¦1"])?
+    check_replies("{\"anyOf\":[{$list,\"type\":\"integer\"},{\"const\":null}]}", ["1", "null", "¦true"])?
+    check_replies(r#"{"propertyNames":{"pattern":null,"enum":["a"]}}"#, [r#"{"a":1}"#, r#"{"¦b":1}"#])?
+}
+
+test "words that only describe a value change nothing" {
+    let source = r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"x","title":"T","description":"d","default":7,"examples":["a"],"deprecated":true,"readOnly":true,"x-order":1,"discriminator":{"propertyName":"k"},"type":"string","maxLength":null}"#
+    check_replies(source, [r#""long enough""#, "¦7"])?
+}

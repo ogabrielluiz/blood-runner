@@ -1,0 +1,362 @@
+namespace brunner
+
+// Holds a reply to a schema. The guide reads the reply byte by byte and keeps
+// every way in which it can still become a value that fits, up to a limit. A
+// token can come next if one of these ways goes on through all its bytes.
+//
+// A string can have several rules: patterns, a format, a length. Each of them
+// is checked on its own, so a string can end up where only some can be met.
+
+@derive(Copy, Eq)
+priv enum Place {
+    Start
+    End
+    // After an opening bracket, and after a comma.
+    Open
+    Comma { next: u64 }
+    // In the name of one of the fields from next on. It started at this place
+    // in the reply, with its quote.
+    Name { next: u64, start: u64 }
+    OtherName { letters: Letters }
+    Colon { index: u64 }
+    // Before or in an item or the value of a field. Names that are not in the
+    // schema count as one more field.
+    Value { index: u64 }
+    After { next: u64 }
+    // Only the closing bracket can follow.
+    Closing
+    // In one of the texts from low on, before high.
+    Word { low: u64, high: u64, at: u64 }
+    Text { letters: Letters }
+    Number { digits: Digits }
+}
+
+// One way to read the reply so far.
+@derive(Eq)
+priv struct Reading {
+    priv shape: u64
+    // The list or object around this value, by its place in the parents.
+    priv parent: Option<u64>
+    // Where the value starts in the reply.
+    priv start: u64
+    priv place: Place
+}
+
+priv struct Guide {
+    priv open: Vec<Reading>
+    // The same for a token that is on trial.
+    priv trial: Vec<Reading> = []
+    priv next: Vec<Reading> = []
+    priv parents: Vec<Reading> = []
+    priv said: Vec<u8> = []
+    // How much white space has come since the last other byte.
+    priv gap: u64 = 0
+    // Whether there were too many ways to read the trial.
+    priv crowded: bool = false
+    // Whether a token can start with a byte, or with a space and a byte, as far
+    // as this is known.
+    priv starts: Vec<Option<bool>>
+}
+
+// What becomes of a token on trial.
+@derive(Copy, Eq)
+priv enum Outcome {
+    Fits
+    Fails
+    // There are too many ways to read it.
+    Crowded
+}
+
+// Between two parts of a value there can be one space, or one or two line
+// breaks and up to 40 spaces or tabs. Without a limit, a model can go on with
+// white space for ever.
+priv const FULL_GAP: u64 = 42
+// Many choices that begin alike would make each byte slow.
+priv const MOST_READINGS: u64 = 256
+
+priv fn guide() -> Guide {
+    Guide { open: [Reading { shape: 0, parent: .None, start: 0, place: .Start }], starts: Vec.filled(512, .None) }
+}
+
+/// Whether the reply is a whole value as it stands.
+priv fn guide_done(g: Guide) -> bool {
+    for r in g.open { if r.place is .End { return true } }
+    false
+}
+
+/// Whether nothing but white space can follow.
+priv fn guide_closed(g: Guide) -> bool {
+    for r in g.open { if !(r.place is .End) { return false } }
+    true
+}
+
+/// Whether a token can come next. One that can be read in too many ways counts
+/// as well, and then the reply ends when it is taken.
+priv fn guide_fits(s: Schema, mut g: Guide, piece: [u8]) -> bool {
+    if piece.is_empty() { return false }
+    // So many tokens start with a space that the byte after it counts as well.
+    let spaced = piece[0] == ' ' && piece.len() > 1
+    let start: u64 = if spaced { 2 } else { 1 }
+    let i = piece[start-1].to_u64()+if spaced { 256 } else { 0 }
+    if g.starts[i] is .None { g.starts[i] = .Some(guide_tries(s, mut g, piece[0..start], false)) }
+    (g.starts[i] ?? false) && guide_tries(s, mut g, piece, true)
+}
+
+/// Go on with a token that fits.
+priv fn guide_take(s: Schema, mut g: Guide, piece: [u8]) fails { Problem } {
+    if read_piece(s, mut g, piece) is .Crowded {
+        fail Problem { message: "the schema leaves more than $MOST_READINGS ways to read the reply" }
+    }
+    std.mem.swap(mut g.open, mut g.trial)
+    // Only the lists and objects around the present place are still of use.
+    let depth: u64 = 0
+    for r in g.open { if r.parent is .Some(i) { depth = std.num.max(depth, i+1) } }
+    g.parents.truncate(depth)
+    for i in 0..g.starts.len() { g.starts[i] = .None }
+}
+
+priv fn guide_tries(s: Schema, mut g: Guide, piece: [u8], whole: bool) -> bool {
+    let gap = g.gap
+    let depth = g.parents.len()
+    let length = g.said.len()
+    let fits = match read_piece(s, mut g, piece) {
+        // A pattern can only judge whole characters. If a token ended within
+        // one, there might be no way to complete it.
+        .Fits => !whole || std.Vec.find_index(g.trial, { r => !cuts_pattern(s, r) }).is_some()
+        .Fails => false
+        .Crowded => true
+    }
+    g.gap = gap
+    g.parents.truncate(depth)
+    g.said.truncate(length)
+    fits
+}
+
+priv fn cuts_pattern(s: Schema, r: Reading) -> bool {
+    let .Text { letters } = r.place else { return false }
+    let .Text { patterns, .. } = s.shapes[r.shape] else { return false }
+    !patterns.is_empty() && !(letters.letter is .Whole)
+}
+
+priv fn read_piece(s: Schema, mut g: Guide, piece: [u8]) -> Outcome {
+    g.crowded = false
+    g.trial.clear()
+    g.trial.append_cloned(g.open)
+    for b in piece {
+        g.said.push(b)
+        g.next.clear()
+        let blank = b == ' ' || b == '\n' || b == '\t'
+        let gap = next_gap(g.gap, b)
+        g.gap = 0
+        for i in 0..g.trial.len() {
+            let r = g.trial[i]
+            let waiting = if blank { in_gap(s, r) } else { Option.None<Reading> }
+            if waiting is .Some(w) {
+                if gap is .Some(n) {
+                    g.gap = n
+                    keep(mut g, w)
+                }
+            } else { read_byte(s, mut g, r, b) }
+        }
+        std.mem.swap(mut g.trial, mut g.next)
+        if g.crowded { return .Crowded }
+        if g.trial.is_empty() { return .Fails }
+    }
+    .Fits
+}
+
+priv fn next_gap(gap: u64, b: u8) -> Option<u64> {
+    if b == '\n' { return if gap < 2 { .Some(gap+1) } else { .None } }
+    if gap == 0 { return if b == ' ' { .Some(FULL_GAP) } else { .None } }
+    if gap < FULL_GAP { .Some(std.num.max(gap, 2)+1) } else { .None }
+}
+
+// Where a reading stands after white space, if some can come here.
+priv fn in_gap(s: Schema, r: Reading) -> Option<Reading> {
+    match r.place {
+        .End | .Open | .Comma { .. } | .Value { .. } | .Closing => .Some(r.clone())
+        .After { next } => if may_close(s.shapes[r.shape], next) { .Some(Reading { place: .Closing, ..r }) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn keep(mut g: Guide, move r: Reading) {
+    if g.next.contains(r) { return }
+    if g.next.len() == MOST_READINGS { g.crowded = true } else { g.next.push(move r) }
+}
+
+priv fn may_close(shape: Shape, next: u64) -> bool {
+    match shape {
+        .List { least, .. } => next >= least
+        .Object { needed, .. } => next >= needed
+        _ => false
+    }
+}
+
+priv fn may_go_on(shape: Shape, next: u64) -> bool {
+    match shape {
+        .List { most, .. } => next < most
+        .Object { fields, rest, .. } => next < fields.len() || rest != NOTHING
+        _ => false
+    }
+}
+
+priv fn read_byte(s: Schema, mut g: Guide, r: Reading, b: u8) {
+    let shape = s.shapes[r.shape]
+    let closes = b == if shape is .List { .. } { ']' } else { '}' }
+    match r.place {
+        .Start => start_value(s, mut g, s.root, .None, b)
+        .End => {}
+        .Open => {
+            if closes { if may_close(shape, 0) { end_value(mut g, r.parent) } } else { start_part(s, mut g, r, 0, b) }
+        }
+        .Comma { next } => start_part(s, mut g, r, next, b)
+        .Name { next, start } => read_name(s, mut g, r, next, start)
+        .OtherName { letters } => {
+            let .Object { fields, .. } = shape else { return }
+            let l = letters
+            if b == '"' && l.letter is .Whole {
+                let name = said_text(g.said.view_of()[l.start+1..g.said.len()-1])
+                if field_named(fields, name).is_none() && !has_field(g.said.view_of()[r.start..g.said.len()], name) {
+                    keep(mut g, Reading { place: .Colon { index: fields.len() }, ..r })
+                }
+            } else if read_letter(mut l, b) { keep(mut g, Reading { place: .OtherName { letters: l }, ..r }) }
+        }
+        .Colon { index } => { if b == ':' { keep(mut g, Reading { place: .Value { index }, ..r }) } }
+        .Value { index } => {
+            let .Object { fields, rest, .. } = shape else { return }
+            start_inner(s, mut g, r, if index < fields.len() { fields[index].shape } else { rest }, b)
+        }
+        .After { next } => {
+            if closes { if may_close(shape, next) { end_value(mut g, r.parent) } }
+            else if b == ',' && may_go_on(shape, next) { keep(mut g, Reading { place: .Comma { next }, ..r }) }
+        }
+        .Closing => { if closes { end_value(mut g, r.parent) } }
+        .Word { low, high, at } => {
+            let .Words { texts } = shape else { return }
+            // The texts are in order, so those that go on with this byte are
+            // next to each other. The shortest comes first.
+            let from = first_text(texts, low, high, at, b.to_u64())
+            let to = first_text(texts, from, high, at, b.to_u64()+1)
+            if from < to && texts[from].len() == at+1 {
+                end_value(mut g, r.parent)
+                from += 1
+            }
+            if from < to { keep(mut g, Reading { place: .Word { low: from, high: to, at: at+1 }, ..r }) }
+        }
+        .Text { letters } => read_text_byte(s, mut g, r, letters, b)
+        .Number { digits } => {
+            let .Number { step, limits } = shape else { return }
+            let d = digits
+            let whole = step.whole > 0 && step.part == 0
+            let free = limits.is_none() && (step == (Amount {}) || step == ONE)
+            if !read_digit(mut d, b, whole, free) { return }
+            let .Some(span) = side(limits, d.minus) else { return }
+            if d.at is .Whole | .Part | .PowerDigits && meets(span, step, d.size, d.size) { end_value(mut g, r.parent) }
+            if number_goes_on(d, whole, free, span, step) { keep(mut g, Reading { place: .Number { digits: d }, ..r }) }
+        }
+    }
+}
+
+// The first text from low on, before high, that has at least this byte here.
+priv fn first_text(texts: Vec<str>, low: u64, high: u64, at: u64, byte: u64) -> u64 {
+    let from = low
+    let to = high
+    while from < to {
+        let middle = (from+to)/2
+        if texts[middle].byte(at).to_u64() < byte { from = middle+1 } else { to = middle }
+    }
+    from
+}
+
+priv fn start_value(s: Schema, mut g: Guide, shape: u64, parent: Option<u64>, b: u8) {
+    let r = Reading { shape, parent, start: g.said.len()-1, place: .Open }
+    match s.shapes[shape] {
+        .Union { choices } => { for choice in choices { start_value(s, mut g, choice, parent, b) } }
+        .Words { texts } => read_byte(s, mut g, Reading { place: .Word { low: 0, high: texts.len(), at: 0 }, ..r }, b)
+        .Number { .. } => read_byte(s, mut g, Reading { place: .Number { digits: Digits {} }, ..r }, b)
+        .Text { .. } => { if b == '"' { keep(mut g, Reading { place: .Text { letters: Letters { start: r.start } }, ..r }) } }
+        .List { .. } => { if b == '[' { keep(mut g, r) } }
+        .Object { .. } => { if b == '{' { keep(mut g, r) } }
+        .Both { .. } => {}
+    }
+}
+
+priv fn start_inner(s: Schema, mut g: Guide, around: Reading, shape: u64, b: u8) {
+    g.parents.push(around.clone())
+    let parent = g.parents.len()-1
+    start_value(s, mut g, shape, .Some(parent), b)
+}
+
+// Start an item, or the name of a field.
+priv fn start_part(s: Schema, mut g: Guide, r: Reading, next: u64, b: u8) {
+    match s.shapes[r.shape] {
+        .List { first, rest, most, .. } => {
+            if next >= most { return }
+            start_inner(s, mut g, Reading { place: .Value { index: next }, ..r }, if next < first.len() { first[next] } else { rest }, b)
+        }
+        .Object { rest, needed, .. } => {
+            if b != '"' { return }
+            let start = g.said.len()-1
+            read_name(s, mut g, r, next, start)
+            if rest != NOTHING && next >= needed { keep(mut g, Reading { place: .OtherName { letters: Letters { start } }, ..r }) }
+        }
+        _ => {}
+    }
+}
+
+// Read a byte of a name that the schema lists. The first field that has to be
+// there is the last one whose name can come.
+priv fn read_name(s: Schema, mut g: Guide, r: Reading, next: u64, start: u64) {
+    let .Object { fields, .. } = s.shapes[r.shape] else { return }
+    let said = g.said.view_of()[start..g.said.len()]
+    for i in std.num.min(next, fields.len())..fields.len() {
+        if fields[i].shape != NOTHING && std.bytes.starts_with(std.bytes.of_str(fields[i].text), said) {
+            let place = if said.len() == fields[i].text.len() { Place.Colon { index: i } } else { Place.Name { next: i, start } }
+            keep(mut g, Reading { place, ..r })
+            return
+        }
+        if fields[i].needed { return }
+    }
+}
+
+priv fn end_value(mut g: Guide, parent: Option<u64>) {
+    let .Some(i) = parent else {
+        keep(mut g, Reading { shape: 0, parent: .None, start: 0, place: .End })
+        return
+    }
+    let around = g.parents[i]
+    if around.place is .Value { index } { keep(mut g, Reading { place: .After { next: index+1 }, ..around }) }
+}
+
+// Whether the part of an object that is there has a field with this name.
+priv fn has_field(object: [u8], name: str) -> bool {
+    let left = std.json.Cursor.new(object)
+    loop {
+        let next = left.next_field() catch { std.json.Bad { .. } => .None }
+        let .Some(field) = next else { return false }
+        if said_text(field.key_raw) == name { return true }
+    }
+    false
+}
+
+priv fn read_text_byte(s: Schema, mut g: Guide, r: Reading, letters: Letters, b: u8) {
+    let .Text { least, most, patterns } = s.shapes[r.shape] else { return }
+    let l = letters
+    let ends = b == '"' && l.letter is .Whole
+    if ends {
+        if l.count < least { return }
+    } else {
+        if !read_letter(mut l, b) { return }
+        if l.count+(if l.letter is .Whole { 0 } else { 1 }) > most { return }
+    }
+    if !patterns.is_empty() {
+        if l.letter is .Hex { .. } { return }
+        if l.letter is .Whole {
+            let text = said_text(g.said.view_of()[l.start+1..g.said.len()-if ends { 1 } else { 0 }])
+            // With the last character that has room, the text has to be complete.
+            if !patterns_fit(s.patterns, patterns, text, ends || l.count == most) { return }
+        }
+    }
+    if ends { end_value(mut g, r.parent) } else { keep(mut g, Reading { place: .Text { letters: l }, ..r }) }
+}

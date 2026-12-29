@@ -1,0 +1,264 @@
+namespace brunner
+
+// The other kernels that Qwen4 needs to run many tokens at once.
+priv const PROMPT_SHADERS: str = """
+TILES(8) TILES(13) TILES(14) TILES(30)
+PROMPT_ATTEND(16, 2, 256, float, true, true)
+
+// The router's weights are plain floats, which need no copy. Its small
+// product keeps full precision. The number of rows is a multiple of 64.
+[[host_name("tiles_0")]] kernel void router_tiles(device float *w [[buffer(0)]], device float *x [[buffer(1)]], device float *out [[buffer(2)]],
+                                                   constant uint *p [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]]) {
+    const uint rows = p[0], cols = p[1], row = group.x*64, token = group.y*64;
+    typedef tensor<device float, extents<int, 128, 64>, tensor_inline> Side;
+    constexpr auto shape = matmul2d_descriptor(64, 64, 128, false, true, false, Mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto sum = op.get_destination_cooperative_tensor<Side, Side, float>();
+    CLEAR(sum)
+    const array<int, 2> strides = {1, int(cols)};
+    for (uint k = 0; k < cols; k += 128) {
+        Side left(x+token*cols+k, extents<int, 128, 64>(), strides), right(w+row*cols+k, extents<int, 128, 64>(), strides);
+        op.run(left, right, sum);
+    }
+    sum.store(Rows(out+token*rows+row, dextents<int, 2>(64, min(64, int(p[2]-token))), array<int, 2>{1, int(rows)}));
+}
+
+// Sort the picks of all tokens by expert, so that a group of tokens shares
+// each read of its weights. Every lane counts a run of picks. A scan over
+// experts and lanes then gives each pick its place, always in the same order.
+// The bundles of missing experts have a list of their own from p[2] on.
+struct Bundle { uint expert, first, count; };
+kernel void prompt_group(device const Route *routes [[buffer(0)]], device uint *picks [[buffer(2)]], device uint *places [[buffer(3)]],
+                         device Bundle *bundles [[buffer(4)]], constant uint *p [[buffer(5)]],
+                         device Shifts &shifts [[buffer(6)]], uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup ushort next[256*32], start[257];
+    const uint total = p[0]*8, size = p[1], run = (total+31)/32;
+    const uint begin = min(lane*run, total), end = min(begin+run, total);
+    for (uint e = 0; e < 256; ++e) next[e*32+lane] = 0;
+    for (uint i = begin; i < end; ++i) ++next[routes[i].expert*32+lane];
+    uint at = 0;
+    for (uint e = 0; e < 256; ++e) {
+        uint n = next[e*32+lane];
+        if (lane == 0) start[e] = at;
+        next[e*32+lane] = at+simd_prefix_exclusive_sum(n);
+        at += simd_sum(n);
+    }
+    for (uint i = begin; i < end; ++i) {
+        uint place = next[routes[i].expert*32+lane]++;
+        picks[place] = i;
+        places[i] = place;
+    }
+    if (lane > 0) return;
+    start[256] = at;
+    uint now = 0, later = 0;
+    for (uint e = 0; e < 256; ++e) {
+        const bool missing = shifts.missing[e/8] >> e%8 & 1;
+        for (uint first = start[e]; first < start[e+1]; first += size)
+            bundles[missing ? p[2]+later++ : now++] = Bundle { e, first, min(size, start[e+1]-first) };
+    }
+    shifts.now = Groups { {8, now, 1}, {32, now, 1} };
+    shifts.later = Groups { {8, later, 1}, {32, later, 1} };
+}
+
+kernel void prompt_gather(device const float4 *x [[buffer(0)]], device const uint *picks [[buffer(1)]],
+                          device half4 *out [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
+    out[at.y*512+at.x] = half4(x[picks[at.y]/8*512+at.x]);
+}
+
+// 32 weights of an IQ4_XS row: one of the eight parts of a block.
+inline void iq4_open(Packed p, uint part, threadgroup half4 *out) {
+    uint2 head = *reinterpret_cast<device const uint2 *>(p);
+    uint scale = ((head.y >> (4*part)) & 15) | (((head.x >> (16+2*part)) & 3) << 4);
+    half d = half(float(as_type<half2>(head.x).x)*(float(scale)-32.0f));
+    device const uint2 *q = reinterpret_cast<device const uint2 *>(p+8+part*16);
+    uint4 bits = uint4(q[0], q[1]);
+    UNROLL for (uint i = 0; i < 4; ++i) {
+        uchar4 b = as_type<uchar4>(bits[i]);
+        half2 v0 = iq4_pair[b.x], v1 = iq4_pair[b.y], v2 = iq4_pair[b.z], v3 = iq4_pair[b.w];
+        out[i] = d*half4(v0.x, v1.x, v2.x, v3.x);
+        out[4+i] = d*half4(v0.y, v1.y, v2.y, v3.y);
+    }
+}
+// Half of 64 Q4_K weights, 16 from each of the two groups in the same bytes.
+inline void q4k_open(Packed p, uint pair, uint half_, threadgroup half4 *out) {
+    float4 s = k_scales(p, pair);
+    uint4 q = reinterpret_cast<device const uint4 *>(p+16+pair*32)[half_];
+    uint4 lo = q & 0x0F0F0F0F, hi = (q >> 4) & 0x0F0F0F0F;
+    out += half_*4;
+    UNROLL for (uint i = 0; i < 4; ++i) {
+        out[i] = half4(s.x*float4(as_type<uchar4>(lo[i]))-s.z);
+        out[8+i] = half4(s.y*float4(as_type<uchar4>(hi[i]))-s.w);
+    }
+}
+
+// The next kernels multiply 64 rows of an expert by up to 2*P of the picks
+// that chose it. Most bundles are not full, so the second half runs only
+// when it holds something. While the matrix units use 64 columns of weights,
+// the other threads unpack the next 64 in the other half of the buffer.
+#define UNPACK(step, body) { const uint r = tid/2, part = tid%2; \\
+    threadgroup half4 *slice = a+((step)%2*64+r)*16; body }
+
+// Even steps multiply the gate, odd ones the up projection.
+template <int P>
+kernel void prompt_gate_up(device const Place *found [[buffer(0)]], device half *x [[buffer(2)]],
+                           device const Bundle *bundles [[buffer(3)]], device float *out [[buffer(4)]],
+                           uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half4 a[2*64*16];
+    const Bundle b = bundles[group.y];
+    const uint row = group.x*64;
+    const Place at = found[b.expert];
+    const Packed w[2] = { at.gate+row*1088, at.up+row*1088 };
+    const bool more = b.count > P;
+    typedef tensor<device half, extents<int, 64, P>, tensor_inline> Left;
+    typedef tensor<threadgroup half, extents<int, 64, 64>, tensor_inline> Right;
+    constexpr auto shape = matmul2d_descriptor(P, 64, 64, false, true, false, Mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto g0 = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    auto g1 = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    auto u0 = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    auto u1 = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    CLEAR(g0) CLEAR(g1) CLEAR(u0) CLEAR(u1)
+#define OPEN(step) UNPACK(step, iq4_open(w[(step)%2]+r*1088+(step)/8*136, (step)/2%4*2+part, slice+part*8);)
+    OPEN(0)
+    for (uint step = 0; step < 64; ++step) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (step < 63) OPEN(step+1)
+        Right right(reinterpret_cast<threadgroup half *>(a+step%2*1024), extents<int, 64, 64>());
+        device half *from = x+b.first*2048+step/2*64;
+        Left left(from, extents<int, 64, P>(), array<int, 2>{1, 2048});
+        if (step%2) op.run(left, right, u0); else op.run(left, right, g0);
+        if (more) {
+            Left rest(from+P*2048, extents<int, 64, P>(), array<int, 2>{1, 2048});
+            if (step%2) op.run(rest, right, u1); else op.run(rest, right, g1);
+        }
+    }
+#undef OPEN
+    UNROLL for (ushort i = 0; i < g0.get_capacity(); ++i) {
+        g0[i] = g0[i]*q4_sigmoid(g0[i])*u0[i];
+        g1[i] = g1[i]*q4_sigmoid(g1[i])*u1[i];
+    }
+    const array<int, 2> strides = {1, 512};
+    out += b.first*512+row;
+    g0.store(Rows(out, dextents<int, 2>(64, min(P, int(b.count))), strides));
+    if (more) g1.store(Rows(out+P*512, dextents<int, 2>(64, int(b.count)-P), strides));
+}
+template [[host_name("prompt_gate_up_32")]] kernel void prompt_gate_up<16>(device const Place *, device half *, device const Bundle *, device float *, uint2, uint);
+template [[host_name("prompt_gate_up_64")]] kernel void prompt_gate_up<32>(device const Place *, device half *, device const Bundle *, device float *, uint2, uint);
+
+template <int P>
+kernel void prompt_down(device const Place *found [[buffer(0)]], device float *x [[buffer(1)]],
+                        device const Bundle *bundles [[buffer(3)]], device float *out [[buffer(4)]],
+                        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half4 a[2*64*16];
+    const Bundle b = bundles[group.y];
+    const uint row = group.x*64;
+    const bool more = b.count > P;
+    const Packed w = found[b.expert].down+row*288;
+    typedef tensor<device float, extents<int, 64, P>, tensor_inline> Left;
+    typedef tensor<threadgroup half, extents<int, 64, 64>, tensor_inline> Right;
+    constexpr auto shape = matmul2d_descriptor(P, 64, 64, false, true, true, Mode::multiply_accumulate);
+    matmul2d<shape, execution_simdgroups<4>> op;
+    auto y0 = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    auto y1 = op.template get_destination_cooperative_tensor<Left, Right, float>();
+    CLEAR(y0) CLEAR(y1)
+#define OPEN(step) UNPACK(step, q4k_open(w+r*288+(step)/4*144, (step)%4, part, slice);)
+    OPEN(0)
+    for (uint step = 0; step < 8; ++step) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (step < 7) OPEN(step+1)
+        Right right(reinterpret_cast<threadgroup half *>(a+step%2*1024), extents<int, 64, 64>());
+        device float *from = x+b.first*512+step*64;
+        Left left(from, extents<int, 64, P>(), array<int, 2>{1, 512});
+        op.run(left, right, y0);
+        if (more) {
+            Left rest(from+P*512, extents<int, 64, P>(), array<int, 2>{1, 512});
+            op.run(rest, right, y1);
+        }
+    }
+#undef OPEN
+    const array<int, 2> strides = {1, 2048};
+    out += b.first*2048+row;
+    y0.store(Rows(out, dextents<int, 2>(64, min(P, int(b.count))), strides));
+    if (more) y1.store(Rows(out+P*2048, dextents<int, 2>(64, int(b.count)-P), strides));
+}
+template [[host_name("prompt_down_32")]] kernel void prompt_down<16>(device const Place *, device float *, device const Bundle *, device float *, uint2, uint);
+template [[host_name("prompt_down_64")]] kernel void prompt_down<32>(device const Place *, device float *, device const Bundle *, device float *, uint2, uint);
+
+// Add the eight experts of each token to its shared expert.
+kernel void prompt_combine(device const float4 *experts [[buffer(0)]], device const uint *places [[buffer(1)]],
+                           device const Route *routes [[buffer(2)]], device const float *gate [[buffer(3)]],
+                           device float4 *shared [[buffer(4)]], uint2 at [[thread_position_in_grid]]) {
+    float4 sum = 0;
+    for (uint i = at.y*8; i < at.y*8+8; ++i) sum += routes[i].weight*experts[places[i]*512+at.x];
+    shared[at.y*512+at.x] = sum + q4_sigmoid(gate[at.y])*shared[at.y*512+at.x];
+}
+
+// Split the queries from their output gates, normalize and rotate them. Heads
+// with the same keys end up together: [key head, token, 8 heads, 256].
+kernel void prompt_queries(device const float4 *both [[buffer(0)]], device const float4 *scale [[buffer(1)]],
+                           device const float4 *rope [[buffer(2)]], device float4 *out [[buffer(3)]],
+                           constant uint *p [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
+    uint head = group.x, t = group.y;
+    device const float4 *q = both+(t*16+head)*128;
+    float4 a = q[lane], b = q[lane+32];
+    float inv = rsqrt(simd_sum(dot(a,a)+dot(b,b))/256.0f + as_type<float>(p[1]));
+    a *= inv*scale[lane];
+    b *= inv*scale[lane+32];
+    // The first 32 values rotate against the next 32.
+    float4 other = simd_shuffle(a, ushort(lane^8));
+    if (lane < 16) {
+        device const float4 *angle = rope+t*16+lane%8;
+        a = a*angle[0] + (lane < 8 ? -other : other)*angle[8];
+    }
+    out += ((head/8*p[0]+t)*8+head%8)*64+lane;
+    out[0] = a;
+    out[32] = b;
+}
+
+// The recurrent memory of 32 value heads. Each SIMD group carries eight of
+// its 4096 columns through the prompt in registers.
+kernel void prompt_scan(device const float4 *qkv [[buffer(0)]], device const float *decay [[buffer(1)]],
+                        device const float *beta [[buffer(2)]], device float4 *memory [[buffer(3)]],
+                        device float4 *out [[buffer(4)]], constant uint *p [[buffer(5)]],
+                        uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint first = (group*4+tid/32)*8, lane = tid%32, value = first/128, head = value%16;
+    float4 state[8];
+    UNROLL for (uint c = 0; c < 8; ++c) state[c] = p[1] == 0 ? float4(0.0f) : memory[(first+c)*32+lane];
+    for (uint t = 0; t < p[0]; ++t) {
+        device const float4 *row = qkv+t*2048;
+        float4 query = row[head*32+lane], key = row[(16+head)*32+lane], v0 = row[1024+first/4], v1 = row[1025+first/4];
+        float fade = decay[t*32+value], step = beta[t*32+value];
+        float4 s0, s1;
+        UNROLL for (uint c = 0; c < 4; ++c) {
+            state[c] *= fade; state[4+c] *= fade;
+            s0[c] = dot(key, state[c]); s1[c] = dot(key, state[4+c]);
+        }
+        s0 = (v0-simd_sum(s0))*step;
+        s1 = (v1-simd_sum(s1))*step;
+        UNROLL for (uint c = 0; c < 4; ++c) {
+            state[c] += key*s0[c]; state[4+c] += key*s1[c];
+            s0[c] = dot(query, state[c]); s1[c] = dot(query, state[4+c]);
+        }
+        s0 = simd_sum(s0);
+        s1 = simd_sum(s1);
+        if (lane == 0) { out[t*1024+first/4] = s0; out[t*1024+first/4+1] = s1; }
+    }
+    UNROLL for (uint c = 0; c < 8; ++c) memory[(first+c)*32+lane] = state[c];
+}
+
+// A causal filter over four tokens, then SiLU. The ring keeps the last four
+// raw inputs of each channel and is only touched before and after the prompt.
+kernel void prompt_conv(device float *qkv [[buffer(0)]], device const float4 *filter [[buffer(1)]],
+                        device float *ring [[buffer(2)]], constant uint *p [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    const uint pos = p[0], count = p[1];
+    float4 taps = filter[i], x = 0;
+    UNROLL for (uint k = 1; k < 4; ++k) if (pos+k >= 4) x[k] = ring[(pos+k)%4*8192+i];
+    for (uint t = 0; t < count; ++t) {
+        x = float4(x.yzw, qkv[t*8192+i]);
+        float sum = dot(x, taps);
+        qkv[t*8192+i] = sum*q4_sigmoid(sum);
+    }
+    UNROLL for (uint k = 0; k < 4; ++k) if (pos+count+k >= 4) ring[(pos+count+k)%4*8192+i] = x[k];
+}
+"""

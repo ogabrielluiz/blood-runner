@@ -1,0 +1,290 @@
+namespace brunner
+
+// Numbers: the rules that a schema can have for them, and how a reply spells
+// them out digit by digit.
+
+// A number without its sign: the part before the point, and the part after it
+// in units of 10^-16. Where a number has limits, the guide allows 19 digits
+// before the point, as many as a signed 64-bit number can have, and 16 after it.
+@derive(Copy, Eq, Ord)
+priv struct Amount {
+    priv whole: u64 = 0
+    priv part: u64 = 0
+}
+
+@derive(Copy)
+priv struct Span {
+    priv low: Amount
+    priv high: Amount
+}
+
+// What can follow a minus, and what can stand without one.
+priv struct Limits {
+    priv below: Option<Span>
+    priv above: Option<Span>
+}
+
+@derive(Copy)
+priv struct Signed {
+    priv minus: bool
+    priv size: Amount
+    // Whether digits beyond the 16th after the point are missing.
+    priv cut: bool = false
+}
+
+priv const DIGITS: u64 = 19
+priv const PLACES: u64 = 16
+priv const UNIT: u64 = 10000000000000000
+priv const LARGEST: Amount = Amount { whole: 9999999999999999999, part: 9999999999999999 }
+priv const ONE: Amount = Amount { whole: 1 }
+// A number without limits can have more digits on each side: enough for whole
+// numbers of 128 bits, and for every way in which programs write 64-bit floats.
+// There has to be an end, because a model can go on with digits for ever.
+priv const FREE_DIGITS: u64 = 40
+
+priv fn read_number(at: std.json.Cursor, whole: bool, path: str) -> Shape fails { Problem, std.json.Bad } {
+    let step = if whole { ONE } else { Amount {} }
+    if at.opt_field("multipleOf")? is .Some(value) {
+        let Signed { size, cut, .. } = read_signed(number_text(value)?, false)
+        // The remainders of a step with decimals have to stay within 64 bits.
+        if cut || size == (Amount {}) || size.whole > LARGEST.whole || (size.part > 0 && size.whole >= 100) {
+            fail Problem { message: "the step of 'multipleOf' at $path is not supported" }
+        }
+        step = common_step(step, size)?
+    }
+    let low = read_bound(at, "minimum", "exclusiveMinimum", false)?
+    let high = read_bound(at, "maximum", "exclusiveMaximum", true)?
+    if low.is_none() && high.is_none() { return .Number { step, limits: .None } }
+    // Zero is above, so below starts just before it.
+    let below = cut_span(one_side(high, low, Amount { part: 1 }), step)
+    .Number { step, limits: .Some(Limits { below, above: cut_span(one_side(low, high, Amount {}), step) }) }
+}
+
+// The text of a number. This fails if the value is something else.
+priv fn number_text(value: std.json.Cursor) -> [u8] fails { std.json.Bad } {
+    let _ = value.as_f64()?
+    value.raw()?
+}
+
+// Read a JSON number. The whole part of one that is too large becomes one more
+// than the largest.
+priv fn read_signed(raw: [u8], turned: bool) -> Signed {
+    let minus = raw[0] == '-'
+    let digits: Vec<u64> = []
+    let before: i64 = 0
+    let power: i64 = 0
+    let down = false
+    let in_part = false
+    let in_power = false
+    for c in raw {
+        if c == 'e' || c == 'E' { in_power = true; continue }
+        if c == '.' { in_part = true; continue }
+        if c == '-' { down = in_power; continue }
+        if c == '+' { continue }
+        let digit = (c-'0').to_u64()
+        if in_power { power = std.num.min(10*power+digit.to_i64(), 1000); continue }
+        digits.push(digit)
+        if !in_part { before += 1 }
+    }
+    let size = Amount {}
+    let cut = false
+    let large = false
+    for i in 0..digits.len() {
+        let place = before+(if down { -power } else { power })-1-i.to_i64()
+        if digits[i] == 0 { continue }
+        if place < -PLACES.to_i64() { cut = true; continue }
+        if place >= DIGITS.to_i64() { large = true; continue }
+        if place >= 0 { size.whole += digits[i]*ten_to(place.to_u64()) } else { size.part += digits[i]*ten_to((place+PLACES.to_i64()).to_u64()) }
+    }
+    if large { size.whole = LARGEST.whole+1 }
+    Signed { minus: minus != turned, size, cut }
+}
+
+// The least number allowed, or with every sign turned around, the greatest.
+priv fn read_bound(at: std.json.Cursor, name: str, beyond: str, turned: bool) -> Option<Signed> fails { std.json.Bad } {
+    let bound: Option<Signed> = .None
+    let strict = false
+    if at.opt_field(beyond)? is .Some(value) {
+        // Older schemas have a flag here.
+        if value.kind()? is .Bool { strict = value.as_bool()? } else { bound = .Some(next_above(read_signed(number_text(value)?, turned))) }
+    }
+    if at.opt_field(name)? is .Some(value) {
+        let x = read_signed(number_text(value)?, turned)
+        // Without its last digits, a number above zero is too small.
+        if strict || (x.cut && !x.minus) { x = next_above(x) }
+        let tighter = if bound is .Some(y) { is_less(y, x) } else { true }
+        if tighter { bound = .Some(x) }
+    }
+    bound
+}
+
+// The sizes of the numbers on one side of zero, between the bound on that side
+// and the one that comes from the other side.
+priv fn one_side(near: Option<Signed>, far: Option<Signed>, least: Amount) -> Option<Span> {
+    let low = least
+    let high = LARGEST
+    if near is .Some(x) { if !x.minus && x.size > low { low = x.size } }
+    if far is .Some(x) {
+        if !x.minus && x.size > (Amount {}) { return .None }
+        high = std.num.min(high, x.size)
+    }
+    .Some(Span { low, high })
+}
+
+// A little more than a number. Most programs read numbers as 64-bit floats, and
+// there the difference must not get lost, so it is more than x/2^53. For whole
+// numbers it is at most one.
+priv fn next_above(x: Signed) -> Signed {
+    let Amount { whole, part } = x.size
+    let gap = 2*std.num.min(whole+1, UNIT/2)
+    if !x.minus || x.size == (Amount {}) { return Signed { minus: false, size: Amount { whole: whole+(part+gap)/UNIT, part: (part+gap)%UNIT } } }
+    if x.size <= (Amount { part: gap }) { return Signed { minus: false, size: Amount {} } }
+    let borrow = if gap > part { (gap-part+UNIT-1)/UNIT } else { 0 }
+    Signed { minus: true, size: Amount { whole: whole-borrow, part: part+borrow*UNIT-gap } }
+}
+
+priv fn is_less(a: Signed, b: Signed) -> bool {
+    if a.minus != b.minus { a.minus } else if a.minus { a.size > b.size } else { a.size < b.size }
+}
+
+// The multiples of both steps, if one of them is a multiple of the other.
+priv fn common_step(x: Amount, y: Amount) -> Amount fails { Problem } {
+    let none = Amount {}
+    if y == none || (x != none && remainder(x, y) == none) { return x }
+    if x == none || remainder(y, x) == none { return y }
+    fail Problem { message: "a number has to be a multiple of two steps, which is not supported" }
+}
+
+// What is left of a number after as many steps as fit in it.
+priv fn remainder(x: Amount, step: Amount) -> Amount {
+    if step.part == 0 { return Amount { whole: x.whole%step.whole, part: x.part } }
+    let units = step.whole*UNIT+step.part
+    let left = x.whole%units
+    for i in 0..PLACES { left = (10*left+x.part/ten_to(PLACES-1-i)%10)%units }
+    Amount { whole: left/UNIT, part: left%UNIT }
+}
+
+// The sizes that a number can have after its sign, if it can have that sign.
+priv fn side(limits: Option<Limits>, minus: bool) -> Option<Span> {
+    let .Some(l) = limits else { return .Some(Span { low: Amount {}, high: Amount { whole: std.u64.MAX } }) }
+    if minus { l.below } else { l.above }
+}
+
+// Whether a number from low to high is in the span and a multiple of the step.
+priv fn meets(span: Span, step: Amount, low: Amount, high: Amount) -> bool {
+    let from = std.num.max(span.low, low)
+    let to = std.num.min(span.high, high)
+    if from > to || step == (Amount {}) { return from <= to }
+    let left = remainder(to, step)
+    let borrow: u64 = if left.part > to.part { 1 } else { 0 }
+    Amount { whole: to.whole-left.whole-borrow, part: to.part+borrow*UNIT-left.part } >= from
+}
+
+// Whether a number in the schema itself, such as a constant, keeps to its other
+// rules. Some digits of a very long or large one are not known here. If they
+// could matter, the answer is no.
+priv fn number_fits(text: str, step: Amount, limits: Option<Limits>) -> bool {
+    if !text.starts_with("-") && (text.byte(0) < '0' || text.byte(0) > '9') { return false }
+    let x = read_signed(text, false)
+    let .Some(span) = side(limits, x.minus) else { return false }
+    let free = step == (Amount {})
+    if x.cut { return free && span.low <= x.size && x.size < span.high }
+    if x.size.whole > LARGEST.whole && !free && step != ONE { return false }
+    meets(span, step, x.size, x.size)
+}
+
+// A span, unless it has no multiple of the step.
+priv fn cut_span(span: Option<Span>, step: Amount) -> Option<Span> {
+    let .Some(all) = span else { return .None }
+    if meets(all, step, all.low, all.high) { span } else { .None }
+}
+
+priv fn overlap(x: Option<Span>, y: Option<Span>, step: Amount) -> Option<Span> {
+    let .Some(a) = x else { return .None }
+    let .Some(b) = y else { return .None }
+    cut_span(.Some(Span { low: std.num.max(a.low, b.low), high: std.num.min(a.high, b.high) }), step)
+}
+
+priv fn ten_to(power: u64) -> u64 {
+    let x: u64 = 1
+    for _ in 0..power { x *= 10 }
+    x
+}
+
+@derive(Copy, Eq)
+priv enum NumberPart { Start, Minus, Whole, Point, Part, Power, PowerSign, PowerDigits }
+
+@derive(Copy, Eq)
+priv struct Digits {
+    priv at: NumberPart = .Start
+    priv minus: bool = false
+    priv size: Amount = Amount {}
+    // The digits of the present part.
+    priv count: u64 = 0
+}
+
+// Read a byte of a number. A free one can have any size, so only the count of
+// its digits matters. Others have no power of ten.
+priv fn read_digit(mut d: Digits, b: u8, whole: bool, free: bool) -> bool {
+    if b >= '0' && b <= '9' {
+        let x = (b-'0').to_u64()
+        match d.at {
+            .Start | .Minus => {
+                d.at = .Whole
+                d.size.whole = x
+            }
+            .Whole => {
+                if d.size.whole == 0 || d.count == (if free { FREE_DIGITS } else { DIGITS }) { return false }
+                if !free { d.size.whole = 10*d.size.whole+x }
+            }
+            .Point | .Part => {
+                if d.count == (if free { FREE_DIGITS } else { PLACES }) { return false }
+                d.at = .Part
+                if !free { d.size.part += x*ten_to(PLACES-1-d.count) }
+            }
+            .Power | .PowerSign | .PowerDigits => {
+                if d.count == 2 { return false }
+                d.at = .PowerDigits
+            }
+        }
+        d.count += 1
+        return true
+    }
+    let next: Option<NumberPart> = match d.at {
+        .Start => if b == '-' { .Some(.Minus) } else { .None }
+        .Whole | .Part => {
+            if whole { .None }
+            else if b == '.' && d.at is .Whole { .Some(.Point) }
+            else if (b == 'e' || b == 'E') && free { .Some(.Power) }
+            else { .None }
+        }
+        .Power => if b == '+' || b == '-' { .Some(.PowerSign) } else { .None }
+        _ => .None
+    }
+    let .Some(at) = next else { return false }
+    d.at = at
+    d.minus = d.minus || at is .Minus
+    d.count = 0
+    true
+}
+
+// Whether more can follow, and lead to a number that is allowed.
+priv fn number_goes_on(d: Digits, whole: bool, free: bool, span: Span, step: Amount) -> bool {
+    if free { return !(d.at is .PowerDigits) || d.count < 2 }
+    match d.at {
+        .Whole => {
+            let low = d.size.whole
+            let high = low
+            if !whole && meets(span, step, d.size, Amount { whole: high, part: UNIT-1 }) { return true }
+            if low == 0 { return false }
+            for _ in d.count..DIGITS {
+                low = 10*low
+                high = 10*high+9
+                if meets(span, step, Amount { whole: low }, Amount { whole: high, part: UNIT-1 }) { return true }
+            }
+            false
+        }
+        .Point | .Part => d.count < PLACES && meets(span, step, d.size, Amount { whole: d.size.whole, part: d.size.part+ten_to(PLACES-d.count)-1 })
+        _ => true
+    }
+}

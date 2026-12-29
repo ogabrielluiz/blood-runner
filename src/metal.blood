@@ -1,0 +1,347 @@
+namespace brunner
+
+@repr(transparent) @derive(Copy)
+priv struct GpuObject { priv raw: u64 }
+
+// Receives the address of an NSError.
+@repr(C) @derive(Copy)
+priv struct GpuFault { priv raw: u64 = 0 }
+
+@repr(C) @derive(Copy)
+priv struct Grid { priv x: u64, priv y: u64 = 1, priv z: u64 = 1 }
+
+priv extern service Metal {
+    priv fn acquire() -> Option<GpuObject> = "MTLCreateSystemDefaultDevice";
+    priv fn pool() -> GpuObject = "objc_autoreleasePoolPush";
+    priv fn drain(p: GpuObject) = "objc_autoreleasePoolPop";
+    priv fn release(o: GpuObject) = "objc_release";
+    priv fn autorelease(o: GpuObject) -> GpuObject = "objc_autorelease";
+    priv fn retain(o: GpuObject) -> GpuObject = "objc_retain";
+    priv fn copy(@ptr mut dst: [f32], src: std.ffi.Ptr<u8>, bytes: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+    @objc("newCommandQueue") priv fn queue(d: GpuObject) -> Option<GpuObject>
+    @objc("newBufferWithLength:options:") priv fn buffer(d: GpuObject, length: u64, options: u64) -> Option<GpuObject>
+    @objc("newBufferWithBytes:length:options:") priv fn upload(d: GpuObject, @ptr src: [u8], length: u64, options: u64) -> Option<GpuObject>
+    @objc("newBufferWithBytes:length:options:") priv fn floats(d: GpuObject, @ptr src: [f32], length: u64, options: u64) -> Option<GpuObject>
+    @objc("newBufferWithBytesNoCopy:length:options:deallocator:")
+    priv fn mapped(d: GpuObject, src: std.ffi.MutPtr<u8>, length: u64, options: u64, deallocator: Option<GpuObject>) -> Option<GpuObject>
+    @objc("maxBufferLength") priv fn max_buffer(d: GpuObject) -> u64
+    @objc("threadExecutionWidth") priv fn lanes(p: GpuObject) -> u64
+    @objc("maxTotalThreadsPerThreadgroup") priv fn most_threads(p: GpuObject) -> u64
+    @objc("setBytes:length:atIndex:") priv fn params(e: GpuObject, value: Args, length: u64, index: u64)
+    @objc("setBytes:length:atIndex:") priv fn tokens(e: GpuObject, @ptr data: [u32], length: u64, index: u64)
+    priv fn fetch(@ptr mut dst: [u8], src: std.ffi.MutPtr<u8>, bytes: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+    priv fn put(dst: std.ffi.MutPtr<u8>, @ptr src: [u32], bytes: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+    priv fn put_floats(dst: std.ffi.MutPtr<u8>, @ptr src: [f32], bytes: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+    priv fn peek(@ptr mut dst: [u32], src: std.ffi.Ptr<u8>, bytes: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+    @objc("length") priv fn byte_length(b: GpuObject) -> u64
+    @objc("contents") priv fn writable(b: GpuObject) -> std.ffi.MutPtr<u8>
+    @objc("contents") priv fn contents(b: GpuObject) -> std.ffi.Ptr<u8>
+    priv fn class(name: std.ffi.CStr) -> Option<GpuObject> = "objc_getClass";
+    @objc("new") priv fn create(class: GpuObject) -> Option<GpuObject>
+    @objc("newResidencySetWithDescriptor:error:") priv fn residency(d: GpuObject, options: GpuObject, error: Option<GpuObject>) -> Option<GpuObject>
+    @objc("addAllocation:") priv fn include(set: GpuObject, b: GpuObject)
+    @objc("setPurgeableState:") priv fn purgeable(b: GpuObject, state: u64) -> u64
+    @objc("gpuAddress") priv fn address(b: GpuObject) -> u64
+    priv fn nap(us: u32) -> i32 = "usleep";
+    @objc("requestResidency") priv fn wire(set: GpuObject)
+    @objc("endResidency") priv fn unwire(set: GpuObject)
+    @objc("addResidencySet:") priv fn retain_set(q: GpuObject, set: GpuObject)
+    @objc("commandBuffer") priv fn command(q: GpuObject) -> Option<GpuObject>
+    @objc("computeCommandEncoder") priv fn encoder(c: GpuObject) -> Option<GpuObject>
+    @objc("computeCommandEncoderWithDispatchType:") priv fn encoder_of(c: GpuObject, kind: u64) -> Option<GpuObject>
+    @objc("memoryBarrierWithScope:") priv fn barrier(e: GpuObject, scope: u64)
+    @objc("endEncoding") priv fn end(e: GpuObject)
+    @objc("commit") priv fn commit(c: GpuObject)
+    @objc("waitUntilCompleted") priv fn wait(c: GpuObject)
+    @objc("error") priv fn error(c: GpuObject) -> Option<GpuObject>
+    @objc("code") priv fn code(error: GpuObject) -> i64
+    @objc("GPUStartTime") priv fn gpu_start(cmd: GpuObject) -> f64
+    @objc("GPUEndTime") priv fn gpu_end(cmd: GpuObject) -> f64
+    @objc("recommendedMaxWorkingSetSize") priv fn working_set(d: GpuObject) -> u64
+    @objc("currentAllocatedSize") priv fn allocated(d: GpuObject) -> u64
+    @objc("status") priv fn status(c: GpuObject) -> u64
+    @objc("newLibraryWithSource:options:error:") priv fn library(d: GpuObject, text: CfString, options: Option<GpuObject>, mut fault: GpuFault) -> Option<GpuObject>
+    @objc("localizedDescription") priv fn description(error: GpuObject) -> CfString
+    @objc("newFunctionWithName:") priv fn function(lib: GpuObject, name: CfString) -> Option<GpuObject>
+    @objc("newComputePipelineStateWithFunction:error:") priv fn pipeline(d: GpuObject, f: GpuObject, error: Option<GpuObject>) -> Option<GpuObject>
+    @objc("setComputePipelineState:") priv fn program(e: GpuObject, p: GpuObject)
+    @objc("setBuffer:offset:atIndex:") priv fn bind(e: GpuObject, b: GpuObject, offset: u64, index: u64)
+    @objc("dispatchThreadgroups:threadsPerThreadgroup:") priv fn launch(e: GpuObject, move groups: Grid, move threads: Grid)
+    @objc("dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:")
+    priv fn launch_counted(e: GpuObject, groups: GpuObject, offset: u64, move threads: Grid)
+    @objc("supportsFamily:") priv fn supports(d: GpuObject, family: i64) -> bool
+    @objc("setLanguageVersion:") priv fn language(options: GpuObject, version: u64)
+}
+
+
+// Slot 5 carries up to eight uint32 values. Metal copies this struct
+// synchronously while encoding. The shader treats it as a constant array.
+@repr(C) @derive(Copy)
+priv struct Args {
+    priv a: u32 = 0
+    priv b: u32 = 0
+    priv c: u32 = 0
+    priv d: u32 = 0
+    priv e: u32 = 0
+    priv f: u32 = 0
+    priv g: u32 = 0
+    priv h: u32 = 0
+}
+
+// Every retained device, queue, pipeline and buffer belongs to the outer
+// session pool. A short inner pool bounds temporary command lifetimes.
+priv fn owned_gpu(value: Option<GpuObject>, operation: str) -> GpuObject needs { Metal } fails { Problem } {
+    let .Some(result) = value else { fail Problem { message: "Metal failed to $operation" } }
+    Metal.autorelease(result)
+}
+
+priv fn drain_gpu(pool: Option<GpuObject>) needs { Metal } {
+    if pool is .Some(token) { Metal.drain(token) }
+}
+
+priv fn gpu_buffer(device: GpuObject, floats: u64) -> GpuObject needs { Metal } fails { Problem } {
+    if floats == 0 || 4*floats > Metal.max_buffer(device) { fail Problem { message: "unsupported Metal buffer size" } }
+    owned_gpu(Metal.buffer(device, 4*floats, 0), "allocate workspace")?
+}
+
+priv fn gpu_floats(device: GpuObject, values: [f32]) -> GpuObject needs { Metal } fails { Problem } {
+    owned_gpu(Metal.floats(device, values, values.len()*4, 0), "upload float vector")?
+}
+
+priv fn gpu_library(device: GpuObject, shader: str, options: Option<GpuObject> = .None, exact: bool = false) -> GpuObject needs { Metal, TextSystem } fails { Problem } {
+    let math = if exact { EXACT_MATH } else { FAST_MATH }
+    let text = "$SHADER_HEADER\n$math\n$COMMON_SHADERS\n$shader"
+    let .Some(source) = TextSystem.create(.None, text, 0x08000100, 0) else { fail Problem { message: "invalid shader source" } }
+    defer TextSystem.release(source)
+    let fault = GpuFault {}
+    let .Some(lib) = Metal.library(device, source, options, mut fault) else {
+        let reason = if fault.raw == 0 { "no reason given" } else { cf_text(Metal.description(GpuObject { raw: fault.raw }))? }
+        fail Problem { message: "Metal failed to compile inference kernels: $reason" }
+    }
+    Metal.autorelease(lib)
+}
+
+priv fn gpu_pipeline(device: GpuObject, lib: GpuObject, name: str) -> GpuObject needs { Metal, TextSystem } fails { Problem } {
+    let .Some(symbol) = TextSystem.create(.None, name, 0x08000100, 0) else { fail Problem { message: "invalid kernel name" } }
+    defer TextSystem.release(symbol)
+    let .Some(f) = Metal.function(lib, symbol) else { fail Problem { message: "missing Metal kernel $name" } }
+    defer Metal.release(f)
+    let p = owned_gpu(Metal.pipeline(device, f, .None), "create $name pipeline")?
+    if Metal.lanes(p) != 32 { fail Problem { message: "Metal inference requires 32-lane SIMD groups" } }
+    p
+}
+
+priv fn dispatch(e: GpuObject, kernel: GpuObject, args: Args, groups: u64, batch: u64, threads: u64) needs { Metal } {
+    Metal.program(e, kernel)
+    Metal.params(e, args, 32, 5)
+    Metal.launch(e, Grid { x: groups, y: batch }, Grid { x: threads })
+}
+
+// A kernel before this one left the number of groups at offset in counts.
+priv fn dispatch_counted(e: GpuObject, kernel: GpuObject, counts: GpuObject, offset: u64, threads: u64) needs { Metal } {
+    Metal.program(e, kernel)
+    Metal.launch_counted(e, counts, offset, Grid { x: threads })
+}
+
+priv fn complete_gpu(command: GpuObject, encoder: GpuObject) needs { Metal } fails { Problem } {
+    Metal.end(encoder)
+    Metal.commit(command)
+    Metal.wait(command)
+    check_gpu(command)?
+}
+
+priv const NO_GPU_MEMORY: str = "the GPU has too little free memory. Other programs may be using it"
+
+priv fn check_gpu(command: GpuObject, layer: u64 = 0) needs { Metal } fails { Problem } {
+    if Metal.status(command) != 4 {
+        let code = if Metal.error(command) is .Some(err) { Metal.code(err) } else { 0 }
+        // MTLCommandBufferErrorOutOfMemory
+        if code == 8 { fail Problem { message: NO_GPU_MEMORY } }
+        let stage = if layer == 0 { "output" } else { "layer $layer" }
+        fail Problem { message: "Metal command failed at $stage (MTLCommandBufferError $code)" }
+    }
+}
+
+priv fn gpu_code(kind: Format) -> u32 {
+    match kind {
+        .F32 => 0
+        .F16 => 1
+        .BF16 => 30
+        .Q4 => 2
+        .Q8 => 8
+        .Q4K => 12
+        .Q5K => 13
+        .Q6K => 14
+        .IQ4XS => 23
+    }
+}
+
+priv fn gpu_upload(device: GpuObject, bytes: [u8]) -> GpuObject needs { Metal } fails { Problem } {
+    if bytes.is_empty() || bytes.len() > Metal.max_buffer(device) {
+        fail Problem { message: "tensor does not fit a Metal buffer" }
+    }
+    owned_gpu(Metal.upload(device, bytes, bytes.len(), 0), "upload tensor")?
+}
+
+priv fn gpu_output(buffer: GpuObject, mut values: [f32]) needs { Metal } {
+    let _ = Metal.copy(mut values, Metal.contents(buffer), values.len()*4)
+}
+
+// Read a later row of a buffer. All rows are as long as the values.
+priv fn gpu_row(buffer: GpuObject, row: u64, mut values: [f32]) needs { Metal, std.Unsafe } {
+    let _ = Metal.copy(mut values, Metal.contents(buffer).byte_add(4*row*values.len()), values.len()*4)
+}
+
+// A set of buffers to hold in memory together.
+priv fn gpu_set(d: GpuObject) -> GpuObject needs { Metal } fails { Problem } {
+    let .Some(class) = Metal.class(c"MTLResidencySetDescriptor") else { fail Problem { message: "Metal has no residency sets" } }
+    let options = owned_gpu(Metal.create(class), "describe a residency set")?
+    owned_gpu(Metal.residency(d, options, .None), "create a residency set")?
+}
+
+// Hold a complete set while the queue is busy. Without this, macOS can drop
+// pages of a mapped file between two commands, and the next one waits for the
+// disk.
+priv fn gpu_hold(set: GpuObject, queue: GpuObject) needs { Metal } {
+    Metal.commit(set)
+    Metal.wire(set)
+    Metal.retain_set(queue, set)
+}
+
+priv fn gpu_command(queue: GpuObject) -> (GpuObject, GpuObject) needs { Metal } fails { Problem } {
+    let .Some(cmd) = Metal.command(queue) else { fail Problem { message: "no Metal command buffer" } }
+    let .Some(enc) = Metal.encoder(cmd) else { fail Problem { message: "no Metal command encoder" } }
+    (cmd, enc)
+}
+
+priv fn gpu_side_by_side(queue: GpuObject) -> (GpuObject, GpuObject) needs { Metal } fails { Problem } {
+    let .Some(cmd) = Metal.command(queue) else { fail Problem { message: "no Metal command buffer" } }
+    let .Some(enc) = Metal.encoder_of(cmd, 1) else { fail Problem { message: "no Metal command encoder" } }
+    (cmd, enc)
+}
+
+// Everything after this sees what the kernels before it wrote.
+priv fn gpu_then(e: GpuObject) needs { Metal } { Metal.barrier(e, 1) }
+
+@derive(Copy)
+priv struct GpuTiming {
+    priv calls: u64 = 0
+    priv gpu_ms: f64 = 0.0
+    priv wall_ns: u64 = 0
+    // Experts that came into memory, how many of them before the GPU asked for
+    // them, and how long that took.
+    priv added: u64 = 0
+    priv early: u64 = 0
+    priv added_ns: u64 = 0
+    // Guesses of the next token, and how many were right.
+    priv guesses: u64 = 0
+    priv hits: u64 = 0
+}
+
+priv fn gpu_stats(label: str, t: GpuTiming) needs { std.sys.Stdio } {
+    if t.calls == 0 { return }
+    let ms = t.wall_ns.to_f64()/1000000.0
+    let early = if t.early == 0 { "" } else { ", ${t.early} of them early" }
+    let added = if t.added == 0 { "" } else { " • ${t.added} experts added in ${(t.added_ns.to_f64()/1000000.0).round()} ms$early" }
+    let guesses = if t.guesses == 0 { "" } else { " • ${t.hits} of ${t.guesses} guesses right" }
+    std.sys.Stdio.eprintln("$label • ${t.calls} submissions • ${t.gpu_ms.round()} ms GPU • ${ms.round()} ms in all$added$guesses")
+}
+
+// Commands go out while the GPU still works on earlier ones. The CPU waits
+// only where it needs a result.
+priv struct GpuLine {
+    // Kernels of a command may run at the same time, up to the next barrier.
+    priv side_by_side: bool = false
+    priv open: Option<(GpuObject, GpuObject)> = .None
+    // How many of the experts that take turns the open command may use.
+    priv experts: u64 = 0
+    priv sent: Vec<(GpuObject, u64)> = []
+}
+
+// Give work a line of commands and clean up after it, also after an error.
+// Some kernels wait for the CPU. The first word of their mail frees them all.
+priv fn with_line(mail: Option<GpuObject>, work: (mut GpuLine) -> () fails E) needs { Metal } fails { E } {
+    let pool = Metal.pool()
+    defer Metal.drain(pool)
+    let line = GpuLine {}
+    defer line_close(line, mail)
+    work(mut line)?
+}
+
+// Metal aborts the process if an open encoder is released, and the buffers
+// must outlive the commands.
+priv fn line_close(line: GpuLine, mail: Option<GpuObject>) needs { Metal } {
+    if line.open is .Some(work) { Metal.end(work.1) }
+    if line.sent.is_empty() { return }
+    if mail is .Some(words) { let _ = Metal.put(Metal.writable(words), [1], 4) }
+    for item in line.sent { Metal.wait(item.0) }
+    if mail is .Some(words) { let _ = Metal.put(Metal.writable(words), [0], 4) }
+}
+
+priv fn line_encoder(mut line: GpuLine, queue: GpuObject) -> GpuObject needs { Metal } fails { Problem } {
+    if line.open is .Some(work) { return work.1 }
+    let work = if line.side_by_side { gpu_side_by_side(queue)? } else { gpu_command(queue)? }
+    line.open = .Some(work)
+    work.1
+}
+
+priv fn line_send(mut line: GpuLine, layer: u64) needs { Metal } {
+    let .Some(work) = line.open else { return }
+    line.open = .None
+    line.experts = 0
+    Metal.end(work.1)
+    Metal.commit(work.0)
+    line.sent.push((work.0, layer))
+}
+
+priv fn line_last(line: GpuLine) -> GpuObject { line.sent[line.sent.len()-1].0 }
+
+priv fn line_wait(mut line: GpuLine, mut timing: GpuTiming) needs { Metal } fails { Problem } {
+    for item in line.sent {
+        Metal.wait(item.0)
+        check_gpu(item.0, item.1)?
+        timing.gpu_ms += 1000.0*(Metal.gpu_end(item.0)-Metal.gpu_start(item.0))
+        timing.calls += 1
+    }
+    line.sent.clear()
+}
+
+// All commands have ended, and something that they should have told is missing.
+// If one of them failed, that is the reason.
+priv fn line_missing(line: GpuLine, what: str) needs { Metal } fails { Problem } {
+    for item in line.sent { check_gpu(item.0, item.1)? }
+    fail Problem { message: "Metal did not publish $what" }
+}
+
+priv fn gpu_embed(enc: GpuObject, kernel: GpuObject, matrix: GpuObject, kind: u32, state: GpuObject,
+    tokens: [u32], width: u64) needs { Metal } {
+    Metal.bind(enc, matrix, 0, 0)
+    Metal.bind(enc, state, 0, 1)
+    Metal.tokens(enc, tokens, tokens.len()*4, 2)
+    dispatch(enc, kernel, Args { a: width.to_u32(), b: kind }, (width+127)/128, tokens.len(), 128)
+}
+
+// Only called on ranges of shared buffers that no running command uses.
+// Bound both the offset and span before pointer arithmetic.
+priv fn gpu_range(buffer: GpuObject, pos: u64, bytes: u64) -> std.ffi.MutPtr<u8> needs { Metal, std.Unsafe } fails { Problem } {
+    let size = Metal.byte_length(buffer)
+    if pos > size || bytes > size-pos { fail Problem { message: "Metal upload exceeds destination" } }
+    Metal.writable(buffer).byte_add(pos)
+}
+
+priv fn gpu_write_words(buffer: GpuObject, pos: u64, words: [u32]) needs { Metal, std.Unsafe } fails { Problem } {
+    let dst = gpu_range(buffer, pos, 4*words.len())?
+    if !words.is_empty() { let _ = Metal.put(dst, words, 4*words.len()) }
+}
+
+// Write a word that a running command reads. memcpy can write one byte after
+// another, and the GPU would see half of it.
+priv fn gpu_write_word(buffer: GpuObject, index: u64, word: u32) needs { Metal, std.Unsafe } fails { Problem } {
+    let dst: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(gpu_range(buffer, 4*index, 4)?.raw())
+    dst.write(word)
+}
+
+priv fn gpu_write_floats(buffer: GpuObject, pos: u64, values: [f32]) needs { Metal, std.Unsafe } fails { Problem } {
+    let dst = gpu_range(buffer, pos, 4*values.len())?
+    if !values.is_empty() { let _ = Metal.put_floats(dst, values, 4*values.len()) }
+}

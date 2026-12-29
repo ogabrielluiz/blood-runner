@@ -1,0 +1,279 @@
+namespace brunner
+
+// Mixers keep wide activations and gain little from more tokens at once.
+// Experts do gain, because each batch reads the weights of an expert once.
+priv const Q4_STEP: u64 = 256
+priv const Q4_BATCH: u64 = 1024
+
+priv struct PromptKernels {
+    priv conv: GpuObject
+    priv scan: GpuObject
+    priv queries: GpuObject
+    priv attend: GpuObject
+    priv group: GpuObject
+    priv gather: GpuObject
+    priv gate_up: (GpuObject, GpuObject)
+    priv down: (GpuObject, GpuObject)
+    priv combine: GpuObject
+}
+
+// The rows of a buffer with one for each pick. The expert kernels read 32 at
+// a time, even from the last one on.
+priv fn pick_rows(batch: u64) -> u64 { batch*8+31 }
+
+// A bundle is a run of picks of the same expert. Only the last one of each
+// expert can be partly filled.
+priv fn most_bundles(batch: u64) -> u64 { 256+batch*8/32 }
+
+// Buffers that only a prompt needs.
+priv struct GpuPrompt {
+    priv kernel: PromptKernels
+    priv tiles: Vec<TileKernel>
+    priv input: GpuObject
+    priv gains: GpuObject
+    priv picks: GpuObject
+    priv places: GpuObject
+    priv bundles: GpuObject
+    priv gathered: GpuObject
+}
+
+priv fn prompt_kernels(d: GpuObject, lib: GpuObject) -> PromptKernels needs { Metal, TextSystem } fails { Problem } {
+    PromptKernels {
+        conv: gpu_pipeline(d, lib, "prompt_conv")?
+        scan: gpu_pipeline(d, lib, "prompt_scan")?
+        queries: gpu_pipeline(d, lib, "prompt_queries")?
+        attend: gpu_pipeline(d, lib, "prompt_attend")?
+        group: gpu_pipeline(d, lib, "prompt_group")?
+        gather: gpu_pipeline(d, lib, "prompt_gather")?
+        gate_up: (gpu_pipeline(d, lib, "prompt_gate_up_32")?, gpu_pipeline(d, lib, "prompt_gate_up_64")?)
+        down: (gpu_pipeline(d, lib, "prompt_down_32")?, gpu_pipeline(d, lib, "prompt_down_64")?)
+        combine: gpu_pipeline(d, lib, "prompt_combine")?
+    }
+}
+
+priv fn prompt_session(d: GpuObject, lib: GpuObject, step: u64, batch: u64) -> GpuPrompt needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    GpuPrompt {
+        kernel: prompt_kernels(d, lib)?
+        tiles: tile_kernels(d, lib, [0, 8, 13, 14, 30])?
+        input: gpu_buffer(d, step*2048)?
+        gains: gpu_buffer(d, batch*260)?
+        picks: gpu_buffer(d, batch*8)?
+        places: gpu_buffer(d, batch*8)?
+        bundles: gpu_buffer(d, 2*3*most_bundles(batch))?
+        gathered: gpu_buffer(d, pick_rows(batch)*1024)?
+    }
+}
+
+priv fn prompt_delta(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, w: GpuDelta, b: GpuHybrid,
+    layer: u64, pos: u64, n: u64, saves: Vec<Save>) needs { Metal } {
+    let ordinal = layer-layer/b.shape.interval
+    let parts = parts_of(saves, pos, n)
+    for item in [(w.qkv, b.qkv), (w.z, b.z), (w.a, b.decay), (w.b, b.beta)] {
+        q4_project(e, q, item.0, q.prompt.input, item.1, n)
+    }
+    for part in parts {
+        Metal.bind(e, b.qkv, part.first*8192*4, 0)
+        Metal.bind(e, w.conv, 0, 1)
+        Metal.bind(e, b.ring, ordinal*4*8192*4, 2)
+        dispatch(e, q.prompt.kernel.conv, Args { a: (pos+part.first).to_u32(), b: part.count.to_u32() }, 64, 1, 128)
+        if part.place is .Some(k) { gpu_copy(e, g.kernel.copy, b.ring, b.saved[k].ring, ordinal*4*8192, 4*8192) }
+    }
+    q4_rates(e, q, w, b, n)
+    for part in parts {
+        Metal.bind(e, b.qkv, part.first*8192*4, 0)
+        Metal.bind(e, b.decay, part.first*32*4, 1)
+        Metal.bind(e, b.beta, part.first*32*4, 2)
+        Metal.bind(e, b.memory, ordinal*4096*128*4, 3)
+        Metal.bind(e, b.out, part.first*4096*4, 4)
+        dispatch(e, q.prompt.kernel.scan, Args { a: part.count.to_u32(), b: (pos+part.first).to_u32() }, 128, 1, 128)
+        if part.place is .Some(k) { gpu_copy(e, g.kernel.copy, b.memory, b.saved[k].memory, ordinal*4096*128, 4096*128) }
+    }
+    q4_output_gate(e, q, c, w, b, n, b.z)
+    q4_project(e, q, w.output, b.out, g.state, n)
+}
+
+priv fn prompt_attention(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, w: GpuAttention, b: GpuHybrid, s: SparseAttention,
+    layer: u64, pos: u64, n: u64) needs { Metal } {
+    let ordinal = layer/b.shape.interval
+    let base = ordinal*g.capacity*512
+    let offset = base+pos*512
+    qsa_remember(e, g, q, s, c, q.prompt.input, ordinal, pos, n, false)
+    qsa_choose(e, g, q, s, c, q.prompt.input, ordinal, pos, n, false)
+    q4_project(e, q, w.q, q.prompt.input, b.qkv, n)
+    q4_project(e, q, w.k, q.prompt.input, g.keys, n, offset)
+    q4_project(e, q, w.v, q.prompt.input, g.values, n, offset)
+    q4_heads(e, g, q, c, g.keys, w.k_param, c.kv_heads, offset, pos, n)
+    Metal.bind(e, b.qkv, 0, 0)
+    Metal.bind(e, w.q_param, 0, 1)
+    Metal.bind(e, g.rotary, pos*rotary_width(c)*4, 2)
+    Metal.bind(e, g.q, 0, 3)
+    dispatch(e, q.prompt.kernel.queries, Args { a: n.to_u32(), b: c.eps.to_bits() }, 16, n, 32)
+    prompt_attend(e, q.prompt.kernel.attend, g, s, b.qkv, base, pos, n)
+    q4_project(e, q, w.out, g.attention, g.state, n)
+}
+
+priv fn prompt_attend(e: GpuObject, kernel: GpuObject, g: GpuSession, s: SparseAttention, both: GpuObject, base: u64, pos: u64, n: u64) needs { Metal } {
+    Metal.bind(e, g.q, 0, 0)
+    Metal.bind(e, g.keys, base*4, 1)
+    Metal.bind(e, g.values, base*4, 2)
+    Metal.bind(e, s.chosen, 0, 3)
+    Metal.bind(e, both, 0, 4)
+    Metal.bind(e, g.attention, 0, 6)
+    dispatch(e, kernel, Args { a: pos.to_u32(), b: n.to_u32(), c: s.words.to_u32() }, (n+3)/4, 2, 128)
+}
+
+priv fn prompt_route(e: GpuObject, g: GpuSession, q: GpuQwen4, w: Experts, n: u64) needs { Metal } {
+    q4_project(e, q, w.router, g.normalized, q.scores, n)
+    Metal.bind(e, q.scores, 0, 0)
+    Metal.bind(e, q.experts.routes, 0, 1)
+    dispatch(e, q.kernel.route, Args {}, n, 1, 32)
+}
+
+priv fn prompt_ask(e: GpuObject, x: GpuExperts, args: Args) needs { Metal } {
+    Metal.bind(e, x.routes, 0, 0)
+    expert_bind(e, x, args.d.to_u64())
+    Metal.bind(e, x.shifts, 0, 4)
+    Metal.bind(e, x.found, 0, 6)
+    dispatch(e, x.kernel.prompt, args, 1, 1, 32)
+}
+
+// Multiply the bundles whose experts were in memory when the layer asked, or
+// the others.
+priv fn prompt_shift(e: GpuObject, q: GpuQwen4, wide: bool, later: bool) needs { Metal } {
+    let p = q.prompt
+    let groups: u64 = if later { 24 } else { 0 }
+    let first = if later { most_bundles(q.batch) } else { 0 }
+    Metal.bind(e, q.experts.found, 0, 0)
+    Metal.bind(e, p.gathered, 0, 2)
+    Metal.bind(e, p.bundles, first*12, 3)
+    Metal.bind(e, q.hidden, 0, 4)
+    dispatch_counted(e, if wide { p.kernel.gate_up.1 } else { p.kernel.gate_up.0 }, q.experts.shifts, groups, 128)
+    Metal.bind(e, q.hidden, 0, 1)
+    Metal.bind(e, q.outputs, 0, 4)
+    dispatch_counted(e, if wide { p.kernel.down.1 } else { p.kernel.down.0 }, q.experts.shifts, groups+12, 128)
+}
+
+// The missing experts come from the disk while the GPU is busy with the others
+// and with the shared one.
+priv fn prompt_experts(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, layer: u64, n: u64) needs { Metal } {
+    let p = q.prompt
+    let x = q.experts
+    let w = q.layers[layer].experts
+    let wide = n >= 512
+    let args = Args { a: n.to_u32(), b: if wide { 64 } else { 32 }, c: most_bundles(q.batch).to_u32() }
+    Metal.bind(e, x.routes, 0, 0)
+    Metal.bind(e, p.picks, 0, 2)
+    Metal.bind(e, p.places, 0, 3)
+    Metal.bind(e, p.bundles, 0, 4)
+    Metal.bind(e, x.shifts, 0, 6)
+    dispatch(e, p.kernel.group, args, 1, 1, 32)
+    Metal.bind(e, g.normalized, 0, 0)
+    Metal.bind(e, p.picks, 0, 1)
+    Metal.bind(e, p.gathered, 0, 2)
+    dispatch(e, p.kernel.gather, Args {}, 4, 8*n, 128)
+    prompt_shift(e, q, wide, false)
+    q4_project(e, q, w.shared_router, g.normalized, q.shared_score, n)
+    q4_ffn(e, g, q, c, w.shared_gate, w.shared_up, w.shared_down, n)
+    expert_bind(e, x, layer)
+    Metal.bind(e, x.shifts, 0, 4)
+    Metal.bind(e, x.found, 0, 6)
+    dispatch(e, x.kernel.rest, Args {}, 1, 1, 32)
+    prompt_shift(e, q, wide, true)
+    Metal.bind(e, q.outputs, 0, 0)
+    Metal.bind(e, p.places, 0, 1)
+    Metal.bind(e, x.routes, 0, 2)
+    Metal.bind(e, q.shared_score, 0, 3)
+    Metal.bind(e, g.state, 0, 4)
+    dispatch(e, p.kernel.combine, Args {}, 4, n, 128)
+}
+
+// Repeat each token's embedding across its four streams.
+priv fn prompt_embed(e: GpuObject, g: GpuSession, q: GpuQwen4, first: u64, n: u64) needs { Metal } {
+    let rows: Vec<u32> = []
+    for j in 0..n { rows.push((first+j).to_u32()) }
+    gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, rows, 2048)
+    Metal.bind(e, g.state, 0, 0)
+    Metal.bind(e, q.streams, first*8192*4, 1)
+    dispatch(e, q.kernel.repeat, Args {}, n*64, 1, 128)
+}
+
+// Finish a layer for all tokens before the next one starts. Its experts then
+// serve many tokens, and the missing ones come into memory once. Within a
+// layer the tokens stay in order, because the recurrent memory and the
+// attention cache need that.
+priv fn prompt_window(mut line: GpuLine, g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, ids: [u64],
+    start: u64, total: u64, saves: Vec<Save>, mut ring: ExpertRing, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let .Some(b) = g.hybrid else { fail Problem { message: "missing Qwen4 recurrent state" } }
+    let .Some(s) = g.sparse else { fail Problem { message: "missing Qwen4 attention state" } }
+    let rows: Vec<Piece> = []
+    for j in 0..total { rows.push(q4_piece(g.token, ids[start+j], j)?) }
+    Reader.copy(files.weights, rows)?
+    let pending: u64 = 0
+    for i in 0..c.layers {
+        let layer = q.layers[i]
+        let first: u64 = 0
+        while first < total {
+            let n = stretch(total-first, q.batch)
+            let done: u64 = 0
+            while done < n {
+                let m = stretch(n-done, q.step_size)
+                let at = first+done
+                let pos = start+at
+                let e = line_encoder(mut line, g.queue)?
+                if i == 0 { prompt_embed(e, g, q, at, m) }
+                if i == 1 {
+                    let lookup = gpu_floats(q.device, ple_gather(files, q.rows, ids, pos, m)?)?
+                    q4_ple(e, g, q, lookup, c.eps, pos, m, at, saves)
+                }
+                q4_mix(e, q, q.streams, layer.attention, c.eps, m, at, q.prompt.input, q.low)
+                match layer.mixer {
+                    .Full { weights } => { prompt_attention(e, g, q, c, weights, b, s, i, pos, m) }
+                    .Delta { weights } => { prompt_delta(e, g, q, c, weights, b, i, pos, m, saves) }
+                }
+                q4_inject(e, q, q.streams, g.state, q.low, m, at)
+                q4_mix(e, q, q.streams, layer.ffn, c.eps, m, at, g.normalized, q.prompt.gains, done)
+                done += m
+                expert_answer(q.experts, mut ring, files.weights, mut timing)?
+            }
+            prompt_route(line_encoder(mut line, g.queue)?, g, q, layer.experts, n)
+            expert_ask(mut line, g.queue, q.experts, mut ring, files.weights, i, n, mut timing, { e, args => prompt_ask(e, q.experts, args) })?
+            let e = line_encoder(mut line, g.queue)?
+            prompt_experts(e, g, q, c, i, n)
+            q4_inject(e, q, q.streams, g.state, q.prompt.gains, n, first)
+            first += n
+            pending += n
+            // The GPU starts on the first layer while the CPU reads the
+            // lookup rows for the second.
+            if i == 0 || pending >= q.batch {
+                line_send(mut line, i+1)
+                pending = 0
+            }
+        }
+    }
+}
+
+/// Run a prompt through the model and leave the logits after its last token.
+priv fn q4_prompt(g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, ids: [u64], start: u64, count: u64,
+    saves: Vec<Save>, mut ahead: Ahead, mut ring: ExpertRing, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let done: u64 = 0
+    while done < count {
+        let first = start+done
+        let n = stretch(count-done, Q4_WINDOW)
+        done += n
+        with_line(.Some(q.experts.mail), { line =>
+            if q.draft is .Some(d) { draft_keep(line_encoder(mut line, g.queue)?, g, q, d, first, ahead.row)? }
+            prompt_window(mut line, g, q, c, files, ids, first, n, saves, mut ring, mut timing)?
+            if q.draft is .Some(d) { draft_window(mut line, g, q, d, c, first, n, saves)? }
+            if done == count { prompt_finish(line_encoder(mut line, g.queue)?, g, q, c, n) }
+            line_send(mut line, 0)
+            q4_finish(mut line, q, mut ring, files.weights, mut timing)?
+        })?
+        ahead.row = n-1
+    }
+}
+
+priv fn prompt_finish(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, n: u64) needs { Metal } {
+    q4_mix(e, q, q.streams, q.head, c.eps, 1, n-1, g.normalized, q.low)
+    q4_project(e, q, g.classifier, g.normalized, g.logits, 1)
+    gpu_best(e, g, g.logits, c.vocab, 1)
+}

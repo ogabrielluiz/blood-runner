@@ -1,0 +1,712 @@
+namespace brunner
+
+priv const GATE_EXPERT: u64 = 4096*136
+priv const DOWN_EXPERT: u64 = 4096*144
+
+priv extern service ExpertMemory {
+    priv fn write(dst: std.ffi.MutPtr<u8>, @ptr src: [u8], bytes: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+    priv fn copy(dst: std.ffi.MutPtr<u8>, address: u64, bytes: u64) -> std.ffi.MutPtr<u8> = "memcpy";
+}
+
+// The weights of these tests are in memory, and their places in the file are
+// addresses.
+priv layer MemoryReader: Reader needs { ExpertMemory } {
+    fn copy(_file: i32, pieces: [Piece]) fails { Problem } {
+        for p in pieces { let _ = ExpertMemory.copy(p.to, p.at, p.bytes) }
+    }
+    fn expect(_file: i32, _at: u64, _bytes: u64) {}
+}
+
+// A disk that cannot read what starts at one place.
+priv layer FailingReader(bad: u64): Reader needs { Reader } {
+    fn copy(file: i32, pieces: [Piece]) fails { Problem } {
+        for p in pieces { if p.at == bad { fail Problem { message: "the disk is gone" } } }
+        Reader.copy(file, pieces)?
+    }
+    fn expect(file: i32, at: u64, bytes: u64) { Reader.expect(file, at, bytes) }
+}
+
+// Two layers of experts and places for only a few of them. Every matrix starts
+// with a number of its own, and the rest is zeros.
+priv fn few_experts(b: Bench, work: (mut GpuExperts, mut ExpertRing) -> () fails E, places: u64 = 24)
+    needs { std.test.Asserts, Metal, TextSystem, Disk, Reader, std.Unsafe } fails { Problem, E } {
+    let size = 512*(2*GATE_EXPERT+DOWN_EXPERT)
+    // Private pages without a file.
+    let start = Disk.map(.None, size, 3, 4098, -1, 0)
+    defer {
+        let _ = Disk.unmap(start, size)
+    }
+    let tensors: std.Map<str, Tensor> = std.Map.new()
+    let at = start.raw()
+    for i in 0..2 {
+        for name in ["gate", "up", "down"] {
+            let down = name == "down"
+            let bytes = if down { DOWN_EXPERT } else { GATE_EXPERT }
+            for e in 0..256 {
+                let first: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(at+e*bytes)
+                first.write(((at+e*bytes)/16384*2654435761 & 0xFFFFFFFF).to_u32())
+            }
+            tensors.insert("blk.$i.ffn_${name}_exps.weight", Tensor {
+                offset: at, end: at+256*bytes, format: if down { .Q4K } else { .IQ4XS }, rows: if down { 2048 } else { 512 }, cols: if down { 512 } else { 2048 }, banks: 256
+            })
+            at += 256*bytes
+        }
+    }
+    let pool = Metal.pool()
+    defer Metal.drain(pool)
+    let src = Source { data: "", index: Index { tensors: move tensors, elements: 0 }, inspect: false }
+    let held = gpu_set(b.d)?
+    let safe = GpuMatrix { data: gpu_buffer(b.d, 262144)?, kind: 0, rows: 1, cols: 262144 }
+    Metal.include(held, safe.data)
+    let x = gpu_experts(b.d, src, held, ask_kernels(b.d)?, 2, false, 1024, safe)?
+    let ring = expert_fill(x, b.d, held, b.queue, -1, places)?
+    check_places(x, ring)
+    work(mut x, mut ring)?
+}
+
+// Where the weights of an expert are in the file.
+priv fn filed(x: GpuExperts, id: u64, part: u64) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
+    let span = x.spans[id/256*3+part]
+    std.ffi.MutPtr.from_raw(span.base+id%256*span.stride)
+}
+
+// Every place is free or has one expert, whose flag fits the file. No other
+// expert has a flag.
+priv fn check_places(x: GpuExperts, r: ExpertRing) needs { std.test.Asserts, Metal, std.Unsafe } {
+    let flags = words_of(x.ready, 512)
+    let users: Vec<u64> = Vec.filled(r.places, 0)
+    for place in r.free { users[place-x.shared] += 1 }
+    for id in 0..512 {
+        if r.after[id] == id { assert flags[id] == 0; continue }
+        users[r.place[id]-x.shared] += 1
+        assert flags[id] == expert_flag(r.place[id], [filed(x, id, 0), filed(x, id, 1), filed(x, id, 2)])
+    }
+    for count in users { assert count == 1 }
+}
+
+priv fn bring_all(x: GpuExperts, mut r: ExpertRing, ids: [u64], mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let absent = ring_use(mut r, ids)
+    expert_bring(x, mut r, -1, absent, mut timing)?
+}
+
+// What that does to the ring: who leaves and who comes.
+priv fn ring_swap(mut r: ExpertRing, ids: [u64]) -> (Vec<u64>, Vec<u64>) {
+    let come = ring_use(mut r, ids)
+    let leave = ring_oldest(r, come.len())
+    for id in leave { ring_remove(mut r, id) }
+    for id in come { ring_add(mut r, id) }
+    (move leave, move come)
+}
+
+test "the oldest experts leave when others need their places" {
+    let r = expert_ring(8, 4, 3)
+    assert ring_swap(mut r, [0, 1, 2, 3]) == ([], [0, 1, 2, 3])
+    assert r.free.is_empty() && r.place.slice(0, 4) == [3, 4, 5, 6]
+    // Using an expert again makes it the newest one.
+    assert ring_swap(mut r, [1, 0, 1]) == ([], [])
+    assert ring_swap(mut r, [4]) == ([2], [4]) && r.place[4] == 5
+    // The one in use stays.
+    assert ring_swap(mut r, [3, 6, 7]) == ([0, 1], [6, 7])
+    assert ring_swap(mut r, [6, 4, 3]) == ([], [])
+    assert ring_oldest(r, 0).is_empty() && ring_oldest(r, 4) == [7, 6, 4, 3]
+    // Free places are used first.
+    ring_remove(mut r, 6)
+    ring_remove(mut r, 3)
+    assert ring_swap(mut r, [0, 1, 2]) == ([7], [0, 1, 2])
+    assert ring_oldest(r, 4) == [4, 0, 1, 2]
+}
+
+// Three layers and room for a little more than two. By age, every pass would
+// load all of them.
+test "many tokens keep the experts of the layers ahead" {
+    let r = expert_ring(768, 600, 1)
+    r.share = 88
+    for id in 0..600 { ring_add(mut r, id) }
+    let loads: Vec<u64> = []
+    for pass in 0..3 {
+        for layer in 0..3 {
+            let ids: Vec<u64> = []
+            for i in 0..256 { ids.push(layer*256+i) }
+            // The last tokens of a layer come on their own.
+            for tokens in [1024u64, 76] {
+                assert ring_pass(mut r, layer, tokens) == (tokens == 1024)
+                let change = ring_swap(mut r, ids)
+                for id in change.0 { assert id/256 != layer }
+                if tokens == 1024 { loads.push(change.1.len()) } else { assert change.1.is_empty() }
+            }
+        }
+    }
+    assert loads == [0, 0, 168, 0, 168, 0, 168, 0, 168]
+    // Then single tokens go by age again, after what the last layer held
+    // beyond its share.
+    assert !ring_pass(mut r, 0, 1) && r.passing.is_none()
+    assert r.after[768] == 767 && r.after[767] == 766
+    assert ring_use(mut r, [0]).is_empty() && r.before[768] == 0
+}
+
+test "a layer that many tokens have passed keeps the experts used last" {
+    let r = expert_ring(768, 600, 1)
+    r.share = 88
+    for id in 0..600 { ring_add(mut r, id) }
+    assert ring_pass(mut r, 1, 256)
+    for id in 300..350 { r.used[id] = 1 }
+    for id in 350..450 { r.used[id] = 2 }
+    assert ring_ids(r, 1, true).slice(98, 102) == [448, 449, 300, 301]
+    assert ring_pass(mut r, 2, 256)
+    // The ones never used go first, then the ones used longest ago.
+    let left: Vec<u64> = []
+    let id = r.after[768]
+    for _ in 0..169 { left.push(id); id = r.after[id] }
+    for item in [(0u64, 511u64), (61, 450), (62, 299), (105, 256), (106, 349), (155, 300), (156, 449), (167, 438), (168, 0)] {
+        assert left[item.0] == item.1
+    }
+}
+
+// While the GPU works on a layer, the CPU brings experts of the next one, and
+// first the ones used last.
+test "the next layer's experts come early" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            ring_ahead(mut ring, 1)
+            assert ring.share == 0 && ring.early.is_empty()
+            ring.share = 1
+            for id in 400..420 { ring.used[id] = id }
+            ring_ahead(mut ring, 1)
+            assert ring.early.len() == 244
+            let timing = GpuTiming {}
+            expert_early(x, mut ring, -1, mut timing)?
+            assert timing.added == PORTION && timing.early == PORTION
+            assert ring.early.len() == 244-PORTION && ring.free.is_empty()
+            // They never push out one of their own layer, which the GPU could
+            // be about to use.
+            let kept = words_of(x.ready, 512)
+            for i in 0..12 { assert kept[256+i] != 0 && (kept[i] != 0) == (i >= 8) }
+            // Nor may any leave once the first word of a question is there.
+            gpu_write_words(x.mail, 4*(MAIL_QUESTIONS+32+5), [1u32 << 8])?
+            expert_early(x, mut ring, -1, mut timing)?
+            assert timing.added == PORTION && ring.early.len() == 244-PORTION && words_of(x.ready, 512) == kept
+            gpu_write_words(x.mail, 4*(MAIL_QUESTIONS+32+5), [0])?
+            // One of the next came on its own in the meantime.
+            bring_all(x, mut ring, [411], mut timing)?
+            let spent = timing.added_ns
+            bring_all(x, mut ring, [411], mut timing)?
+            assert timing.added_ns == spent
+            expert_early(x, mut ring, -1, mut timing)?
+            assert timing.added == 2*PORTION+1 && timing.early == 2*PORTION
+            let ready = words_of(x.ready, 512)
+            for id in 380..440 { assert (ready[id] != 0) == (id >= 403 && id < 420) }
+            check_places(x, ring)
+            ring_ahead(mut ring, 2)
+            assert ring.early.is_empty()
+            // The answer to a question of many tokens starts all this, unless
+            // the kernels cannot wait.
+            let number = ring_ask(mut ring, .Experts { layer: 0, tokens: MANY })
+            let words: Vec<u32> = Vec.filled(32, number << 8)
+            gpu_write_words(x.mail, 4*(MAIL_QUESTIONS+32*number.to_u64()), words)?
+            expert_answer(x, mut ring, -1, mut timing)?
+            assert ring.answered == ring.asked && ring.early.is_empty() != x.kernel.can_wait
+            for id in ring.early { assert id >= 256 }
+        })?
+    }
+}
+
+// The oldest eight make room for each portion. When one of them fails, its
+// places stay free.
+test "experts that the disk cannot read take no place" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            let ids: Vec<u64> = []
+            for id in 100..116 { ids.push(id) }
+            let timing = GpuTiming {}
+            provide { FailingReader(filed(x, 110, 2).raw()) } {
+                assert (try bring_all(x, mut ring, ids, mut timing)) is .Err(problem) && problem.message == "the disk is gone"
+            }
+            check_places(x, ring)
+            let ready = words_of(x.ready, 512)
+            for i in 0..16 { assert (ready[100+i] != 0) == (i < 8) }
+            for i in 0..12 { assert (ready[i] != 0) == (i >= 8) }
+            assert ring.free.len() == 8 && timing.added == 0
+            bring_all(x, mut ring, ids, mut timing)?
+            check_places(x, ring)
+            assert ring.free.is_empty() && timing.added == 8
+        })?
+    }
+}
+
+// macOS empties whole buffers. 80 places are in two of them.
+test "an idle session loses only the experts whose memory macOS took" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            assert ring.blocks.len() == 2
+            let ids: Vec<u64> = []
+            for id in 0..80 { ids.push(id*3) }
+            let timing = GpuTiming {}
+            // While they rest, macOS may take them at any time. 1 asks for the
+            // state. It is MTLPurgeableStateVolatile or MTLPurgeableStateEmpty.
+            expert_rest(mut ring)
+            for block in ring.blocks { assert Metal.purgeable(block, 1) is 3 | 4 }
+            expert_wake(x, mut ring)?
+            check_places(x, ring)
+            bring_all(x, mut ring, ids, mut timing)?
+            assert ring.free.is_empty() && !ring.resting
+            // Now it takes the second one. 2 is MTLPurgeableStateNonVolatile.
+            ring.resting = true
+            assert Metal.purgeable(ring.blocks[1], 4) == 2
+            expert_wake(x, mut ring)?
+            check_places(x, ring)
+            assert ring.free.len() == 80-BLOCK
+            for place in ring.free { assert place-x.shared >= BLOCK }
+            // The memory stays from now on.
+            for block in ring.blocks { assert Metal.purgeable(block, 1) == 2 }
+            bring_all(x, mut ring, ids, mut timing)?
+            check_places(x, ring)
+            assert ring.free.is_empty()
+        }, 80)?
+    }
+}
+
+// What the kernel that asks for generated tokens reads and writes besides the
+// buffers of the experts. Expert picks[8*t+k] is the choice k of token t.
+@derive(Copy)
+priv struct AskBench {
+    priv scores: GpuObject
+    priv input: GpuObject
+    priv router: GpuObject
+    priv weights: GpuObject
+    priv score: GpuObject
+    priv out: GpuObject
+}
+
+priv fn ask_bench(b: Bench, picks: [u64], input: [f32]) -> AskBench needs { Metal } fails { Problem } {
+    AskBench {
+        scores: gpu_floats(b.d, ask_scores(picks))?
+        input: gpu_floats(b.d, input)?
+        router: gpu_floats(b.d, noises(2048, 1.0/1024.0))?
+        weights: gpu_upload(b.d, mixed_bytes(.Q8, 34, 2*512*64))?
+        score: gpu_buffer(b.d, 2)?
+        out: gpu_buffer(b.d, 2*512)?
+    }
+}
+
+priv fn ask_scores(picks: [u64]) -> Vec<f32> {
+    let scores: Vec<f32> = Vec.filled(picks.len()*32, -100.0)
+    for i in 0..picks.len() { scores[i/8*256+picks[i]] = 4.0-(i%8).to_f32()/2.0 }
+    move scores
+}
+
+// The share of choice k in the sum of a token's experts.
+priv fn ask_weight(k: u64) -> f32 {
+    let total: f32 = 0.0
+    for i in 0..8 { total += std.f32.exp(-i.to_f32()/2.0) }
+    std.f32.exp(-k.to_f32()/2.0)/total
+}
+
+priv fn bind_ask(e: GpuObject, x: GpuExperts, a: AskBench, args: Args, n: u64) needs { Metal } {
+    Metal.bind(e, a.scores, 0, 0)
+    expert_bind(e, x, args.d.to_u64())
+    for item in [(4u64, x.picks), (6, a.input), (7, a.router), (8, a.score), (9, a.weights), (11, a.out)] {
+        Metal.bind(e, item.1, 0, item.0)
+    }
+    Metal.bind(e, a.weights, 512*64*34, 10)
+    dispatch(e, x.kernel.step[n-1], args, 129, 1, 128)
+}
+
+// A Metal queue holds 64 commands and the mail 128 questions. The CPU must
+// not run into either limit, because the GPU waits for its answers.
+test "the CPU answers while it encodes a long line of questions" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            let timing = GpuTiming {}
+            // 24 places, and three sets of eight experts for each layer.
+            let sets: Vec<AskBench> = []
+            for k in 0..3 {
+                let picks: Vec<u64> = []
+                for i in 0..8 { picks.push(100+k*8+i) }
+                sets.push(ask_bench(b, picks, noises(2048))?)
+            }
+            with_line(.Some(x.mail), { line =>
+                for i in 0..300 {
+                    expert_ask(mut line, b.queue, x, mut ring, -1, i%2, 1, mut timing, { e, args => bind_ask(e, x, sets[i%3], args, 1) })?
+                    line_send(mut line, i)
+                }
+                expert_finish(x, mut ring, line, -1, 0, mut timing)?
+                line_wait(mut line, mut timing)?
+            })?
+            assert ring.asked == ring.answered && ring.asked >= 300
+            // 48 experts take turns, so each question needs all eight.
+            assert timing.added == 2400
+            // The GPU saw the right weights every time.
+            assert words_of(x.mail, MAIL_LATE+1)[MAIL_LATE] == 0
+            check_places(x, ring)
+        })?
+    }
+}
+
+// Other tests skip what needs early writes if the kernels do without them. So
+// that may only happen where the compiler rejects this way to ask for them.
+test "the kernels wait for the CPU wherever Metal lets them" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let probe: Option<GpuObject> = try gpu_library(b.d, """
+#pragma METAL internals : enable
+kernel void probe(volatile coherent(system) device uint *a [[buffer(0)]]) {
+    a[0] = 1;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3));
+}
+""")
+        assert ask_kernels(b.d)?.can_wait == probe.is_some()
+    }
+}
+
+// The GPU asks, waits, and then computes with experts that were not in memory
+// when its command started. Without early writes the command ends first. Two
+// tokens share a question, and some of their experts.
+test "the GPU gets the experts it asks for while it waits" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            let can_wait = x.kernel.can_wait
+            let input = noises(2*2048, 1.0/512.0)
+            let picks: Vec<u64> = [255, 0, 17, 3, 128, 64, 9, 200, 17, 254, 9, 11, 0, 31, 32, 201]
+            let rows: u64 = 4
+            for layer in [1u64, 0] {
+                let waits = layer == 1
+                if waits && !can_wait { continue }
+                let n: u64 = if waits { 2 } else { 1 }
+                x.kernel = ask_library(b.d, waits)?
+                // By expert, the first rows of its gate and up weights.
+                let data: Map<u64, Vec<u8>> = Map.new()
+                for i in 0..8*n {
+                    let raw = mixed_bytes(.IQ4XS, 136, 2*rows*8*(i+1)).slice(2*rows*8*136*i, 2*rows*8*136*(i+1))
+                    let id = layer*256+picks[i]
+                    for part in 0..2 { let _ = ExpertMemory.write(filed(x, id, part), raw.view_of()[rows*1088*part..rows*1088*(part+1)], rows*1088) }
+                    data.insert(picks[i], move raw)
+                    // One that is in memory comes again.
+                    if ring.after[id] != id {
+                        expert_leave(x, mut ring, [id])?
+                        expert_bring(x, mut ring, -1, [id], mut GpuTiming {})?
+                    }
+                }
+                let out = gpu_buffer(b.d, 16*512)?
+                let a = ask_bench(b, picks.view_of()[0..8*n], input)?
+                let timing = GpuTiming {}
+                with_line(.Some(x.mail), { line =>
+                    expert_ask(mut line, b.queue, x, mut ring, -1, layer, n, mut timing, { e, args => bind_ask(e, x, a, args, n) })?
+                    let e = line_encoder(mut line, b.queue)?
+                    Metal.bind(e, x.picks, 0, 0)
+                    Metal.bind(e, a.input, 0, 1)
+                    Metal.bind(e, out, 0, 2)
+                    dispatch(e, gpu_pipeline(b.d, b.lib, "step_gate_up")?, Args {}, rows/4, 8*n, 128)
+                    line_send(mut line, 1)
+                    expert_finish(x, mut ring, line, -1, 0, mut timing)?
+                    line_wait(mut line, mut timing)?
+                })?
+                assert timing.calls == if waits { 1 } else { 2 }
+                check_places(x, ring)
+                assert ring.free.is_empty() && ring.answered == ring.asked
+                let ready = words_of(x.ready, 512)
+                let chosen = words_of(x.picks, 8*8*n)
+                let actual = floats_of(out, 8*n*512)
+                for i in 0..8*n {
+                    assert ready[layer*256+picks[i]] != 0
+                    assert std.f32.abs(std.f32.from_bits(chosen[8*i+6])-ask_weight(i%8)) < 0.00001 && chosen[8*i+7].to_u64() == i/8
+                    let raw = data.get(picks[i])?
+                    for row in 0..rows {
+                        let gate = dot_of(row_of(raw, .IQ4XS, 1088, row, 2048)?, input, i/8*2048)
+                        let up = dot_of(row_of(raw, .IQ4XS, 1088, rows+row, 2048)?, input, i/8*2048)
+                        let expected = silu(gate.0)*up.0
+                        assert std.f32.abs(actual[i*512+row]-expected) <= (1.0+std.f32.abs(gate.0*up.0))*0.0001
+                    }
+                }
+            }
+            // At first, experts 0 to 11 of both layers were in memory. Those
+            // that a question asked for stay, and the oldest others had to go.
+            // The second question alone needs fewer places.
+            let ready = words_of(x.ready, 256)
+            for id in [0u64, 3, 9, 17, 64, 128, 200, 255] { assert ready[id] != 0 }
+            for id in [1u64, 2] { assert ready[id] == 0 }
+            for id in [4u64, 5, 6] { assert (ready[id] == 0) == can_wait }
+        })?
+    }
+}
+
+// Sorts the picks of four tokens.
+priv fn group_picks(e: GpuObject, x: GpuExperts, group: GpuObject, spare: GpuObject) needs { Metal, std.Unsafe } {
+    let args = Args { a: 4, b: 32, c: most_bundles(4).to_u32() }
+    Metal.bind(e, x.routes, 0, 0)
+    Metal.bind(e, spare, 0, 2)
+    Metal.bind(e, spare, 32*4, 3)
+    Metal.bind(e, spare, 64*4, 4)
+    Metal.bind(e, x.shifts, 0, 6)
+    dispatch(e, group, args, 1, 1, 32)
+}
+
+// Waits for the missing experts.
+priv fn await_rest(e: GpuObject, x: GpuExperts, layer: u64) needs { Metal } {
+    expert_bind(e, x, layer)
+    Metal.bind(e, x.shifts, 0, 4)
+    Metal.bind(e, x.found, 0, 6)
+    dispatch(e, x.kernel.rest, Args {}, 1, 1, 32)
+}
+
+// Four tokens pick from experts that are in memory and from others. The GPU
+// notes the missing ones and waits for them only after the rest of its work.
+// If nobody brings them, no group may touch their weights.
+test "a prompt goes on with the experts it has until the others come" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            if !x.kernel.can_wait { std.test.skip("no early writes") }
+            let group = gpu_pipeline(b.d, b.lib, "prompt_group")?
+            // Experts 0 to 11 of both layers are in memory at first.
+            let picks: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7, 200, 1, 31, 3, 4, 32, 6, 7, 255, 200, 8, 9, 10, 11, 12, 13, 0, 255, 1, 2, 3, 4, 5, 6]
+            let routes: Vec<u32> = []
+            for e in picks { routes.push(e.to_u32()); routes.push(0) }
+            gpu_write_words(x.routes, 0, routes)?
+            let missing: Vec<u32> = Vec.filled(8, 0)
+            for e in [12u64, 13, 31, 32, 200, 255] { missing[e/32] |= 1u32 << (e%32).to_u32() }
+            let spare = gpu_buffer(b.d, 2*3*most_bundles(4)+2*32)?
+            let timing = GpuTiming {}
+            with_line(.Some(x.mail), { line =>
+                expert_ask(mut line, b.queue, x, mut ring, -1, 1, 4, mut timing, { e, args => prompt_ask(e, x, args) })?
+                let e = line_encoder(mut line, b.queue)?
+                group_picks(e, x, group, spare)
+                // The next question tells that the GPU has looked. Only then
+                // do the others come.
+                draft_tell(e, x, mut ring, spare)
+                await_rest(e, x, 1)
+                line_send(mut line, 1)
+                while Metal.status(line_last(line)) < 4 && mail_words(x, ring.asked).any({ word => word.to_u64() >> 8 != ring.asked }) { let _ = Metal.nap(10) }
+                expert_finish(x, mut ring, line, -1, 0, mut timing)?
+                line_wait(mut line, mut timing)?
+            })?
+            assert timing.calls == 1 && timing.added == 6
+            assert words_of(x.shifts, 20) == [8, 12, 1, 32, 12, 1, 8, 6, 1, 32, 6, 1, missing[0], missing[1], 0, 0, 0, 0, missing[6], missing[7]]
+            let ready = words_of(x.ready, 512)
+            // The kernels after this find the weights of all of them.
+            let places = words_of(x.places, 6*(ring.places+x.shared))
+            let found = words_of(x.found, 6*256)
+            for e in picks {
+                assert ready[256+e] != 0
+                let place = ring.place[256+e]
+                assert found.slice(6*e, 6*e+6) == places.slice(6*place, 6*place+6)
+            }
+
+            let lost: Option<()> = try with_line(.Some(x.mail), { line =>
+                let e = line_encoder(mut line, b.queue)?
+                prompt_ask(e, x, expert_question(mut ring, 0, 4, true))
+                group_picks(e, x, group, spare)
+                await_rest(e, x, 0)
+                line_send(mut line, 1)
+                fail Problem { message: "the disk is gone" }
+            })
+            assert lost.is_none()
+            // Six of this layer's twelve experts had to go for the others.
+            assert words_of(x.shifts, 12) == [8, 6, 1, 32, 6, 1, 8, 0, 1, 32, 0, 1]
+        })?
+    }
+}
+
+// A command that waits for an expert must end when nobody will bring it. Metal
+// aborts the process if an open encoder goes away, and a command that still
+// runs would write into the next request.
+test "a request that fails halfway ends its commands before it returns" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            let a = ask_bench(b, [200, 0, 1, 2, 3, 4, 5, 6], noises(2048))?
+            let safe = words_of(x.places, 6)
+            let input = gpu_floats(b.d, noises(2048))?
+            let streams = gpu_buffer(b.d, 8192)?
+            let repeat = gpu_pipeline(b.d, b.lib, "q4_repeat")?
+            let result = try with_line(.Some(x.mail), { line =>
+                let e = line_encoder(mut line, b.queue)?
+                bind_ask(e, x, a, expert_question(mut ring, 0, 1, true), 1)
+                Metal.bind(e, input, 0, 0)
+                Metal.bind(e, streams, 0, 1)
+                dispatch(e, repeat, Args {}, 64, 1, 128)
+                line_send(mut line, 1)
+                let _ = line_encoder(mut line, b.queue)?
+                fail Problem { message: "the disk is gone" }
+            })
+            assert result is .Err(problem) && problem.message == "the disk is gone"
+            let found = floats_of(streams, 8192)
+            for i in 0..8192 { assert found[i] == noise(i%2048) }
+            // Nothing points to the missing expert.
+            let picks = words_of(x.picks, 64)
+            for k in 0..8 { assert picks[8*k..8*k+6] == safe[0..6] }
+        })?
+    }
+}
+
+// A flag marks the weights that belong to it. The GPU looks at both before it
+// uses an expert, in each of the kernels that ask.
+test "the GPU uses no expert that does not fit its flag" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            let group = gpu_pipeline(b.d, b.lib, "prompt_group")?
+            let spare = gpu_buffer(b.d, 2*3*most_bundles(4)+2*32)?
+            let safe = words_of(x.places, 6)
+            let a = ask_bench(b, [0, 1, 2, 3, 4, 5, 6, 7], noises(2048))?
+            let wrong = words_of(x.ready, 6)[5] ^ 0x40000000
+            for waits in [true, false] {
+                if waits && !x.kernel.can_wait { continue }
+                x.kernel = ask_library(b.d, waits)?
+                // Expert 5 is in memory from the start. In the last round, 200
+                // comes while the GPU waits.
+                let rounds: u64 = if waits { 3 } else { 2 }
+                for round in 0..rounds {
+                    let strange: u64 = if round == 2 { 200 } else { 5 }
+                    let routes: Vec<u32> = []
+                    for i in 0..32 { routes.push(if i == 9 { strange.to_u32() } else { (i%8).to_u32() }); routes.push(0) }
+                    gpu_write_words(x.routes, 0, routes)?
+                    gpu_write_words(x.mail, 4*MAIL_LATE, [0])?
+                    expert_show(x, ring, 5)?
+                    if round < 2 { gpu_write_word(x.ready, strange, wrong)? }
+                    let timing = GpuTiming {}
+                    with_line(.Some(x.mail), { line =>
+                        let e = line_encoder(mut line, b.queue)?
+                        if round == 0 { bind_ask(e, x, a, expert_question(mut ring, 0, 1, waits), 1) } else {
+                            prompt_ask(e, x, expert_question(mut ring, 0, 4, waits))
+                            group_picks(e, x, group, spare)
+                            await_rest(e, x, 0)
+                        }
+                        line_send(mut line, 1)
+                        let _ = Metal.nap(20000)
+                        if round == 2 { gpu_write_word(x.ready, strange, wrong)? }
+                        line_wait(mut line, mut timing)?
+                    })?
+                    assert words_of(x.mail, MAIL_LATE+1)[MAIL_LATE] == MAIL_WRONG
+                    if round == 0 {
+                        let picks = words_of(x.picks, 64)
+                        for k in 0..8 { assert picks[8*k..8*k+6] == safe[0..6] }
+                    } else {
+                        // The others may be used before the wait.
+                        let shifts = words_of(x.shifts, 12)
+                        assert (shifts[1] > 0) == (round == 2) && shifts[7] == 0 && shifts[10] == 0
+                    }
+                }
+            }
+        })?
+    }
+}
+
+// Nothing else is read between these questions. So if a command goes on after
+// one of its experts has left, the GPU sees that expert in the place of another
+// one, and the mark tells.
+test "a command ends before an expert that it used has to leave" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            if !x.kernel.can_wait { std.test.skip("no early writes") }
+            let group = gpu_pipeline(b.d, b.lib, "prompt_group")?
+            let spare = gpu_buffer(b.d, 2*3*most_bundles(4)+2*32)?
+            // Four sets of eight take turns in 24 places.
+            let sets: Vec<AskBench> = []
+            for k in 0..4 {
+                let picks: Vec<u64> = []
+                for i in 0..8 { picks.push(100+k*8+i) }
+                sets.push(ask_bench(b, picks, noises(2048))?)
+            }
+            // Many tokens pick the same eight in both layers.
+            let routes: Vec<u32> = []
+            for i in 0..8*MANY { routes.push((200+i%8).to_u32()); routes.push(0) }
+            gpu_write_words(x.routes, 0, routes)?
+            // At first, experts of the second layer have all places.
+            let others: Vec<u64> = []
+            for id in 256..280 { others.push(id) }
+            // How often the GPU noticed a wrong expert, with the rule and
+            // without it.
+            let noticed: Vec<u64> = [0, 0]
+            for many in [false, true] {
+                for round in 0..40 {
+                    let careful = round < 20
+                    gpu_write_words(x.mail, 4*MAIL_LATE, [0])?
+                    let timing = GpuTiming {}
+                    bring_all(x, mut ring, others, mut timing)?
+                    timing.added = 0
+                    with_line(.Some(x.mail), { line =>
+                        for i in 0..if many { 2u64 } else { 4 } {
+                            if many {
+                                expert_ask(mut line, b.queue, x, mut ring, -1, i, MANY, mut timing, { e, args => prompt_ask(e, x, args) })?
+                                let e = line_encoder(mut line, b.queue)?
+                                group_picks(e, x, group, spare)
+                                await_rest(e, x, i)
+                            } else {
+                                expert_ask(mut line, b.queue, x, mut ring, -1, 1, 1, mut timing, { e, args => bind_ask(e, x, sets[i], args, 1) })?
+                            }
+                            if !careful { line.experts = 0 }
+                        }
+                        line_send(mut line, 1)
+                        expert_finish(x, mut ring, line, -1, 0, mut timing)?
+                        line_wait(mut line, mut timing)?
+                    })?
+                    check_places(x, ring)
+                    assert timing.added == (if many { 16 } else { 32 }) && timing.calls == if careful { 2 } else { 1 }
+                    if words_of(x.mail, MAIL_LATE+1)[MAIL_LATE] == MAIL_WRONG { noticed[round/20] += 1 }
+                }
+            }
+            assert noticed[0] == 0
+            if noticed[1] == 0 { std.test.skip("other work has cleared the GPU's cache each time") }
+        })?
+    }
+}
+
+// Many questions can be open. If each of them ran out of time on its own, the
+// GPU would be busy for minutes. The CPU answers the first one late and may
+// then take away what the others would use, so they use nothing at all.
+test "the GPU waits for nothing more and uses nothing once it has given up" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            let safe = words_of(x.places, 6)
+            let routes: Vec<u32> = []
+            for i in 0..32 { routes.push((i%8).to_u32()); routes.push(0) }
+            gpu_write_words(x.routes, 0, routes)?
+            gpu_write_words(x.mail, 4*MAIL_LATE, [1])?
+            // An expert that is not in memory, then only some that are.
+            for first in [200u64, 7] {
+                let a = ask_bench(b, [first, 0, 1, 2, 3, 4, 5, 6], noises(2048))?
+                let timing = GpuTiming {}
+                with_line(.Some(x.mail), { line =>
+                    for _ in 0..3 { bind_ask(line_encoder(mut line, b.queue)?, x, a, expert_question(mut ring, 0, 1, true), 1) }
+                    prompt_ask(line_encoder(mut line, b.queue)?, x, expert_question(mut ring, 0, 4, true))
+                    line_send(mut line, 1)
+                    line_wait(mut line, mut timing)?
+                })?
+                // One wait in vain takes about four seconds.
+                assert timing.gpu_ms < 1000.0
+                let picks = words_of(x.picks, 64)
+                for k in 0..8 { assert picks[8*k..8*k+6] == safe[0..6] }
+                assert words_of(x.shifts, 20)[12..14] == [255, 0]
+            }
+        })?
+    }
+}

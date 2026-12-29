@@ -1,0 +1,374 @@
+namespace brunner
+
+test "a request goes on from the newest state inside the shared prefix" {
+    assert shared_prefix([1, 2, 3], [1, 2, 4, 5]) == 2
+    assert shared_prefix([1, 2], [1, 2, 4]) == 2
+    assert shared_prefix([], [1]) == 0 && shared_prefix([2], [1]) == 0
+    // Without recurrent layers any position will do, but two tokens must run.
+    assert resume_point([], true, 100, 40, 60) == 40
+    assert resume_point([], true, 100, 60, 60) == 58
+    assert resume_point([], true, 100, 1, 1) == 0
+    assert resume_point([], true, 40, 40, 60) == 40
+    assert resume_point([], true, 0, 0, 5) == 0
+    assert resume_point([], true, 1, 1, 5) == 0 && resume_point([], true, 2, 2, 5) == 2
+    let copies: Vec<u64> = [90, 0, 64]
+    assert resume_point(copies, false, 100, 100, 120) == 100
+    assert resume_point(copies, false, 100, 99, 120) == 90
+    assert resume_point(copies, false, 100, 90, 120) == 90
+    assert resume_point(copies, false, 100, 89, 120) == 64
+    assert resume_point(copies, false, 100, 63, 120) == 0
+    // The live state is too far when the request ends there or a token later.
+    assert resume_point(copies, false, 100, 100, 100) == 90
+    assert resume_point(copies, false, 100, 100, 101) == 90
+    assert resume_point(copies, false, 100, 100, 102) == 100
+    assert resume_point(copies, false, 90, 90, 90) == 64
+    // Without places for copies only the live state is left.
+    assert resume_point([], false, 100, 100, 120) == 100 && resume_point([], false, 100, 99, 120) == 0
+}
+
+// The places as a plan leaves them.
+priv fn placed(copies: Vec<u64>, marks: Vec<u64>, from: u64) -> Vec<u64> {
+    let held = copies.clone()
+    for save in plan_copies(copies, marks, from) { held[save.place] = save.at }
+    move held
+}
+
+test "copies go where the next request may part, the shortest prefix leaves first" {
+    assert prompt_marks(13, 13, 53) == [13, 13, 53]
+    assert prompt_marks(13, 40, 1053) == [13, 40, 797, 1053]
+    // A short first message keeps only the start of the reply.
+    assert placed([0, 0, 0], prompt_marks(13, 13, 53), 0) == [53, 0, 0]
+    // Later on the last three user messages stay within reach.
+    assert placed([53, 0, 0], prompt_marks(13, 200, 240), 158) == [53, 200, 0]
+    assert placed([53, 200, 0], prompt_marks(13, 500, 540), 300) == [53, 200, 500]
+    assert placed([53, 200, 500], prompt_marks(13, 900, 940), 700) == [900, 200, 500]
+    assert placed([900, 200, 500], prompt_marks(13, 1300, 1340), 1000) == [900, 1300, 500]
+    // A long system message keeps its place while the conversation goes on.
+    assert placed([0, 0, 0], prompt_marks(2000, 2000, 2100), 0) == [2000, 2100, 0]
+    assert placed([2000, 2100, 0], prompt_marks(2000, 2400, 2500), 2200) == [2000, 2500, 2400]
+    assert placed([2000, 2500, 2400], prompt_marks(2000, 2900, 2920), 2700) == [2000, 2500, 2900]
+    // Four marks for three places. The one that saves the least goes.
+    assert placed([0, 0, 0], prompt_marks(100, 180, 1180), 0) == [100, 924, 1180]
+    // A copy behind the point where a request goes on cannot be made again.
+    assert placed([0, 0, 0], prompt_marks(100, 300, 400), 310) == [400, 0, 0]
+    assert plan_copies([], prompt_marks(100, 300, 400), 0).is_empty()
+    assert plan_copies([0, 0, 0], [], 0).is_empty()
+    assert plan_copies([0, 0, 0], prompt_marks(0, 0, 40), 40).is_empty()
+}
+
+test "a step is cut where copies are wanted" {
+    let saves: Vec<Save> = [Save { at: 70, place: 2 }, Save { at: 128, place: 0 }, Save { at: 300, place: 1 }]
+    let cut = parts_of(saves, 64, 64)
+    assert cut.len() == 2
+    assert cut[0].first == 0 && cut[0].count == 6 && cut[0].place == .Some(2)
+    assert cut[1].first == 6 && cut[1].count == 58 && cut[1].place == .Some(0)
+    let open = parts_of(saves, 290, 40)
+    assert open.len() == 2 && open[0].count == 10 && open[0].place == .Some(1)
+    assert open[1].first == 10 && open[1].count == 30 && open[1].place.is_none()
+    let whole = parts_of(saves, 128, 64)
+    assert whole.len() == 1 && whole[0].count == 64 && whole[0].place.is_none()
+}
+
+test "a prompt never leaves a single token for its last stretch" {
+    let sizes: Vec<u64> = [64, 256, 1024, 4096]
+    for most in sizes {
+        for count in 2..2*most+3 {
+            let left = count
+            let last: u64 = 0
+            while left > 0 {
+                last = stretch(left, most)
+                assert last > 0 && last <= most
+                left -= last
+            }
+            assert last > 1
+        }
+    }
+    assert stretch(1, 256) == 1
+}
+
+// One token per byte and the three control tokens of a chat.
+priv fn byte_tokenizer() -> Tokenizer fails { Problem } {
+    let pieces: Vec<Vec<u8>> = []
+    let single: Vec<u64> = []
+    for i in 0..256 {
+        pieces.push([i.to_u8()])
+        single.push(i)
+    }
+    for name in ["<|endoftext|>", "<|im_start|>", "<|im_end|>"] { pieces.push(std.bytes.of_str(name)) }
+    Tokenizer {
+        normalize_input: false, trim_chat: false
+        pieces: move pieces, single: move single, merges: Map.new(), scanner: splitter()?
+        special: [256, 257, 258], end_text: 256, start_msg: 257, end_msg: 258
+    }
+}
+
+priv fn talk_config(kind: u64) -> Config {
+    let c = fixture_config(kind)
+    c.vocab = 259
+    c.limit = 640
+    c
+}
+
+// Zero scores for everything but ASCII keep the replies readable.
+priv fn talk_fixture(c: Config) -> Fixture fails { Problem } {
+    let f = fixture(c)
+    let head = tensor(f.index, "lm_head.weight", c.vocab, c.width)?
+    let from = head.offset+128*c.width*4
+    let data = std.bytes.Bytes.new()
+    let old = f.data.view_of()
+    for i in 0..old.len() { data.push_byte(if i >= from && i < head.end { 0 } else { old[i] }) }
+    Fixture { data: move data, index: move f.index }
+}
+
+priv fn talk(messages: [(str, str)], extra: str = "", limit: str = "\"max_tokens\":8,") -> str {
+    let list = ""
+    for m in messages {
+        if !list.is_empty() { list.push(",") }
+        list.push("{\"role\":\"${m.0}\",\"content\":${std.json.encode(m.1)}}")
+    }
+    "{$limit\"messages\":[$list]$extra}"
+}
+
+priv fn ask(engine: Engine, t: Tokenizer, mut s: Session, body: str, parts: u64 = 1000) -> Completion
+    needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+    let request = api_prompt(body, t, Options { capacity: s.capacity }, engine.model.config.qk_norm)?
+    let sent: u64 = 0
+    api_reply(engine, t, request, mut s, 0, { _ =>
+        sent += 1
+        if sent > parts { fail Problem { message: "the client is gone" } }
+    })?
+}
+
+priv const RULES: str = "Answer in one short sentence, in the language of the question. Never add a list."
+priv const FIRST: str = "Which town has the oldest working lighthouse on the coast, and who takes care of it"
+priv const SECOND: str = "And how long does the walk from the harbor to the lighthouse take on a windy day???"
+
+// Put values that are not numbers wherever a request that goes on after from
+// tokens must not look.
+priv fn spoil(mut s: Session, c: Config, from: u64) needs { Metal, std.Unsafe } fails { Problem } {
+    let full = if c.hybrid is .Some(h) { c.layers/h.interval } else { c.layers }
+    let row = c.kv_heads*c.head_dim
+    let free: Vec<u64> = []
+    for i in 0..s.copies.len() { if s.copies[i] == 0 || s.copies[i] > from { free.push(i) } }
+    let .Some(g) = s.gpu else {
+        for i in 0..full {
+            for j in (i*s.capacity+from)*row..(i+1)*s.capacity*row {
+                s.keys[j] = std.f32.NAN
+                s.values[j] = std.f32.NAN
+            }
+        }
+        if from < s.pos { spoil_state(mut s.recurrent) }
+        for i in free { spoil_state(mut s.saved[i]) }
+        return
+    }
+    // The small models keep two half floats in each word.
+    let stale: Vec<u32> = Vec.filled((s.capacity-from)*row/2, 0x7E007E00)
+    for i in 0..full {
+        for b in [g.keys, g.values] { gpu_write_words(b, (i*s.capacity+from)*row*2, stale)? }
+    }
+    let .Some(b) = g.hybrid else { return }
+    let ring: Vec<u32> = Vec.filled(b.ring_len, 0x7FC00000)
+    let memory: Vec<u32> = Vec.filled(b.memory_len, 0x7FC00000)
+    gpu_write_words(gpu_memory(b, 1-s.lead.side), 0, memory)?
+    if from < s.pos {
+        gpu_write_words(b.ring, 0, ring)?
+        gpu_write_words(gpu_memory(b, s.lead.side), 0, memory)?
+    }
+    for i in free {
+        gpu_write_words(b.saved[i].ring, 0, ring)?
+        gpu_write_words(b.saved[i].memory, 0, memory)?
+    }
+}
+
+priv fn spoil_state(mut r: Recurrent) {
+    for i in 0..r.conv.len() { r.conv[i] = std.f32.NAN }
+    for i in 0..r.memory.len() { r.memory[i] = std.f32.NAN }
+}
+
+// Read a request from its start and check each token of the reply. No more
+// tokens may have better scores than those it was drawn from.
+priv fn check_reply(engine: Engine, request: ApiPrompt, reply: Completion, mut fresh: Session, gap: f32) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+    assert reply.cached_tokens+reply.input_ids.len() == request.prompt.ids.len()
+    let most = if is_greedy(request.options) { 1 } else { request.options.top_k }
+    forget(mut fresh)
+    forward(engine, mut fresh, request.prompt.ids)?
+    for i in 0..reply.output_ids.len() {
+        if i > 0 { forward(engine, mut fresh, reply.output_ids.view_of()[i-1..i])? }
+        let better: u64 = 0
+        for x in fresh.logits { if x > fresh.logits[reply.output_ids[i]]+2.0*gap { better += 1 } }
+        assert better < most
+    }
+}
+
+// A session that keeps what it has read answers requests. Another one reads
+// everything again.
+priv fn compare_talk(engine: Engine, mut s: Session, mut fresh: Session, kind: u64, gap: f32) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+    let t = byte_tokenizer()?
+    let first = talk([("system", RULES), ("user", FIRST)])
+    let reply = ask(engine, t, mut s, first)?
+    assert reply.cached_tokens == 0 && reply.output_ids.len() == 8 && reply.finish_reason == "length"
+    let text = reply.text
+    // Ends of the system message, of the user message and of the prompt.
+    let system: u64 = RULES.len()+10
+    let user: u64 = system+FIRST.len()+8
+    let prompt: u64 = user+11+if kind == 0 { 0 } else { 19 }
+    assert reply.input_ids.len() == prompt && s.pos == prompt+7
+    // The template of the last two kinds drops the empty reasoning block, so
+    // their history parts from the live tokens at the start of the reply.
+    let last = user+11+text.len()+2
+    let other = "But${SECOND[3..SECOND.len()]}"
+    let history: Vec<(str, str)> = [("system", RULES), ("user", FIRST), ("assistant", move text)]
+    let next = history.clone()
+    next.push(("user", SECOND))
+    let edited = history.clone()
+    edited.push(("user", move other))
+    let sampled = ",\"temperature\":0.8,\"seed\":7"
+    // Each request with the tokens it finds: without and with recurrent layers.
+    let steps: Vec<(str, u64, u64)> = [
+        (move first, prompt-2, user)
+        (talk(next), if kind == 0 { prompt+7 } else { user+11 }, user)
+        (talk(edited), last+6, last)
+        (talk(edited, sampled), last+SECOND.len()+8+if kind == 0 { 9 } else { 28 }, last+SECOND.len()+8)
+        (talk([("system", RULES), ("user", SECOND)]), system+6, system)
+        (talk([("system", "No."), ("user", SECOND)]), 8, 0)
+    ]
+    for step in steps {
+        let known = if kind == 2 { step.2 } else { step.1 }
+        spoil(mut s, engine.model.config, known)?
+        let live = ask(engine, t, mut s, step.0)?
+        assert live.cached_tokens == known
+        let request = api_prompt(step.0, t, Options { capacity: s.capacity }, engine.model.config.qk_norm)?
+        check_reply(engine, request, live, mut fresh, gap)?
+        fetch_scores(mut s)
+        assert max_difference(s.logits, fresh.logits) < gap
+    }
+}
+
+test "a session that remembers answers like one that reads everything again" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        for kind in 0..3 {
+            let c = talk_config(kind)
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 512)?
+            let fresh = session(c, 512)?
+            compare_talk(engine, mut s, mut fresh, kind, 0.0001)?
+        }
+    }
+}
+
+test "Metal goes back to a position or a copy and reads nothing behind it" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let _ = owned_gpu(found, "find a GPU")?
+        for kind in 0..3 {
+            let c = talk_config(kind)
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let fresh = session(c, 512)?
+            for tiles in [true, false] {
+                let s = session(c, 512, true)?
+                s.gpu = .Some(gpu_session(src.clone(), c, 512, COPIES, false, tiles)?)
+                compare_talk(engine, mut s, mut fresh, kind, UNITS_GAP)?
+            }
+        }
+    }
+}
+
+test "a client that leaves, a full context and a failure leave a state that can be trusted" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let t = byte_tokenizer()?
+        for kind in [0u64, 2u64] {
+            let c = talk_config(kind)
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let broken = Engine { model: model_from_source(src, c)? }
+            broken.model.classifier = []
+            let s = session(c, 256)?
+            let first: Vec<(str, str)> = [("system", RULES), ("user", FIRST)]
+            let user: u64 = RULES.len()+FIRST.len()+18
+            let whole = ask(engine, t, mut s, talk(first))?
+            let pos = s.pos
+            let copies = s.copies.clone()
+
+            // A request that does not fit changes nothing.
+            let long = first.clone()
+            long.push(("assistant", "$RULES$RULES"))
+            long.push(("user", SECOND))
+            let refused: Option<Completion> = try ask(engine, t, mut s, talk(long))
+            assert refused.is_none() && s.pos == pos && s.copies == copies
+
+            // The client reads three parts and leaves at the fourth. The state
+            // holds what it saw.
+            let left: Option<Completion> = try ask(engine, t, mut s, talk(first, ",\"stream\":true"), 3)
+            assert left.is_none() && s.pos == whole.input_ids.len()+3
+            let next = first.clone()
+            next.push(("assistant", whole.text[0..3].clone()))
+            next.push(("user", "Why?"))
+            let known = ask(engine, t, mut s, talk(next))?
+            assert known.cached_tokens == if kind == 0 { whole.input_ids.len()+3 } else { user }
+
+            // The reply ends where the context does.
+            let room = 256-5-known.cached_tokens-known.input_ids.len()
+            next[3].1 = "Why?${SECOND[0..room]}"
+            let full = ask(engine, t, mut s, talk(next))?
+            assert full.finish_reason == "context" && full.output_ids.len() == 5 && s.pos == 255
+            assert ask(engine, t, mut s, talk(first))?.output_ids == whole.output_ids
+
+            // After a failure in the middle of the model nothing is trusted.
+            let failed: Option<Completion> = try ask(broken, t, mut s, talk(next))
+            assert failed.is_none() && s.pos == 0
+            for at in s.copies { assert at == 0 }
+            let again = ask(engine, t, mut s, talk(first))?
+            assert again.cached_tokens == 0 && again.output_ids == whole.output_ids
+            assert ask(engine, t, mut s, talk(first))?.cached_tokens > 0
+            assert ask(engine, t, mut s, talk(first, ",\"cache_prompt\":false"))?.cached_tokens == 0
+
+            // Nor after a reply that is not made of numbers.
+            spoil(mut s, c, 0)?
+            let wrong: Option<Completion> = try ask(engine, t, mut s, talk(first))
+            assert wrong.is_none() && s.pos == 0
+            assert ask(engine, t, mut s, talk(first))?.output_ids == whole.output_ids
+        }
+    }
+}
+
+test "the command line and the server write a conversation the same way" {
+    provide { TextSystem } {
+        for kind in 0..3 {
+            let t = byte_tokenizer()?
+            t.qwen4 = kind == 2
+            let qwen3 = kind > 0
+            let opts = Options { chat: true, capacity: 512, system: .Some(RULES) }
+            let first = user_prompt(t, opts, [], FIRST, qwen3)?
+            let alone = api_prompt(talk([("system", RULES), ("user", FIRST)]), t, opts, qwen3)?
+            assert first.ids == alone.prompt.ids
+            let finished = first.ids.slice(0, first.reply)
+            message(t, mut finished, "assistant", "Yes.")?
+            let second = user_prompt(t, opts, finished, SECOND, qwen3)?
+            let whole = api_prompt(talk([("system", RULES), ("user", FIRST), ("assistant", "Yes."), ("user", SECOND)]), t, opts, qwen3)?
+            assert second.ids == whole.prompt.ids
+            assert second.marks[1..3] == whole.prompt.marks[1..3]
+            // What the model has read after its reply: the prompt and the reply
+            // itself. Only the template of Qwen3 and Qwen3.5 changes the past.
+            let live = first.ids.clone()
+            add_text(t, mut live, "Yes.")?
+            let kept = shared_prefix(live, second.ids)
+            assert kept == if kind == 1 { first.reply+11 } else { live.len() }
+        }
+    }
+}
+
+test "the usage tells how many prompt tokens were known" {
+    let reply = Completion {
+        text: "ab", input_ids: [7, 8, 9], output_ids: [1, 2], stop_id: .Some(3), finish_reason: "stop"
+        cached_tokens: 40, load_ms: 0.0, ttft_ms: 0.0, decode_tps: 0.0
+    }
+    assert api_usage(reply) == r#"{"prompt_tokens":43,"completion_tokens":3,"total_tokens":46,"prompt_tokens_details":{"cached_tokens":40}}"#
+}

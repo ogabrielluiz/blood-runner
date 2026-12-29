@@ -1,0 +1,65 @@
+namespace brunner
+
+priv shareable extern service Disk {
+    priv fn map(near: Option<std.ffi.MutPtr<u8>>, bytes: u64, access: i32, flags: i32, file: i32, offset: i64) -> std.ffi.MutPtr<u8> = "mmap";
+    priv fn unmap(start: std.ffi.MutPtr<u8>, bytes: u64) -> i32 = "munmap";
+    priv fn read(file: i32, dst: std.ffi.MutPtr<u8>, bytes: u64, at: i64) -> i64 = "pread";
+    priv fn advise(file: i32, command: i32, ...mut range: FileRange) -> i32 = "fcntl";
+}
+
+@repr(C) @derive(Copy)
+priv struct FileRange {
+    priv at: i64
+    priv bytes: i32
+}
+
+// Weights that stay in their file. The GPU reads most of them in place, and
+// the rest are copied when needed. The pages are shared with every process
+// that has the file open. A private mapping could take as much memory as the
+// file itself: macOS copies a page when a GPU command first uses it, and copies
+// the whole file up front if another process has it pinned for the GPU.
+@derive(Copy)
+priv struct ModelFile {
+    priv start: std.ffi.MutPtr<u8>
+    priv size: u64
+}
+
+priv fn share_file(file: i32, size: u64) -> ModelFile needs { Disk } fails { Problem } {
+    // Read access, shared pages.
+    let start = Disk.map(.None, size, 1, 1, file, 0)
+    if start.raw() == 18446744073709551615 { fail Problem { message: "cannot map the model weights" } }
+    ModelFile { start, size }
+}
+
+// A range of a file and the memory that it goes to.
+@derive(Copy)
+priv struct Piece {
+    priv at: u64
+    priv bytes: u64
+    priv to: std.ffi.MutPtr<u8>
+}
+
+// Several reads at once take far less time than one after another, whether the
+// data comes from the disk or from memory. The threads hide behind a service
+// because a function that needs Tasks must not get a callback that can fail,
+// and generation does.
+priv service Reader {
+    priv fn copy(file: i32, pieces: [Piece]) fails { Problem }
+    // Say that a range will be needed soon. The disk starts to read it, and
+    // the caller does not wait.
+    priv fn expect(file: i32, at: u64, bytes: u64)
+}
+
+priv layer ParallelReader: Reader needs { Disk, std.tasks.Tasks } {
+    fn copy(file: i32, pieces: [Piece]) fails { Problem } {
+        let lost = std.sync.Atomic.new(0u64)
+        std.tasks.par_for(pieces, |p| {
+            if Disk.read(file, p.to, p.bytes, p.at.to_i64()) != p.bytes.to_i64() { let _ = lost.fetch_add(1, .Relaxed) }
+        })
+        if lost.load(.Relaxed) > 0 { fail Problem { message: "cannot read the model weights" } }
+    }
+    fn expect(file: i32, at: u64, bytes: u64) {
+        // F_RDADVISE
+        let _ = Disk.advise(file, 44, mut FileRange { at: at.to_i64(), bytes: bytes.to_i32() })
+    }
+}

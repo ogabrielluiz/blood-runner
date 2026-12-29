@@ -1,0 +1,326 @@
+namespace brunner
+
+// Strings: the rules that a schema can have for them, and how a reply spells
+// them out byte by byte.
+
+// A scanner cuts a text into pieces. The one for a pattern takes a string that
+// matches as one piece, if the string stands between this mark and a zero.
+priv const MARK: str = "\u{1}"
+
+// Compiling a pattern can take some milliseconds.
+priv const MOST_PATTERNS: u64 = 100
+
+// What a pattern says about a string: its scanner, by its place in the list
+// that all strings of the schema share, and how many characters there can be.
+@derive(Copy)
+priv struct TextRule {
+    priv scanner: u64
+    priv least: u64
+    priv most: u64
+}
+
+priv fn read_text(at: std.json.Cursor, path: str, mut b: SchemaBuilder) -> Shape fails { Problem, std.json.Bad } {
+    let least = at.u64_or("minLength", 0)?
+    let most = at.u64_or("maxLength", std.u64.MAX)?
+    let patterns: Vec<u64> = []
+    for source in [at.opt_str("pattern")? ?? "", format_pattern(at.opt_str("format")? ?? "")] {
+        if source.is_empty() { continue }
+        let rule = read_pattern(source, path, mut b)?
+        least = std.num.max(least, rule.least)
+        most = std.num.min(most, rule.most)
+        if !patterns.contains(rule.scanner) { patterns.push(rule.scanner) }
+    }
+    .Text { least, most, patterns: move patterns }
+}
+
+// Many fields can share a pattern, so each is compiled only once.
+priv fn read_pattern(source: str, path: str, mut b: SchemaBuilder) -> TextRule fails { Problem } {
+    if b.rules.lookup(source) is .Some(known) { return known }
+    let rule = TextRule { scanner: b.patterns.len(), least: 0, most: std.u64.MAX }
+    if rule.scanner == MOST_PATTERNS { fail Problem { message: "the schema has more than $MOST_PATTERNS different patterns" } }
+    let plain = source.clone()
+    // The scanner would need a state for each character that it counts.
+    if counted_class(source) is .Some(counted) {
+        plain = "^${counted.0}*$$"
+        rule.least = counted.1
+        rule.most = counted.2
+    }
+    b.patterns.push(text_pattern(plain, path)?)
+    b.rules.insert(source.clone(), rule)
+    rule
+}
+
+// If a pattern only says that a text has so many characters of one class, the
+// class and the numbers.
+priv fn counted_class(source: str) -> Option<(str, u64, u64)> {
+    let rule = regex.pike_unicode(r#"^\^(\[(?:[^\]\\]|\\.)+\]|\\[dDwWsS]|\.)\{([0-9]{1,9})(?:(,)([0-9]{0,9}))?\}\$$"#) catch { regex.Refused { .. } => { return .None } }
+    let work = rule.work()
+    let .Some(found) = regex.captures(rule, mut work, source) else { return .None }
+    let .Some(class) = found.text(source, 1) else { return .None }
+    let .Some(low) = found.text(source, 2) else { return .None }
+    let high = if found.get(3).is_none() { low.clone() } else { found.text(source, 4) ?? "" }
+    let least = std.num.parse_u64(low) ?? 0
+    .Some((class.clone(), least, if high.is_empty() { std.u64.MAX } else { std.num.parse_u64(high) ?? 0 }))
+}
+
+// By the standard, a format only describes a string. These are the ones that
+// OpenAI enforces too, and that the readers of many clients insist on.
+priv fn format_pattern(format: str) -> str {
+    // Only days that exist.
+    let day = "(?:0[1-9]|[12][0-9]"
+    let days = "(?:0[13578]|1[02])-$day|3[01])|(?:0[469]|11)-$day|30)|02-(?:0[1-9]|1[0-9]|2[0-8])"
+    let leap = "(?:[0-9]{2}(?:0[48]|[2468][048]|[13579][26])|(?:[02468][048]|[13579][26])00)"
+    let date = "(?:[0-9]{4}-(?:$days)|$leap-02-29)"
+    let time = "(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+    let host = "[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)"
+    let hex = "[0-9A-Fa-f]{1,4}"
+    let byte = "(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+    let four = "(?:$byte\\.){3}$byte"
+    let n = "[0-9]{1,9}"
+    let hours = "${n}H(?:${n}M(?:${n}S)?)?|${n}M(?:${n}S)?|${n}S"
+    let years = "${n}Y(?:${n}M(?:${n}D)?)?|${n}M(?:${n}D)?|${n}D"
+    match format {
+        "date" => "^$date$$"
+        "time" => "^$time$$"
+        "date-time" => "^${date}T$time$$"
+        "duration" => "^P(?:${n}W|T(?:$hours)|(?:$years)(?:T(?:$hours))?)$$"
+        "uuid" => "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$$"
+        "hostname" => "^$host*$$"
+        "email" => "^[A-Za-z0-9!#$$%&'*+/=?^_`{|}~-]+(?:\\.[A-Za-z0-9!#$$%&'*+/=?^_`{|}~-]+)*@$host+$$"
+        "ipv4" => "^$four$$"
+        // Eight groups, where a row of zeros can be left out. After one at the
+        // start, an older address can stand for the last two groups.
+        "ipv6" => {
+            let forms = "(?:$hex:){7}$hex|(?:$hex:){1,7}:|:(?::$hex){1,7}|::|:(?::$hex){0,5}:$four"
+            for i in 1..7 { forms.push("|(?:$hex:){1,$i}(?::$hex){1,${7-i}}") }
+            "^(?:$forms)$$"
+        }
+        _ => ""
+    }
+}
+
+// The choices at the top of a pattern can each have their own anchors. Without
+// one, a match can start or end anywhere in the string. The last choice here,
+// which takes any character, is there because the scanner wants a piece for
+// every text. It also wants to read none twice, so no class has the mark.
+priv fn text_pattern(source: str, path: str) -> regex.Scanner fails { Problem } {
+    let others = "[^$MARK\\x00]*"
+    let text = "$MARK(?:"
+    for choice in pattern_choices(source) {
+        let bars: u64 = 0
+        while choice.len() > bars+1 && choice.byte(choice.len()-2-bars) == '\\' { bars += 1 }
+        let from: u64 = if choice.starts_with("^") { 1 } else { 0 }
+        let to = choice.len()-if choice.len() > from && choice.ends_with("$$") && bars%2 == 0 { 1 } else { 0 }
+        if !text.ends_with("(?:") { text.push("|") }
+        if from == 0 { text.push(others) }
+        text.push("(?:${plain_pattern(choice[from..to], path)?})")
+        if to == choice.len() { text.push(others) }
+    }
+    text.push(")\\x00|[\\s\\S]")
+    regex.scanner(regex.pattern_unicode(text) catch {
+        regex.Refused { why, .. } => { fail Problem { message: "the pattern at $path is not supported: $why" } }
+    })
+}
+
+// Whether a text fits some patterns. One that is not whole yet fits if it can
+// be the start of a text that does.
+priv fn patterns_fit(all: Vec<regex.Scanner>, patterns: Vec<u64>, text: str, whole: bool) -> bool {
+    let marked = "$MARK$text${if whole { "\u{0}" } else { "" }}"
+    for p in patterns {
+        let fits = if whole { regex.end(all[p], marked, 0) == marked.len() } else { regex.end_open(all[p], marked, 0) is .Pending }
+        if !fits { return false }
+    }
+    true
+}
+
+priv fn pattern_choices(source: str) -> Vec<str> {
+    let choices: Vec<str> = []
+    let inside = false
+    let depth: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        let c = source.byte(i)
+        if c == '\\' { i += 1 }
+        else if inside { inside = c != ']' }
+        else if c == '[' { inside = true }
+        else if c == '(' { depth += 1 }
+        else if c == ')' && depth > 0 { depth -= 1 }
+        else if c == '|' && depth == 0 {
+            choices.push(source[start..i].clone())
+            start = i+1
+        }
+        i += 1
+    }
+    choices.push(source[start..source.len()].clone())
+    move choices
+}
+
+// What the short classes hold in JavaScript, whose rules schemas follow. None
+// has the mark or the zero, which no string under a pattern can have.
+priv fn class_set(letter: u8) -> str {
+    match letter {
+        'd' => "0-9"
+        'D' => "\u{2}-/:-\u{10ffff}"
+        'w' => "0-9A-Z_a-z"
+        'W' => "\u{2}-/:-@\\[-\\^`\\{-\u{10ffff}"
+        's' => "\t-\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}"
+        'S' => "\u{2}-\u{8}\u{e}-\u{1f}!-\u{9f}\u{a1}-\u{167f}\u{1681}-\u{1fff}\u{200b}-\u{2027}\u{202a}-\u{202e}\u{2030}-\u{205e}\u{2060}-\u{2fff}\u{3001}-\u{fefe}\u{ff00}-\u{10ffff}"
+        _ => ""
+    }
+}
+
+// How many bytes a character of a pattern takes, with its escape.
+priv fn pattern_step(bytes: [u8], at: u64, path: str) -> u64 fails { Problem } {
+    let size: u64 = 1
+    if bytes[at] == '\\' && at+1 < bytes.len() {
+        size = match bytes[at+1] {
+            // The scanner knows these two, but JavaScript does not.
+            'a' | 'z' => { fail Problem { message: "the pattern at $path is not supported: an unknown escape" } }
+            'x' => 4
+            'u' => if at+2 < bytes.len() && bytes[at+2] == '{' { std.bytes.find_byte(bytes, at, bytes.len(), '}')+1-at } else { 6 }
+            _ => 2
+        }
+    }
+    let end = std.num.min(at+size, bytes.len())
+    // The other bytes of a character beyond ASCII.
+    while end < bytes.len() && bytes[end] >= 0x80 && bytes[end] < 0xc0 { end += 1 }
+    end-at
+}
+
+// A pattern in the scanner's own words: the short classes are written out, no
+// class holds the mark or the zero, and where the string has to end there is a
+// look ahead for the zero.
+priv fn plain_pattern(source: str, path: str) -> str fails { Problem } {
+    let bytes = std.bytes.of_str(source)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '[' { i = plain_class(bytes, i+1, path, mut out)?; continue }
+        let end = i+pattern_step(bytes, i, path)?
+        let set = short_class(bytes[i..end])
+        if !set.is_empty() { out.push_str("[$set]") }
+        else if bytes[i] == '.' { out.push_str("[^$MARK\\x00\\n\\r\u{2028}\u{2029}]") }
+        // Nothing but the zero comes after the end of the string.
+        else if bytes[i] == '$' { out.push_str("(?![^\\x00])") }
+        else { out.push_bytes(bytes[i..end]) }
+        i = end
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// Write a class up to its last bracket, and tell where that is. A dash makes a
+// range of the characters around it, but not at the start or the end of a class
+// or next to a short class.
+priv fn plain_class(bytes: [u8], start: u64, path: str, mut out: std.bytes.Bytes) -> u64 fails { Problem } {
+    let i = start
+    out.push_byte('[')
+    if i < bytes.len() && bytes[i] == '^' { out.push_str("^$MARK\\x00"); i += 1 }
+    else if i < bytes.len() && bytes[i] == ']' { fail Problem { message: "the pattern at $path has an empty class" } }
+    while i < bytes.len() && bytes[i] != ']' {
+        let end = i+pattern_step(bytes, i, path)?
+        push_member(mut out, bytes[i..end])
+        if end+1 < bytes.len() && bytes[end] == '-' && bytes[end+1] != ']' {
+            let to = end+1+pattern_step(bytes, end+1, path)?
+            if !short_class(bytes[i..end]).is_empty() || !short_class(bytes[end+1..to]).is_empty() { out.push_byte('\\') }
+            out.push_byte('-')
+            push_member(mut out, bytes[end+1..to])
+            end = to
+        }
+        i = end
+    }
+    i
+}
+
+// In a class, the scanner knows more signs than JavaScript.
+priv fn push_member(mut out: std.bytes.Bytes, member: [u8]) {
+    let set = short_class(member)
+    if !set.is_empty() { out.push_str(set); return }
+    if std.bytes.find_byte("-[&~|", 0, 5, member[0]) < 5 { out.push_byte('\\') }
+    out.push_bytes(member)
+}
+
+// What a character of a pattern with its escape holds, if it is a short class.
+priv fn short_class(raw: [u8]) -> str { if raw.len() == 2 && raw[0] == '\\' { class_set(raw[1]) } else { "" } }
+
+// How far a character of a string has come.
+@derive(Copy, Eq)
+priv enum Letter {
+    Whole
+    Escape
+    // Digits of \uXXXX. Characters beyond 16 bits take two of these.
+    Hex { left: u64, value: u64, second: bool }
+    SecondEscape
+    SecondMark
+    // The other bytes of a UTF-8 character. The next one is in a range.
+    Bytes { left: u64, from: u8, to: u8 }
+}
+
+@derive(Copy, Eq)
+priv struct Letters {
+    // Where the string started, with its quote, and its complete characters.
+    priv start: u64
+    priv count: u64 = 0
+    priv letter: Letter = .Whole
+}
+
+// Read a byte of a string other than its last quote.
+priv fn read_letter(mut l: Letters, b: u8) -> bool {
+    match l.letter {
+        .Whole => {
+            if b < ' ' { return false }
+            if b == '\\' { l.letter = .Escape; return true }
+            if b < 0x80 { l.count += 1; return true }
+            // Some first bytes rule out a part of what can follow: longer
+            // spellings of a short character, surrogates and numbers beyond
+            // Unicode.
+            l.letter = match b {
+                0xe0 => Letter.Bytes { left: 2, from: 0xa0, to: 0xbf }
+                0xed => Letter.Bytes { left: 2, from: 0x80, to: 0x9f }
+                0xf0 => Letter.Bytes { left: 3, from: 0x90, to: 0xbf }
+                0xf4 => Letter.Bytes { left: 3, from: 0x80, to: 0x8f }
+                _ => {
+                    if b < 0xc2 || b > 0xf4 { return false }
+                    Letter.Bytes { left: if b < 0xe0 { 1 } else if b < 0xf0 { 2 } else { 3 }, from: 0x80, to: 0xbf }
+                }
+            }
+        }
+        .Bytes { left, from, to } => {
+            if b < from || b > to { return false }
+            if left > 1 { l.letter = .Bytes { left: left-1, from: 0x80, to: 0xbf } } else { end_letter(mut l) }
+        }
+        .Escape => {
+            if b == 'u' { l.letter = .Hex { left: 4, value: 0, second: false }; return true }
+            if std.bytes.find_byte("\"\\/bfnrt", 0, 8, b) == 8 { return false }
+            end_letter(mut l)
+        }
+        .Hex { left, value, second } => {
+            let digit = if b >= '0' && b <= '9' { b-'0' } else if b >= 'a' && b <= 'f' { b-'a'+10 } else if b >= 'A' && b <= 'F' { b-'A'+10 } else { return false }
+            let v = 16*value+digit.to_u64()
+            // The two halves of a character are D800 to DBFF and DC00 to DFFF.
+            if second && left == 4 && v != 0xd { return false }
+            if left == 3 && second != (v >= 0xdc && v <= 0xdf) { return false }
+            if left > 1 { l.letter = .Hex { left: left-1, value: v, second } }
+            else if v >= 0xd800 && v <= 0xdbff { l.letter = .SecondEscape }
+            else { end_letter(mut l) }
+        }
+        .SecondEscape => {
+            if b != '\\' { return false }
+            l.letter = .SecondMark
+        }
+        .SecondMark => {
+            if b != 'u' { return false }
+            l.letter = .Hex { left: 4, value: 0, second: true }
+        }
+    }
+    true
+}
+
+priv fn end_letter(mut l: Letters) {
+    l.count += 1
+    l.letter = .Whole
+}
+
+// The text that a string in JSON stands for. All its characters have been read
+// before, so this cannot fail.
+priv fn said_text(raw: [u8]) -> str { std.json.key_str(raw) ?? "" }

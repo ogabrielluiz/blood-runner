@@ -1,0 +1,239 @@
+namespace brunner
+
+priv struct LineReader {
+    priv chunk: std.bytes.Bytes
+    priv offset: u64 = 0
+}
+
+priv fn next_line(mut reader: LineReader, mut state: Session) -> Option<str> needs { std.sys.Stdio, Idle, Metal } fails { std.sys.IoError, std.Malformed, Problem } {
+    let line = std.bytes.Bytes.new()
+    while true {
+        if reader.offset == reader.chunk.len() {
+            reader.chunk.clear()
+            reader.offset = 0
+            await_input(0, mut state)
+            if std.sys.Stdio.read_in(mut reader.chunk)? == 0 {
+                if line.is_empty() { return .None }
+                break
+            }
+        }
+        let chunk = reader.chunk.view_of()
+        let end = std.bytes.find_byte(chunk, reader.offset, chunk.len(), '\n')
+        if line.len() + end - reader.offset > 1048576 { fail Problem { message: "line exceeds 1 MiB" } }
+        line.push_bytes(chunk[reader.offset..end])
+        reader.offset = end
+        if end < chunk.len() { reader.offset += 1; break }
+    }
+    let bytes = line.view_of()
+    let n = bytes.len()
+    let end = if n > 0 && bytes[n-1] == '\r' { n-1 } else { n }
+    .Some(std.text.from_utf8_slice(bytes[0..end])?)
+}
+
+priv fn interactive(engine: Engine, tok: Tokenizer, opts: Options, mut chat: Conversation, load_ms: f64) needs { std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError, Problem, std.Malformed, blas.Error } {
+    let reader = LineReader { chunk: std.bytes.Bytes.new() }
+    let tty = std.sys.Stdio.is_tty(0) && !opts.json
+    if tty { std.sys.Stdio.eprintln("Qwen ready. /reset clears the conversation. /exit quits.") }
+    while true {
+        if tty { std.sys.Stdio.write_err_bytes("you › ")? }
+        let .Some(line) = next_line(mut reader, mut chat.state)? else { break }
+        if line.trim().is_empty() { continue }
+        if opts.batch {
+            restart(mut chat, opts)
+            turn(engine, tok, opts, mut chat, line, load_ms)?
+            continue
+        }
+        if line == "/exit" || line == "/quit" { break }
+        if line == "/reset" {
+            restart(mut chat, opts)
+            if tty { std.sys.Stdio.eprintln("Conversation cleared.") }
+            continue
+        }
+        if tty { std.sys.Stdio.write_err_bytes("qwen › ")? }
+        try {
+            turn(engine, tok, opts, mut chat, line, load_ms)?
+        } catch {
+            Problem { message } => {
+                if !tty { fail Problem { message: message.clone() } }
+                // The conversation stays without this message. If the state is
+                // lost, the next turn reads everything again.
+                std.sys.Stdio.eprintln(message)
+            }
+            _ => ?
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Info {
+    priv architecture: str
+    priv parameters: u64
+    priv layers: u64
+    priv hidden_size: u64
+    priv heads: u64
+    priv kv_heads: u64
+    priv max_context: u64
+    priv vocab_size: u64
+    priv moe: Option<MoeInfo> = .None
+}
+
+priv fn inspect_model(dir: str, c: Config, json: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.json.Bad, std.sys.IoError, std.os.Errno } {
+    let moe: Option<MoeInfo> = .None
+    let count = if c.qwen4 {
+        let summary = q4_parameters(dir, c)?
+        moe = .Some(summary.1)
+        summary.0
+    } else { load_model(dir, c, true)?.parameters }
+    let architecture = if c.qwen4 { "qwen4exp" } else if c.hybrid.is_some() { "qwen3_5_text" } else if c.qk_norm { "qwen3" } else { "qwen2" }
+    if json {
+        let info = Info {
+            architecture: move architecture
+            parameters: count
+            layers: c.layers
+            hidden_size: c.width
+            heads: c.heads
+            kv_heads: c.kv_heads
+            max_context: c.limit
+            vocab_size: c.vocab
+            moe
+        }
+        std.sys.Stdio.write_out(std.json.encode(info))?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        std.sys.Stdio.write_out("$architecture • $count parameters • ${c.layers} layers\n")?
+        if moe is .Some(m) {
+            std.sys.Stdio.write_out("8 of 256 experts + 1 shared • ${m.lookup_parameters} lookup parameters • ${m.mtp_parameters} optional MTP parameters\n")?
+        }
+        std.sys.Stdio.write_out("${c.width} hidden • ${c.heads} heads • ${c.kv_heads} KV heads • ${c.limit} context • ${c.vocab} vocabulary\n")?
+    }
+}
+
+priv fn read_prompt_text() -> str needs { std.sys.Stdio } fails { Problem, std.Malformed } {
+    let data = std.sys.Stdio.read_all_bytes(1048576) catch {
+        std.sys.IoError { .. } => { fail Problem { message: "cannot read the prompt. It can have up to 1 MiB" } }
+    }
+    data.to_str()?
+}
+
+priv fn load_schema(path: str) -> Schema needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded(path, 1048576)?
+    let cursor = std.json.Cursor.new(data.view_of())
+    try {
+        let .Some(source) = cursor.next_doc()? else { fail Problem { message: "$path is empty" } }
+        if !cursor.at_end() { fail Problem { message: "$path has more than one schema" } }
+        read_schema(source)?
+    } catch {
+        std.json.Bad { at, expected, .. } => { fail Problem { message: "expected $expected near byte $at of $path" } }
+        _ => ?
+    }
+}
+
+priv fn run(opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, blas.Blas, std.Unsafe, Disk, Reader, Metal, Idle, TextSystem } fails { Problem, std.json.Bad, std.sys.IoError, std.os.Errno, std.Malformed, blas.Error } {
+    if opts.help { std.sys.Stdio.write_out(HELP)?; return }
+    if opts.list {
+        let models = installed_models()?
+        if opts.json {
+            std.sys.Stdio.write_out(std.json.encode(models))?
+            std.sys.Stdio.write_out("\n")?
+        } else {
+            for item in models { std.sys.Stdio.write_out("${item.name}\t${item.path}\n")? }
+            if models.is_empty() { std.sys.Stdio.write_out("No models found. Get a small one with tools/get-qwen3.sh or pass --model PATH.\n")? }
+        }
+        return
+    }
+    let dir = model_directory(opts.dir)?
+    let started = std.perf.now_ns()
+    let c = load_config(dir)?
+    if opts.resident.is_some() && !c.qwen4 { fail Problem { message: "--resident-layers is for Qwen4 only" } }
+    if !opts.draft && !c.qwen4 { fail Problem { message: "--no-draft is for Qwen4 only" } }
+    if opts.inspect { inspect_model(dir, c, opts.json)?; return }
+    let text = if opts.stdin { read_prompt_text()? } else { opts.prompt.clone() }
+    let tok = load_tokenizer(dir, c.vocab)?
+    if opts.tokenize is .Some(mode) {
+        let token_ids = if mode is .Chat { user_prompt(tok, opts, [], text, c.qk_norm)?.ids }
+            else { encode(tok, text, true)? }
+        std.sys.Stdio.write_out(std.json.encode(token_ids))?
+        std.sys.Stdio.write_out("\n")?
+        return
+    }
+    // Only a conversation can go back to a copy of the recurrent state.
+    let state = session(c, opts.capacity, opts.metal, if opts.chat || opts.port.is_some() { COPIES } else { 0 })?
+    if c.qwen4 {
+        let weights = std.sys.Fs.open_os(std.path.OsPath.from_str(dir), .Read)?
+        defer std.sys.Fs.close_quiet(move weights)
+        let table = std.sys.Fs.open_os(std.path.OsPath.from_str(q4_second(dir)?), .Read)?
+        defer std.sys.Fs.close_quiet(move table)
+        let first = gg_head(weights)?
+        let index = gg_weights(first.bytes, first.size, true)?
+        q4_verify(index, c)?
+        let ple = ple_table(first, gg_head(table)?, index.tensors.len())?
+        let parameters = index.elements
+        let files = Qwen4Files { weights: weights.borrow().raw_fd(), rows: table.borrow().raw_fd(), ple: move ple }
+        let shared = share_file(files.weights, first.size)?
+        defer {
+            let _ = Disk.unmap(shared.start, shared.size)
+        }
+        let src = Source { data: "", index: move index, inspect: false, file: .Some(shared) }
+        // This scope must drain the no-copy Metal buffers before unmapping.
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let gpu = gpu_session(move src, c, state.capacity, state.copies.len(), opts.draft)?
+        if gpu.qwen4 is .Some(q) {
+            state.experts = q4_hold(gpu, q, files.weights, opts.resident)?
+            if opts.stats {
+                std.sys.Stdio.eprintln("Qwen4 • ${state.experts.places} of ${256*c.layers} experts in memory")
+                std.sys.Stdio.eprintln("Metal • ${Metal.allocated(q.device)/1048576} MiB in use • ${Metal.working_set(q.device)/1048576} MiB recommended")
+            }
+        }
+        state.gpu = .Some(move gpu)
+        let model = Model { config: c.clone(), embedding: [], layers: [], norm: [], classifier: [], parameters }
+        let engine = Engine { model: move model, files: .Some(move files) }
+        execute(engine, move state, tok, opts, text, started)?
+        return
+    }
+    let pool: Option<GpuObject> = if opts.metal { .Some(Metal.pool()) } else { .None }
+    defer drain_gpu(pool)
+    let model = if opts.metal { load_gpu(dir, c, mut state)? } else { load_model(dir, c, false)? }
+    let engine = Engine { model: move model }
+    execute(engine, move state, tok, opts, text, started)?
+}
+
+priv fn execute(engine: Engine, move state: Session, tok: Tokenizer, opts: Options, text: str, started: u64)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem }
+    fails { Problem, std.sys.IoError, std.Malformed, blas.Error } {
+    let backend = if opts.metal { "Metal" } else { "CPU" }
+    let ms = (std.perf.now_ns()-started).to_f64() / 1000000.0
+    if opts.stats { std.sys.Stdio.eprintln("$backend • ${engine.model.parameters} parameters • ${ms.to_u64()} ms load • ${opts.capacity} context") }
+    if opts.port is .Some(port) { return serve(port, engine, tok, opts, mut state)? }
+    let chat = Conversation { state: move state, rng: std.rand.seeded(opts.seed) }
+    if opts.chat || opts.batch {
+        interactive(engine, tok, opts, mut chat, ms)?
+    } else {
+        turn(engine, tok, opts, mut chat, text, ms)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, TextSystem, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, blas.cblas.Sys, blas.cblas.Live } {
+        try {
+            let opts = parse_options(std.os.args())?
+            if opts.schema_file is .Some(path) && !opts.help { opts.schema = .Some(load_schema(path)?) }
+            run(opts)?
+            0
+        } catch {
+            Problem { message } => { std.sys.Stdio.eprintln("blood-runner: $message"); 1 }
+            std.sys.IoError { path, kind } => {
+                if kind is .BrokenPipe { return 0 }
+                std.sys.Stdio.eprintln("blood-runner: cannot read or write '$path'")
+                1
+            }
+            std.json.Bad { at, expected, .. } => {
+                std.sys.Stdio.eprintln("blood-runner: invalid model JSON at byte $at, expected $expected")
+                1
+            }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("blood-runner: expected UTF-8 input"); 1 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("blood-runner: mmap error $code"); 1 }
+            e => { std.sys.Stdio.eprintln("blood-runner: matrix operation failed ($e)"); 1 }
+        }
+    }
+}

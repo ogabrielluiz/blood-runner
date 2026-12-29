@@ -1,0 +1,188 @@
+namespace brunner
+
+// The CPU normally sees a kernel's writes once its command has ended, and a
+// kernel need not see what the CPU writes meanwhile. System scope lifts both
+// limits. Apple's compiler accepts it, but the language specification does
+// not mention it, so there is a version without it as well. That one cannot
+// wait, and its commands end where the CPU has to act.
+priv const ASK_AT_ONCE: str = """
+#pragma METAL internals : enable
+#define SHARED volatile coherent(system)
+#define FLUSH atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, static_cast<thread_scope>(3))
+#define CAN_WAIT true
+"""
+priv const ASK_AT_END: str = """
+#define SHARED
+#define FLUSH
+#define CAN_WAIT false
+"""
+
+// The program adds the places in the mail and PLACE, the bits of a flag that
+// name a place. All questions have a number and whether to wait in p[0] and
+// p[1]. The flags start with the layer's first expert.
+priv const ASK_SHADERS: str = """
+constexpr constant uint STOP = 0, PATIENCE = 4000000;
+
+// Each lane has a byte to say. A word also carries the question's number, so
+// the CPU knows an old one from a new one.
+inline void tell(uint byte, uint number, SHARED device uint *mail, uint lane) {
+    mail[QUESTIONS + number%SLOTS*32 + lane] = number << 8 | byte;
+    FLUSH;
+}
+
+// Wait until the CPU has set all flags that are wanted, eight for each lane,
+// and leave them in found. The GPU gives up after some seconds without a new
+// one. Its pass is lost then, so no other wait goes on either. Even what is
+// there may not be used: the CPU still makes room for the experts that came
+// too late.
+inline bool wait(uint wanted, bool patient, SHARED device const uint *flags, SHARED device uint *mail, uint lane, thread uint *found) {
+    uint before = 0, tries = 0;
+    while (true) {
+        const uint late = mail[LATE];
+        uint absent = 0;
+        for (uint i = 0; i < 8; ++i) {
+            if (!(wanted >> i & 1)) continue;
+            found[i] = flags[lane*8+i];
+            absent += found[i] == 0;
+        }
+        const uint2 state = uint2(simd_sum(absent), simd_max(late));
+        absent = state.x;
+        if (state.y) return false;
+        if (absent == 0) return true;
+        if (!CAN_WAIT || !patient || simd_max(mail[STOP])) return false;
+        tries = absent == before ? tries+1 : 0;
+        before = absent;
+        if (tries > PATIENCE) { mail[LATE] = 1; return false; }
+        FLUSH;
+    }
+}
+
+// Experts take turns in their places, even while a command runs. The GPU has a
+// cache that misses such a change: until its command ends, it can go on seeing
+// what it has read there before. So the CPU never replaces an expert that the
+// running command has used. To be safe, a flag also carries 18 bits of a mark
+// that the CPU has made of the first word of each matrix. If they do not fit
+// the words that the GPU sees there, the pass is lost.
+inline uint mark(Place at) {
+    return packed_words(at.gate).x ^ rotate(packed_words(at.up).x, 11u) ^ rotate(packed_words(at.down).x, 22u);
+}
+inline bool genuine(uint wanted, thread const uint *flags, device const Place *places, SHARED device uint *mail, uint lane) {
+    uint wrong = 0;
+    for (uint i = 0; i < 8; ++i) if (wanted >> i & 1) wrong |= (flags[i] ^ mark(places[flags[i] & PLACE])) & ~PLACE;
+    if (simd_max(wrong) == 0) return true;
+    if (lane == 0) mail[LATE] = WRONG;
+    return false;
+}
+
+// Choose the experts of T tokens, tell the CPU which ones the layer needs, and
+// wait until it holds all of them in memory. Leave the picks with the places
+// of their weights. Without the experts the pass is lost, and the picks point
+// to the first place, which is always safe to read. The first group does this.
+// Any others multiply both halves of the shared expert's gated input, which
+// hides the wait.
+template <uint T>
+kernel void ask_step(device const float *scores [[buffer(0)]], SHARED device const uint *held [[buffer(1)]],
+                     SHARED device uint *mail [[buffer(2)]], device const Place *places [[buffer(3)]],
+                     device Pick *picks [[buffer(4)]], constant uint *p [[buffer(5)]],
+                     device const float4 *x [[buffer(6)]], device const float4 *router [[buffer(7)]], device float *score [[buffer(8)]],
+                     Packed gate [[buffer(9)]], Packed up [[buffer(10)]], device float *out [[buffer(11)]], STEP) {
+    threadgroup Route routes[T][8];
+    threadgroup uint wanted[T][32];
+    if (tg > 0) {
+        uint row = (tg-1)*4+sg;
+        float a[T], b[T];
+        EACH(t) { a[t] = 0; b[t] = 0; }
+        for (uint i = lane; i < 64; i += 32) {
+            q8_add(gate+(row*64+i)*34, x+i*8, 512, a);
+            q8_add(up+(row*64+i)*34, x+i*8, 512, b);
+        }
+        EACH(t) {
+            float2 sum = simd_sum(float2(a[t], b[t]));
+            if (lane == 0) out[t*512+row] = sum.x*q4_sigmoid(sum.x)*sum.y;
+        }
+        return;
+    }
+    if (sg < T) {
+        float sum = 0;
+        for (uint i = lane; i < 512; i += 32) sum += dot(x[sg*512+i], router[i]);
+        sum = simd_sum(sum);
+        if (lane == 0) score[sg] = q4_sigmoid(sum);
+        wanted[sg][lane] = q4_top8(scores+sg*256, routes[sg], lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg > 0) return;
+    uint all = 0;
+    EACH(t) all |= wanted[t][lane];
+    tell(all, p[0], mail, lane);
+    uint flags[8];
+    const bool ready = wait(all, p[1], held, mail, lane, flags) && genuine(all, flags, places, mail, lane);
+    if (lane < 8*T) {
+        const Route route = routes[lane/8][lane%8];
+        const Place at = places[ready ? held[route.expert] & PLACE : 0];
+        picks[lane] = Pick { at.gate, at.up, at.down, route.weight, lane/8 };
+    }
+}
+SIZES(ask_step)
+
+// Leave the places of the wanted experts for the kernels that use them.
+inline void leave(uint wanted, thread const uint *flags, device const Place *places, device Place *found, uint lane) {
+    for (uint i = 0; i < 8; ++i) if (wanted >> i & 1) found[lane*8+i] = places[flags[i] & PLACE];
+}
+
+// Ask for the experts of many tokens, whose p[2] picks are in the routes, and
+// note which ones are missing. The GPU goes on with the others. The CPU keeps
+// all experts in place once it sees the question, so that has to come first.
+kernel void ask_prompt(device const Route *routes [[buffer(0)]], SHARED device const uint *held [[buffer(1)]],
+                       SHARED device uint *mail [[buffer(2)]], device const Place *places [[buffer(3)]],
+                       device Shifts &shifts [[buffer(4)]], constant uint *p [[buffer(5)]],
+                       device Place *found [[buffer(6)]], uint lane [[thread_index_in_threadgroup]]) {
+    uint mine[8] = { 0 }, flags[8], wanted = 0, missing = 0;
+    for (uint i = lane; i < p[2]; i += 32) mine[routes[i].expert/32] |= 1u << routes[i].expert%32;
+    for (uint w = 0; w < 8; ++w) {
+        uint all = simd_or(mine[w]);
+        if (lane/4 == w) wanted = all >> lane%4*8 & 255;
+    }
+    tell(wanted, p[0], mail, lane);
+    for (uint i = 0; i < 8; ++i) {
+        flags[i] = held[lane*8+i];
+        missing |= uint(flags[i] == 0) << i;
+    }
+    if (simd_max(mail[LATE]) || !genuine(wanted & ~missing, flags, places, mail, lane)) missing = 255;
+    leave(wanted & ~missing, flags, places, found, lane);
+    shifts.missing[lane] = wanted & missing;
+}
+
+// Wait for the missing ones. If they do not come, nothing may read their
+// weights, and the pass is lost.
+kernel void ask_rest(SHARED device const uint *held [[buffer(1)]], SHARED device uint *mail [[buffer(2)]],
+                     device const Place *places [[buffer(3)]], device Shifts &shifts [[buffer(4)]],
+                     device Place *found [[buffer(6)]], uint lane [[thread_index_in_threadgroup]]) {
+    const uint wanted = shifts.missing[lane];
+    uint flags[8];
+    if (wait(wanted, true, held, mail, lane, flags) && genuine(wanted, flags, places, mail, lane)) {
+        leave(wanted, flags, places, found, lane);
+        return;
+    }
+    if (lane > 0) return;
+    shifts.later.gate_up[1] = 0;
+    shifts.later.down[1] = 0;
+    if (mail[LATE] == 0) mail[LATE] = 1;
+}
+
+// Tell the CPU which token the GPU expects next: the second word of the best
+// entry. Lanes 0 to 3 say its bytes.
+kernel void ask_guess(device const uint *best [[buffer(0)]], SHARED device uint *mail [[buffer(2)]],
+                      constant uint *p [[buffer(5)]], uint lane [[thread_index_in_threadgroup]]) {
+    tell(lane < 4 ? best[1] >> 8*lane & 255 : 0, p[0], mail, lane);
+}
+
+// Copy the p[0] words that the CPU leaves for the guess, once they are there.
+kernel void ask_rows(SHARED device const uint *held [[buffer(1)]], SHARED device uint *mail [[buffer(2)]],
+                     SHARED device const uint *from [[buffer(3)]], device uint *to [[buffer(4)]],
+                     constant uint *p [[buffer(5)]], uint lane [[thread_index_in_threadgroup]]) {
+    uint flags[8];
+    const bool ready = wait(lane == 0, true, held, mail, lane, flags);
+    FLUSH;
+    for (uint i = lane; i < p[0]; i += 32) to[i] = ready ? from[i] : 0;
+}
+"""

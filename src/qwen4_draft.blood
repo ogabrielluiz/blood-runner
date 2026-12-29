@@ -1,0 +1,282 @@
+namespace brunner
+
+@derive(Copy)
+priv struct DraftKernels {
+    priv join: GpuObject
+    priv gate_up: GpuObject
+    priv experts: GpuObject
+}
+
+// The file has one more block than the model has layers. It reads a token
+// together with what the last layer left of the token before it, and predicts
+// the token after it. The next pass runs that guess beside the token that is
+// certain. If the model then chooses the same token, its scores are there
+// already. A wrong guess costs time and nothing else, so the block changes how
+// fast a reply comes and never what it says.
+priv struct GpuDraft {
+    priv kernel: DraftKernels
+    priv token_norm: GpuObject
+    priv left_norm: GpuObject
+    priv join: GpuMatrix
+    priv block: Qwen4Layer
+    priv head: Streams
+    // What the last layer left of the token before a prompt's window, and of
+    // the last token of each copy.
+    priv before: GpuObject
+    priv saved: Vec<GpuObject>
+    // What the file has for a guess: its lookup, then its embedding. The CPU
+    // leaves both here while the GPU runs. Only the kernels that wait for them
+    // are sure to see them, so those also copy them.
+    priv arrivals: GpuObject
+}
+
+// What the last pass left for the next one.
+@derive(Copy)
+priv struct Ahead {
+    // The guess that ran beside the last token.
+    priv guess: Option<u64> = .None
+    // Right guesses that neither the recurrent memory nor the block has taken
+    // in yet: none or one. The next pass makes up for it.
+    priv behind: u64 = 0
+    // The row of the streams for the last token.
+    priv row: u64 = 0
+    // How often guesses were right lately, and how many tokens to go without.
+    priv luck: f32 = 1.0
+    priv rest: u64 = 0
+}
+
+// The first tokens of the vocabulary are the common ones. To score only these
+// for a guess takes 40% of the time.
+priv const COMMON: u64 = 98304
+// A guess pays off if one in three is right.
+priv const POOR_LUCK: f32 = 0.35
+priv const REST: u64 = 32
+
+// The block has its experts in a format of its own.
+priv fn draft_ready(index: Index, layers: u64) -> bool {
+    for name in ["gate", "up", "down"] {
+        let .Some(w) = index.tensors.lookup("blk.$layers.ffn_${name}_exps.weight") else { return false }
+        if !(w.format is .Q5K) { return false }
+    }
+    index.tensors.contains("blk.$layers.nextn.eh_proj.weight")
+}
+
+priv fn draft_session(d: GpuObject, lib: GpuObject, src: Source, c: Config, embedding: u64, copies: u64) -> GpuDraft
+    needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    let p = "blk.${c.layers}"
+    let saved: Vec<GpuObject> = []
+    for _ in 0..copies { saved.push(gpu_buffer(d, 8192)?) }
+    GpuDraft {
+        kernel: DraftKernels {
+            join: gpu_pipeline(d, lib, "draft_join")?
+            gate_up: gpu_pipeline(d, lib, "draft_gate_up")?
+            experts: gpu_pipeline(d, lib, "draft_experts")?
+        }
+        token_norm: gpu_vector(d, src, "$p.nextn.enorm.weight", 2048)?
+        left_norm: gpu_vector(d, src, "$p.nextn.hnorm.weight", 8192)?
+        join: gpu_matrix(d, src, "$p.nextn.eh_proj.weight", 2048, 4096)?
+        block: q4_layer(d, src, p, true)?
+        head: q4_streams(d, src, "$p.nextn.hc_head", true)?
+        before: gpu_buffer(d, 8192)?
+        saved: move saved
+        arrivals: gpu_buffer(d, 2048+embedding/4)?
+    }
+}
+
+// Whether to guess the token after this one.
+priv fn draft_wanted(mut a: Ahead) -> bool {
+    if a.rest > 0 {
+        a.rest -= 1
+        return false
+    }
+    true
+}
+
+// Learn from the token that followed the last one. Return whether it was the
+// guess.
+priv fn draft_judge(mut a: Ahead, id: u64) -> bool {
+    let .Some(guess) = a.guess else { return false }
+    a.guess = .None
+    a.luck = 0.9*a.luck+(if guess == id { 0.1 } else { 0.0 })
+    if a.luck < POOR_LUCK {
+        a.rest = REST
+        a.luck = 0.5
+    }
+    guess == id
+}
+
+// How much of the vocabulary to score for a guess. Some languages use many of
+// the rarer tokens.
+priv fn draft_entries(ids: [u64], vocab: u64) -> u64 {
+    let rare: u64 = 0
+    for id in ids[ids.len()-std.num.min(64, ids.len())..ids.len()] { if id >= COMMON { rare += 1 } }
+    if rare > 6 { vocab } else { std.num.min(COMMON, vocab) }
+}
+
+// Nothing comes before the first token.
+priv fn draft_begin(d: GpuDraft) needs { Metal, std.Unsafe } fails { Problem } {
+    let zeros: Vec<f32> = Vec.filled(8192, 0.0)
+    gpu_write_floats(d.before, 0, zeros)?
+}
+
+// Read n tokens from pos on, whose embeddings are in the state. The streams of
+// the token before the first one are in the row before the given one. This is
+// all that the block has to know of a token before it guesses.
+priv fn draft_read(e: GpuObject, g: GpuSession, q: GpuQwen4, d: GpuDraft, c: Config, pos: u64, n: u64, row: u64, exact: bool) needs { Metal } {
+    Metal.bind(e, g.state, 0, 0)
+    Metal.bind(e, q.streams, 0, 1)
+    Metal.bind(e, d.token_norm, 0, 2)
+    Metal.bind(e, d.left_norm, 0, 3)
+    Metal.bind(e, q.outputs, 0, 4)
+    Metal.bind(e, d.before, 0, 6)
+    dispatch(e, d.kernel.join, Args { a: c.eps.to_bits(), b: row.to_u32() }, n, 1, 128)
+    let streams = q.prompt.gathered
+    q4_rows(e, q, d.join, q.outputs, streams, 4*n, 0, exact)
+    q4_mix(e, q, streams, d.block.attention, c.eps, n, 0, q.prompt.input, q.low, 0, exact)
+    let .Full { weights } = d.block.mixer else { return }
+    let ordinal = c.layers/4
+    let offset = (ordinal*g.capacity+pos)*512
+    q4_rows(e, q, weights.k, q.prompt.input, g.keys, n, offset, exact)
+    q4_rows(e, q, weights.v, q.prompt.input, g.values, n, offset, exact)
+    q4_heads(e, g, q, c, g.keys, weights.k_param, c.kv_heads, offset, pos, n)
+    if g.sparse is .Some(a) { qsa_remember(e, g, q, a, c, q.prompt.input, ordinal, pos, n, exact) }
+}
+
+// Take the last token just read, which is in the given row and at pos, through
+// the rest of the block, and leave the best guess for the one after it.
+priv fn draft_guess(mut line: GpuLine, g: GpuSession, q: GpuQwen4, s: GpuStep, d: GpuDraft, c: Config, file: i32, pos: u64, row: u64,
+    entries: u64, mut ring: ExpertRing, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let .Some(b) = g.hybrid else { fail Problem { message: "missing Qwen4 recurrent state" } }
+    let .Some(a) = g.sparse else { fail Problem { message: "missing Qwen4 attention state" } }
+    let .Full { weights } = d.block.mixer else { return }
+    let w = d.block.experts
+    let streams = q.prompt.gathered
+    let ordinal = c.layers/4
+    let e = line_encoder(mut line, g.queue)?
+    q4_rows(e, q, weights.q, q.prompt.input, b.qkv, 1, 0, true, row*2048)
+    q4_queries(e, g, q, b, 1)
+    q4_heads(e, g, q, c, g.q, weights.q_param, c.heads, 0, pos, 1)
+    qsa_choose(e, g, q, a, c, q.prompt.input, ordinal, pos, 1, true, row*2048)
+    step_attend(e, g, s, a, b, ordinal*g.capacity*512, pos, 1)
+    q4_rows(e, q, weights.out, g.attention, g.state, 1, 0, true)
+    q4_inject(e, q, streams, g.state, q.low, 1, row, row)
+    q4_mix(e, q, streams, d.block.ffn, c.eps, 1, row, g.normalized, q.low)
+    step_route(e, g, q, s, w, 1)
+    expert_ask(mut line, g.queue, q.experts, mut ring, file, c.layers, 1, mut timing, { e, args => step_ask(e, g, q, w, args, 1, false) })?
+    e = line_encoder(mut line, g.queue)?
+    Metal.bind(e, q.experts.picks, 0, 0)
+    Metal.bind(e, g.normalized, 0, 1)
+    Metal.bind(e, q.hidden, 0, 2)
+    dispatch(e, d.kernel.gate_up, Args {}, 128, 8, 128)
+    q4_ffn(e, g, q, c, w.shared_gate, w.shared_up, w.shared_down, 1)
+    Metal.bind(e, q.experts.picks, 0, 0)
+    Metal.bind(e, q.hidden, 0, 1)
+    Metal.bind(e, g.state, 0, 2)
+    Metal.bind(e, q.shared_score, 0, 3)
+    dispatch(e, d.kernel.experts, Args {}, 512, 1, 128)
+    q4_inject(e, q, streams, g.state, q.low, 1, row)
+    q4_mix(e, q, streams, d.head, c.eps, 1, row, g.normalized, q.low)
+    step_logits(e, g, s, entries, 1)
+}
+
+// The block's part of a pass. It reads the certain tokens that it has not seen
+// and tells the CPU its guess, if one is wanted. This goes to the GPU at once,
+// since the CPU has yet to prepare the rest.
+priv fn draft_encode(mut line: GpuLine, g: GpuSession, q: GpuQwen4, s: GpuStep, d: GpuDraft, c: Config, file: i32, ids: [u64], pass: Pass,
+    mut ring: ExpertRing, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    if pass.pos == 0 { draft_begin(d)? }
+    let rows: Vec<u32> = if pass.behind > 0 { [BEHIND.to_u32(), 0] } else { [0] }
+    let e = line_encoder(mut line, g.queue)?
+    gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, rows, c.width)
+    let row = if pass.pos == 0 { 0 } else { pass.row-pass.behind+1 }
+    draft_read(e, g, q, d, c, pass.pos-pass.behind, rows.len(), row, true)
+    if !pass.guess { return }
+    let entries = draft_entries(ids[0..pass.pos+1], c.vocab)
+    draft_guess(mut line, g, q, s, d, c, file, pass.pos, pass.behind, entries, mut ring, mut timing)?
+    draft_tell(line_encoder(mut line, g.queue)?, q.experts, mut ring, g.best)
+    line_send(mut line, c.layers+1)
+}
+
+// Tell the CPU the best token.
+priv fn draft_tell(e: GpuObject, x: GpuExperts, mut ring: ExpertRing, best: GpuObject) needs { Metal } {
+    Metal.bind(e, best, 0, 0)
+    Metal.bind(e, x.mail, 0, 2)
+    dispatch(e, x.kernel.guess, Args { a: ring_ask(mut ring, .Guess) }, 1, 1, 32)
+}
+
+// Wait until the CPU has left words in the arrivals, from a place on, and copy
+// them.
+priv fn draft_rows(e: GpuObject, x: GpuExperts, arrivals: GpuObject, from: u64, words: u64, flag: u64, to: GpuObject, at: u64) needs { Metal } {
+    Metal.bind(e, x.ready, 4*(guess_flags(x)+flag), 1)
+    Metal.bind(e, x.mail, 0, 2)
+    Metal.bind(e, arrivals, 4*from, 3)
+    Metal.bind(e, to, 4*at, 4)
+    dispatch(e, x.kernel.rows, Args { a: words.to_u32() }, 1, 1, 32)
+}
+
+// If the GPU has told its guess for the token after pos, read what the file
+// has for it. Return whether that has happened.
+priv fn draft_serve(g: GpuSession, q: GpuQwen4, d: GpuDraft, c: Config, files: Qwen4Files, mut history: Vec<u64>, pos: u64, mut ring: ExpertRing) -> bool
+    needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let .Some(guess) = ring.guess else { return false }
+    let flags = guess_flags(q.experts)
+    ring.guess = .None
+    // A block that breaks down can say anything.
+    history[pos+1] = if guess < c.vocab { guess } else { 0 }
+    ple_expect(files, history, pos+1)
+    let row = q4_piece(g.token, history[pos+1], 0)?
+    Reader.copy(files.weights, [Piece { at: row.at, bytes: row.bytes, to: gpu_range(d.arrivals, 8192, row.bytes)? }])?
+    std.sync.fence(.SeqCst)
+    gpu_write_word(q.experts.ready, flags, 1)?
+    gpu_write_floats(d.arrivals, 0, ple_gather(files, q.rows, history, pos+1, 1)?)?
+    std.sync.fence(.SeqCst)
+    gpu_write_word(q.experts.ready, flags+1, 1)?
+    true
+}
+
+// Take the last token into the recurrent memory and the block, if it was a
+// right guess. Prompts and copies go on from there.
+priv fn draft_settle(g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, ids: [u64], pos: u64, mut a: Ahead, mut timing: GpuTiming)
+    needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    if a.behind == 0 { return }
+    let .Some(d) = q.draft else { return }
+    let .Some(s) = q.step else { return }
+    let .Some(b) = g.hybrid else { return }
+    with_line(.None, { line =>
+        Reader.copy(files.weights, [q4_piece(g.token, ids[pos-1], 0)?])?
+        let e = line_encoder(mut line, g.queue)?
+        for ordinal in 0..c.layers-c.layers/4 { step_scan(e, s, b, ordinal, pos-1, pos, 0) }
+        gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, [0u32], c.width)
+        draft_read(e, g, q, d, c, pos-1, 1, a.row, true)
+        line_send(mut line, 0)
+        line_wait(mut line, mut timing)?
+    })?
+    a.behind = 0
+}
+
+// Before a window of a prompt overwrites the streams, keep those of the token
+// before it.
+priv fn draft_keep(e: GpuObject, g: GpuSession, q: GpuQwen4, d: GpuDraft, start: u64, row: u64) needs { Metal, std.Unsafe } fails { Problem } {
+    if start == 0 { return draft_begin(d)? }
+    gpu_copy(e, g.kernel.copy, q.streams, d.before, row*8192, 8192, .Some(0))
+}
+
+// Read a window of a prompt after the last layer has finished with it.
+priv fn draft_window(mut line: GpuLine, g: GpuSession, q: GpuQwen4, d: GpuDraft, c: Config, start: u64, total: u64, saves: Vec<Save>)
+    needs { Metal } fails { Problem } {
+    let done: u64 = 0
+    while done < total {
+        let n = stretch(total-done, q.step_size)
+        let rows: Vec<u32> = []
+        for i in done..done+n { rows.push(i.to_u32()) }
+        let e = line_encoder(mut line, g.queue)?
+        gpu_embed(e, g.kernel.embed, g.token.data, g.token.kind, g.state, rows, c.width)
+        draft_read(e, g, q, d, c, start+done, n, done, false)
+        done += n
+    }
+    let e = line_encoder(mut line, g.queue)?
+    for save in saves {
+        if save.at <= start || save.at > start+total { continue }
+        gpu_copy(e, g.kernel.copy, q.streams, d.saved[save.place], (save.at-1-start)*8192, 8192, .Some(0))
+    }
+}

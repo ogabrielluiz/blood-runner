@@ -1,0 +1,403 @@
+namespace brunner
+
+// The formats that small models come in, with the bytes and the weights of a
+// block.
+priv fn small_formats() -> Vec<(Format, u64, u64)> {
+    [(.F32, 4, 1), (.F16, 2, 1), (.BF16, 2, 1), (.Q4, 18, 32), (.Q8, 34, 32), (.Q4K, 144, 256), (.Q5K, 176, 256), (.Q6K, 210, 256)]
+}
+
+// Multiples of 1/8 between -2 and 2, which every float format holds exactly.
+priv fn eighths(mut rng: std.rand.Rng, count: u64, scale: f32 = 1.0) -> Vec<f32> {
+    let values: Vec<f32> = []
+    for _ in 0..count { values.push((rng.below(33).to_f32()/8.0-2.0)*scale) }
+    move values
+}
+
+priv fn format_bytes(format: Format, stride: u64, blocks: u64, mut rng: std.rand.Rng) -> Vec<u8> {
+    if stride > 4 { return mixed_bytes(format, stride, blocks) }
+    let data = std.bytes.Bytes.new()
+    for x in eighths(mut rng, blocks) {
+        match format {
+            .F16 => { data.push_u16_le(half_bits(x).to_u16()) }
+            .BF16 => { data.push_u16_le((x.to_bits() >> 16).to_u16()) }
+            _ => { data.push_u32_le(x.to_bits()) }
+        }
+    }
+    data.view_of().to_vec()
+}
+
+priv fn halves_of(buffer: GpuObject, count: u64) -> Vec<f32> needs { Metal } {
+    let values: Vec<f32> = []
+    for word in words_of(buffer, (count+1)/2) {
+        for part in [word & 0xFFFF, word >> 16] { values.push(std.f16.from_bits(part.to_u16()).to_f32()) }
+    }
+    values.truncate(count)
+    move values
+}
+
+priv fn push_halves(mut words: Vec<u32>, values: [f32]) {
+    for i in 0..values.len()/2 { words.push(half_bits(values[2*i]) | (half_bits(values[2*i+1]) << 16)) }
+}
+
+// The largest error of a product, relative to the sizes of the terms that each
+// result adds up.
+priv fn product_error(rows: Vec<Vec<f32>>, x: [f32], out: [f32], base: [f32], bias: [f32]) -> f32 {
+    let worst: f32 = 0.0
+    let count = rows.len()
+    for t in 0..x.len()/rows[0].len() {
+        for r in 0..count {
+            let dot = dot_of(rows[r], x, t*rows[r].len())
+            let more = if base.is_empty() { 0.0 } else { base[t*count+r] }
+            let shift = if bias.is_empty() { 0.0 } else { bias[r] }
+            let size = dot.1+std.f32.abs(more)+std.f32.abs(shift)
+            let error = std.f32.abs(out[t*count+r]-(dot.0+more+shift))/size
+            worst = if error <= worst { worst } else { error }
+        }
+    }
+    worst
+}
+
+test "the small models' products match plain code in every format" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let d = owned_gpu(found, "find a GPU")?
+        let queue = owned_gpu(Metal.queue(d), "create queue")?
+        // Lanes take turns with 32 weights, so the last 256 columns need a
+        // second turn. Neither 71 rows nor 70 tokens fill their last groups.
+        let c = fixture_config(1)
+        c.width = 1280
+        c.hidden = 71
+        let cols = c.width
+        let count = c.hidden
+        let tokens: u64 = 70
+        let formats = small_formats()
+        let shapes = SmallShapes {}
+        for i in 0..formats.len() {
+            let kind = gpu_code(formats[i].0)
+            for norm in [false, true] { shapes.rows.push((kind, cols, norm)) }
+            for other in [i, (i+3)%formats.len()] { shapes.gated.push((kind, gpu_code(formats[other].0))) }
+            if has_tiles(d) { shapes.tiles.push(kind) }
+        }
+        let s = small_session(d, small_library(d, c, shapes)?, c, shapes, 64)?
+        let rng = std.rand.seeded(5)
+        let x = eighths(mut rng, tokens*cols)
+        // The matrix units read whole tiles, also what lies behind the tokens.
+        let tiles: Vec<f32> = Vec.filled(128*cols, 1000.0)
+        let input = gpu_floats(d, tiles)?
+        gpu_write_floats(input, 0, x)?
+        let scale = eighths(mut rng, cols, 0.001)
+        let norm = gpu_floats(d, scale)?
+        let normal: Vec<f32> = Vec.filled(tokens*cols, 0.0)
+        normalize(x, scale, mut normal, tokens, c.eps)
+        let bias = eighths(mut rng, count, 100.0)
+        let biases = gpu_floats(d, bias)?
+        let before = eighths(mut rng, (tokens+1)*count, 100.0)
+        let nothing: Vec<f32> = []
+        for i in 0..formats.len() {
+            let matrices: Vec<GpuMatrix> = []
+            let plain: Vec<Vec<Vec<f32>>> = []
+            for other in [i, i, (i+3)%formats.len()] {
+                let f = formats[other]
+                let data = format_bytes(f.0, f.1, count*cols/f.2, mut rng)
+                matrices.push(GpuMatrix { data: gpu_upload(d, data)?, kind: gpu_code(f.0), rows: count, cols })
+                let rows: Vec<Vec<f32>> = []
+                for r in 0..count { rows.push(row_of(data, f.0, data.len()/count, r, cols)?) }
+                plain.push(move rows)
+            }
+            let w = matrices[0]
+            for mode in [0u32, ADD | BIAS, BIAS | HALF] {
+                let added = if mode & ADD == 0 { nothing.view_of() } else { before.view_of() }
+                let shift = if mode & BIAS == 0 { nothing.view_of() } else { bias.view_of() }
+                // Half floats keep eleven bits of the sum.
+                let slack: f32 = if mode & HALF == 0 { 0.0 } else { 0.0005 }
+                let given: Option<GpuObject> = if mode & BIAS == 0 { .None } else { .Some(biases) }
+                for way in 0..3 {
+                    if way == 2 && shapes.tiles.is_empty() { continue }
+                    let n = if way == 2 { tokens } else { 3 }
+                    let out = gpu_floats(d, before)?
+                    let work = gpu_command(queue)?
+                    if way == 2 {
+                        let .Some(p) = s.prompt else { fail Problem { message: "no kernels for prompts" } }
+                        let .Some(kernel) = tile_kernel(p.tiles, w) else { fail Problem { message: "no tiles" } }
+                        encode_tiles(work.1, kernel, w, input, out, n, 0, mode, given)
+                    } else { small_rows(work.1, s, w, input, 0, out, 0, n, mode, if way == 1 { .Some(norm) } else { .None }, given) }
+                    complete_gpu(work.0, work.1)?
+                    let got = if mode & HALF == 0 { floats_of(out, n*count) } else { halves_of(out, n*count) }
+                    let from = if way == 1 { normal.view_of() } else { x.view_of() }
+                    // The matrix units take the weights as half floats.
+                    let limit: f32 = slack+if way == 2 { 0.0001 } else { 0.0000005 }
+                    assert product_error(plain[0], from[0..n*cols], got, added, shift) < limit
+                    // Nothing behind the last token has changed.
+                    assert floats_of(out, before.len()).slice(n*count, (n+1)*count) == before.slice(n*count, (n+1)*count)
+                }
+            }
+            for other in 1..3 {
+                let layer = GpuLayer {
+                    norm, mid: norm, gate: w, up: matrices[other], down: w
+                    mixer: .Full { weights: GpuAttention { q: w, k: w, v: w, q_param: norm, k_param: norm, v_bias: norm, out: w } }
+                }
+                let out = gpu_buffer(d, 3*count)?
+                let work = gpu_command(queue)?
+                small_gated(work.1, s, layer, input, out, count, 3)
+                complete_gpu(work.0, work.1)?
+                let got = floats_of(out, 3*count)
+                for t in 0..3 {
+                    for r in 0..count {
+                        let a = dot_of(plain[0][r], normal, t*cols)
+                        let b = dot_of(plain[other][r], normal, t*cols)
+                        let error = std.f32.abs(got[t*count+r]-silu(a.0)*b.0)
+                        assert error <= 0.000003*(a.1*std.f32.abs(b.0)+b.1*std.f32.abs(silu(a.0)))+0.000001
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Round to a half float, for values that are not tiny.
+priv fn half_of(x: f32) -> f32 {
+    let wide = x*8193.0
+    wide-(wide-x)
+}
+
+// Large scores leave almost all weight to one key, so a head that misses it is
+// far off. Small ones give each key a little, and the token's own key most.
+test "small models find the strongest key wherever it is" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let _ = owned_gpu(found, "find a GPU")?
+        let capacity: u64 = 1600
+        let places: [u64; 8] = [0, 1, 2, 3, 4, 63, 64, 1599]
+        let batches: [u64; 4] = [2, 33, 64, 200]
+        for kind in 0..3 {
+            let c = fixture_config(kind)
+            c.limit = 2048
+            let f = fixture(c)
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let model = model_from_source(src, c)?
+            let g = gpu_session(move src, c, capacity)?
+            let .Some(s) = g.small else { fail Problem { message: "no kernels for small models" } }
+            let .Attention { weights } = model.layers[1].mixer else { fail Problem { message: "no attention" } }
+            let .Full { weights: w } = g.layers[1].mixer else { fail Problem { message: "no attention" } }
+            let d = c.head_dim
+            let span = c.heads*d
+            let row = c.kv_heads*d
+            let same = c.heads/c.kv_heads
+            let turn = rotary_width(c)
+            let table = rotary_table(turn, c.theta, capacity)
+            // Before the only attention layer of kind 2 there is no other.
+            let base = if kind == 2 { 0 } else { capacity*row*2 }
+            let queries = if g.hybrid is .Some(b) { b.qkv } else { g.q }
+            let none: Vec<f32> = Vec.filled(span, 0.0)
+            let scores: Vec<f32> = Vec.filled(capacity, 0.0)
+            let plain: Vec<f32> = Vec.filled(256*span, 0.0)
+            let spoiled: Vec<f32> = Vec.filled(256*span, 1000.0)
+            let rng = std.rand.seeded(kind)
+            for scale in [1.0f32, 8.0f32] {
+                let keys = eighths(mut rng, capacity*row, scale)
+                let values = eighths(mut rng, capacity*row)
+                for item in [(g.keys, keys.view_of()), (g.values, values.view_of())] {
+                    let words: Vec<u32> = []
+                    push_halves(mut words, item.1)
+                    gpu_write_words(item.0, base, words)?
+                }
+                for round in 0..60 {
+                    // One token whose key is still on its way, or several whose
+                    // keys are in the cache.
+                    let n = if round < 40 { 1 } else { batches[round%4] }
+                    let pos = if round < 8 { places[round] } else { rng.below(capacity-n) }
+                    let q = eighths(mut rng, n*span)
+                    let gate = eighths(mut rng, n*span)
+                    let own = eighths(mut rng, row)
+                    if scale == 1.0 { for j in 0..row { own[j] = q[j/d*same*d+j%d] } }
+                    let sent: Vec<f32> = []
+                    for h in 0..n*c.heads {
+                        for j in 0..d { sent.push(q[h*d+j]) }
+                        if kind == 2 { for j in 0..d { sent.push(gate[h*d+j]) } }
+                    }
+                    gpu_write_floats(queries, 0, sent)?
+                    gpu_write_floats(s.raw, 0, own)?
+                    let angles = table.view_of()[pos*turn..(pos+n)*turn]
+                    prepare_heads(mut q, none, weights.query_norm, angles, c.heads, d, n, c.eps, turn)
+                    prepare_heads(mut own, none, weights.key_norm, angles, c.kv_heads, d, 1, c.eps, turn)
+                    let cached = keys.slice(pos*row, (pos+1)*row)
+                    if n == 1 { for j in 0..row { keys[pos*row+j] = half_of(own[j]) } }
+                    attend(c, q, keys, values, mut scores, mut plain, pos, n)
+                    for j in 0..row { keys[pos*row+j] = cached[j] }
+                    if kind == 2 { for j in 0..n*span { plain[j] *= sigmoid(gate[j]) } }
+                    for units in [false, true] {
+                        // Only prompts take the matrix units, on GPUs that have them.
+                        if units && (n == 1 || s.prompt.is_none()) { continue }
+                        gpu_write_floats(g.attention, 0, spoiled)?
+                        let run = Run { pos, n, tiles: units, from: 0, to: 0 }
+                        let work = gpu_side_by_side(g.queue)?
+                        if !units { small_attend(work.1, g, s, c, w, queries, base, run) }
+                        else if s.prompt is .Some(p) { small_prompt_attend(work.1, g, c, w, p, queries, base, run) }
+                        complete_gpu(work.0, work.1)?
+                        // The matrix units of an M5 round the scores, too.
+                        let limit: f32 = if units { 0.002*scale } else { 0.0001 }
+                        assert max_difference(plain.view_of()[0..n*span], floats_of(g.attention, n*span)) < limit
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Greedy replies start each step with the GPU's own pick, before the program
+// has seen it. A schema turns many of these picks down.
+test "replies are the same without steps that start early" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let _ = owned_gpu(found, "find a GPU")?
+        let t = byte_tokenizer()?
+        let person = schema_of(PERSON)?
+        for kind in 0..3 {
+            let c = talk_config(kind)
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 512, true)?
+            s.gpu = .Some(gpu_session(move src, c, 512)?)
+            for run in 0..4 {
+                let opts = Options { limit: 160, temperature: if run < 2 { 0.0 } else { 1.0 }, top_k: 40 }
+                if run%2 == 1 { opts.schema = .Some(person.clone()) }
+                let prompt = Prompt { ids: encode(t, "$FIRST${run}", true)? }
+                forget(mut s)
+                let rng = std.rand.seeded(run)
+                let reply = generate(engine, t, opts, mut s, mut rng, prompt, 0, 0.0, { _ => })?
+                assert reply.output_ids.len() > 20 && reply.stop_id.is_none()
+                fetch_scores(mut s)
+                let scores = s.logits.clone()
+                // Again, choosing from all scores and with nothing ahead.
+                forget(mut s)
+                s.greedy = false
+                s.lead.until = 0
+                let again = std.rand.seeded(run)
+                let guide = guide()
+                forward(engine, mut s, prompt.ids)?
+                for i in 0..reply.output_ids.len() {
+                    if i > 0 { forward(engine, mut s, reply.output_ids.view_of()[i-1..i])? }
+                    let id = next_token(t, opts, mut s, mut again, mut guide)?
+                    assert id == reply.output_ids[i] && s.lead.next.is_none()
+                    if opts.schema is .Some(schema) { guide_take(schema, mut guide, t.pieces[id])? }
+                }
+                assert s.logits == scores
+            }
+        }
+    }
+}
+
+test "a step that starts early is only taken with the token that it ran" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let _ = owned_gpu(found, "find a GPU")?
+        for kind in 0..3 {
+            let c = fixture_config(kind)
+            let f = fixture(c)
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 80, true)?
+            s.gpu = .Some(gpu_session(move src, c, 80)?)
+            s.lead.until = 80
+            for early in [true, false] {
+                for right in [true, false] {
+                    forget(mut s)
+                    s.greedy = early
+                    forward(engine, mut s, [5, 6, 7])?
+                    let .Some(g) = s.gpu else { fail Problem { message: "no GPU" } }
+                    let .Some(next) = s.lead.next else { fail Problem { message: "no step ahead" } }
+                    // The status is 2 or more once a command is on its way.
+                    assert next.pos == 3 && next.started == early && (Metal.status(next.command) >= 2) == early
+                    let pick = gpu_token(g, c.vocab, 0)?
+                    let taken = small_take(g, c, mut s.lead, 3, .Some(if right { pick } else { (pick+1)%c.vocab }))?
+                    // One that waits takes any token.
+                    assert taken.is_some() == (right || !early) && s.lead.next.is_none()
+                    if taken is .Some(command) { Metal.wait(command) }
+                    assert Metal.status(next.command) == 4
+                }
+            }
+        }
+    }
+}
+
+// The GPU still works on the next token when a reader leaves.
+test "a step left behind and a failure do not disturb the next request" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let _ = owned_gpu(found, "find a GPU")?
+        let t = byte_tokenizer()?
+        let first = talk([("system", RULES), ("user", FIRST)])
+        for kind in 0..3 {
+            let c = talk_config(kind)
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 512, true)?
+            s.gpu = .Some(gpu_session(move src, c, 512)?)
+            for parts in 0..6 {
+                for second in [talk([("system", RULES), ("user", SECOND)]), first.clone()] {
+                    let expected: Vec<f32> = []
+                    for round in 0..4 {
+                        forget(mut s)
+                        let left: Option<Completion> = try ask(engine, t, mut s, first, parts)
+                        let .Some(next) = s.lead.next else { fail Problem { message: "no step ahead" } }
+                        assert left.is_none() && next.started
+                        if round == 0 { Metal.wait(next.command) }
+                        assert ask(engine, t, mut s, second)?.cached_tokens > 0
+                        fetch_scores(mut s)
+                        if round == 0 { expected = s.logits.clone() }
+                        assert s.logits == expected
+                    }
+                }
+            }
+            // After scores that are no numbers, everything is read again.
+            forget(mut s)
+            let whole = ask(engine, t, mut s, first)?
+            if s.lead.next is .Some(next) { Metal.wait(next.command) }
+            spoil(mut s, c, 0)?
+            let failed: Option<Completion> = try ask(engine, t, mut s, first)
+            assert failed.is_none() && s.pos == 0
+            let again = ask(engine, t, mut s, first)?
+            assert again.cached_tokens == 0 && again.output_ids == whole.output_ids
+        }
+    }
+}
+
+priv fn session_refusal(c: Config) -> str {
+    try {
+        let _ = session(c, 80, true)?
+        ""
+    } catch { Problem { message } => message }
+}
+
+test "Metal says which small models it cannot run" {
+    for kind in 0..3 { std.test.assert_eq_str("kind $kind", session_refusal(fixture_config(kind)), "") }
+    let heads = fixture_config(0)
+    heads.head_dim = 96
+    std.test.assert_eq_str("heads", session_refusal(heads), "Metal needs attention heads of 64, 128 or 256 channels")
+    let turn = fixture_config(1)
+    turn.head_dim = 256
+    std.test.assert_eq_str("turn", session_refusal(turn), "Metal can only rotate 8, 16, 32, 64 or 128 channels of a head")
+    let width = fixture_config(1)
+    width.hidden = 200
+    std.test.assert_eq_str("width", session_refusal(width), "Metal needs layers whose width is a multiple of 32")
+    let delta = fixture_config(2)
+    delta.hybrid = .Some(Hybrid { interval: 2, rotary: 64, kernel: 4, key_heads: 1, value_heads: 2, dk: 64, dv: 64, nested: false })
+    std.test.assert_eq_str("delta", session_refusal(delta), "Metal needs recurrent heads of 128 channels, a filter over 4 tokens, and values of 32 to 256 channels")
+}

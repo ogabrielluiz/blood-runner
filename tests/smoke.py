@@ -1,0 +1,451 @@
+"""Run the real CLI and loopback server with one local Qwen checkpoint."""
+
+import argparse
+import contextlib
+import http.client
+import json
+import re
+import selectors
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+QUESTION = "What is the capital of Brazil?"
+CAP = 16
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string", "maxLength": 20},
+        "people": {"type": "integer", "minimum": 1000, "maximum": 99999999},
+        "coast": {"type": "boolean"},
+        "near": {
+            "type": "array",
+            "items": {"enum": ["beach", "river", "hill"]},
+            "maxItems": 2,
+        },
+    },
+    "required": ["city", "people", "coast", "near"],
+    "additionalProperties": False,
+}
+
+
+def check_place(text):
+    place = json.loads(text)
+    assert list(place) == SCHEMA["required"], text
+    assert isinstance(place["city"], str) and len(place["city"]) <= 20, text
+    assert type(place["people"]) is int and 1000 <= place["people"] <= 99999999, text
+    assert type(place["coast"]) is bool, text
+    near = place["near"]
+    assert isinstance(near, list) and len(near) <= 2, text
+    assert {*near} <= {"beach", "river", "hill"}, text
+
+
+def cli(exe, *args, text=None, error=False):
+    p = subprocess.run(
+        [*exe, *args],
+        input=text,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    if error:
+        assert p.returncode == 1 and "blood-runner:" in p.stderr, (
+            args,
+            p.returncode,
+            p.stderr,
+        )
+        return p.stderr
+    p.check_returncode()
+    return p.stdout
+
+
+def next_line(log):
+    with selectors.DefaultSelector() as selector:
+        selector.register(log, selectors.EVENT_READ)
+        assert selector.select(60), "the server says nothing"
+        return log.readline().decode()
+
+
+@contextlib.contextmanager
+def server(exe, *args):
+    """Start a server, and give its port and what it writes to stderr."""
+    process = subprocess.Popen(
+        [*exe, "--serve", "0", "--ctx", "512", *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        # Lines that wait in a buffer would be invisible to select.
+        bufsize=0,
+    )
+    try:
+        place = r"Blood Runner listening on http://127\.0\.0\.1:(\d+)/v1\n"
+        # With --stats, the time for loading comes first.
+        while not (match := re.fullmatch(place, line := next_line(process.stderr))):
+            assert line.endswith("context\n"), f"server failed to start: {line}"
+        yield int(match[1]), process.stderr
+        assert process.poll() is None, "server exited unexpectedly"
+    finally:
+        process.terminate()
+        try:
+            process.wait(5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        process.stderr.close()
+
+
+def connect(port, data=None, path="/v1/chat/completions", headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    payload = (
+        data if isinstance(data, (bytes, type(None))) else json.dumps(data).encode()
+    )
+    conn.request(
+        "GET" if data is None else "POST",
+        path,
+        payload,
+        {"Content-Type": "application/json", **(headers or {})},
+    )
+    return conn
+
+
+def request(port, data=None, *, path="/v1/chat/completions", status=200, headers=None):
+    with contextlib.closing(connect(port, data, path, headers)) as conn:
+        response = conn.getresponse()
+        body = response.read()
+        assert response.status == status, (response.status, body[:250])
+        if response.headers.get_content_type() == "text/event-stream":
+            frames = body.decode().split("\n\n")
+            assert frames[-2:] == ["data: [DONE]", ""]
+            assert all(f.startswith("data: ") for f in frames[:-1])
+            return [json.loads(f[6:]) for f in frames[:-2]]
+        obj = json.loads(body)
+        if status != 200:
+            assert obj["error"]["message"]
+        return obj
+
+
+def streamed(frames):
+    """The text of a streamed reply, and why it ended."""
+    choices = [c for f in frames for c in f["choices"]]
+    text = "".join(c["delta"].get("content", "") for c in choices)
+    return text, choices[-1]["finish_reason"]
+
+
+def check_api(port, chat):
+    assert request(port, path="/health") == {"status": "ok"}
+    model = request(port, path="/v1/models")["data"][0]["id"]
+    assert model == "blood-runner"
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": QUESTION}],
+        "max_tokens": CAP,
+    }
+    result = request(port, payload)
+    choice = result["choices"][0]
+    assert choice["message"] == {"role": "assistant", "content": chat[0]["text"]}
+    assert choice["finish_reason"] == chat[0]["finish_reason"]
+    assert result["usage"]["prompt_tokens"] == len(chat[0]["input_ids"])
+    assert result["usage"]["completion_tokens"] == len(chat[0]["output_ids"]) + int(
+        chat[0]["stop_id"] is not None
+    )
+    stream = dict(payload, stream=True, stream_options={"include_usage": True})
+    frames = request(port, stream)
+    assert len({f["id"] for f in frames}) == 1
+    # The same request again goes on from what the first one left.
+    first, again = result["usage"], frames[-1]["usage"]
+    assert first.pop("prompt_tokens_details") == {"cached_tokens": 0}
+    known = again.pop("prompt_tokens_details")["cached_tokens"]
+    assert first == again and 0 < known < again["prompt_tokens"]
+    assert frames[0]["choices"][0]["delta"]["role"] == "assistant"
+    assert streamed(frames) == (chat[0]["text"], chat[0]["finish_reason"])
+    # A second request supplies its own history. A subsequent fresh request
+    # must reproduce the first reply without state from that longer history.
+    history = [
+        *payload["messages"],
+        choice["message"],
+        {"role": "user", "content": "Repeat it."},
+    ]
+    answer = request(port, dict(payload, messages=history))
+    assert answer["choices"][0]["message"]["content"] == chat[1]["text"]
+    assert answer["usage"]["prompt_tokens"] == chat[1]["cached_tokens"] + len(
+        chat[1]["input_ids"]
+    )
+    assert answer["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+    assert request(port, payload)["choices"] == result["choices"]
+    fresh = request(port, dict(payload, cache_prompt=False))
+    assert fresh["choices"] == result["choices"]
+    assert fresh["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    print(
+        "Passed model listing, complete JSON, live SSE, usage, history and session isolation"
+    )
+    for invalid in (
+        b"{",
+        b"{}{}",
+        [],
+        {},
+        dict(payload, model="other"),
+        dict(payload, tools=[{"type": "function"}]),
+        dict(payload, messages=[{"role": "user", "content": 5}]),
+        dict(payload, messages=[{"role": "user", "content": [{"type": "image_url"}]}]),
+        dict(payload, n=2),
+        dict(payload, temperature=-0.1),
+        dict(payload, top_k=0),
+        dict(payload, max_tokens=0),
+        dict(payload, max_completion_tokens=4),
+        dict(payload, messages=[{"role": "user", "content": " x" * 9000}]),
+        dict(payload, reasoning_effort="high"),
+        dict(payload, response_format={"type": "grammar"}),
+        dict(payload, response_format=json_format({"type": "text"})),
+        dict(payload, response_format=json_format({"minimum": "3"})),
+        dict(payload, response_format=json_format({"not": {"type": "null"}})),
+    ):
+        request(port, invalid, status=400)
+    request(port, path="/unknown", status=404)
+    request(port, payload, status=415, headers={"Content-Type": "text/plain"})
+    request(port, payload, status=403, headers={"Host": "example.invalid"})
+    request(port, payload, status=403, headers={"Origin": "https://example.invalid"})
+    with (
+        contextlib.closing(connect(port, stream)) as conn,
+        conn.getresponse() as response,
+    ):
+        assert response.readline().startswith(b"data: ")
+        # Drop the client before the first content event.
+    assert request(port, payload)["choices"] == result["choices"]
+    # The forms in which other clients send the same request.
+    parts = [{"type": "text", "text": QUESTION}]
+    other = dict(
+        payload, messages=[{"role": "user", "content": parts}], tools=[], logprobs=False
+    )
+    assert request(port, other)["choices"] == result["choices"]
+    print("Passed request validation, disconnect and recovery")
+
+
+def reply_on(client):
+    """The status and the content of the reply that comes in on a socket."""
+    reply = http.client.HTTPResponse(client)
+    reply.begin()
+    return reply.status, json.load(reply)
+
+
+def check_connections(port):
+    """Clients that are gone before their turn, that stop in a request or that are slow."""
+    place = ("127.0.0.1", port)
+    for _ in range(300):
+        with socket.create_connection(place) as client:
+            # Closing now breaks the connection off instead of ending it.
+            client.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+    line = b"GET /health HTTP/1.1\r\n"
+    for sent in (b"", line):
+        with socket.create_connection(place, timeout=10) as stuck:
+            stuck.sendall(sent)
+            started = time.monotonic()
+            assert request(port, path="/health") == {"status": "ok"}
+            assert time.monotonic() - started < 4, "a silent client holds up the others"
+            assert reply_on(stuck)[0] == 408
+    # A second of silence is not too long while others wait. Some clients need it.
+    with (
+        socket.create_connection(place, timeout=10) as slow,
+        socket.create_connection(place),
+    ):
+        slow.sendall(line)
+        time.sleep(1.2)
+        slow.sendall(b"Host: localhost\r\n\r\n")
+        assert reply_on(slow) == (200, {"status": "ok"})
+    print("Passed broken, silent and slow connections")
+
+
+def json_format(schema):
+    return {"type": "json_schema", "json_schema": {"name": "a", "schema": schema}}
+
+
+def check_json(port):
+    ask = {
+        "messages": [{"role": "user", "content": "Describe Recife as JSON."}],
+        "response_format": json_format(SCHEMA),
+    }
+    for extra in ({}, {"temperature": 1.5, "seed": 3}, {"temperature": 5, "seed": 4}):
+        reply = request(port, ask | extra)
+        choice = reply["choices"][0]
+        assert choice["finish_reason"] == "stop"
+        check_place(choice["message"]["content"])
+        frames = request(port, ask | extra | {"stream": True})
+        assert streamed(frames) == (choice["message"]["content"], "stop")
+    # The same conversation goes on without a schema.
+    turns = [*ask["messages"], choice["message"], {"role": "user", "content": "Why?"}]
+    assert request(port, {"messages": turns, "max_tokens": 4})["choices"]
+    # A limit cuts off a reply under a schema like any other.
+    long = QUESTION * 3
+    cut = dict(ask, response_format=json_format({"const": long}), max_tokens=3)
+    reply = request(port, cut)
+    text = reply["choices"][0]["message"]["content"]
+    assert text and json.dumps(long).startswith(text)
+    assert reply["usage"]["completion_tokens"] == 3
+    assert reply["choices"][0]["finish_reason"] == "length"
+    assert streamed(request(port, cut | {"stream": True})) == (text, "length")
+    # Any object will do here, and a small model may not come to its end.
+    bare = dict(ask, response_format={"type": "json_object"}, max_tokens=60)
+    choice = request(port, bare)["choices"][0]
+    text = choice["message"]["content"]
+    assert text.startswith("{"), text
+    assert choice["finish_reason"] == "length" or type(json.loads(text)) is dict
+    # No text of two characters matches this pattern.
+    stuck = json_format({"type": "string", "pattern": "^abc$", "maxLength": 2})
+    error = request(port, dict(ask, response_format=stuck), status=500)["error"]
+    assert "no token fits" in error["message"]
+    frames = request(port, dict(ask, response_format=stuck, stream=True))
+    assert frames[-1]["error"]["message"] == error["message"]
+    check_place(request(port, ask)["choices"][0]["message"]["content"])
+    print("Passed JSON replies under a schema, whole and streamed")
+
+
+def check_names(port, log):
+    names = [m["id"] for m in request(port, path="/v1/models")["data"]]
+    assert names == ["small", "default_model"]
+    ask = {"messages": [{"role": "user", "content": QUESTION}], "max_tokens": 1}
+    assert request(port, ask)["model"] == "small"
+    box = {"Host": f"host.docker.internal:{port}"}
+    assert request(port, ask | {"model": names[1]}, headers=box)["model"] == names[1]
+    request(port, ask | {"model": "blood-runner"}, status=400)
+    # The server notices that nobody waits for a long reply any more.
+    long = json_format({"type": "string", "minLength": 2000})
+    with contextlib.closing(
+        connect(port, {"messages": ask["messages"], "response_format": long})
+    ):
+        pass
+    while next_line(log) != "the client left\n":
+        pass
+    assert request(port, ask)["choices"]
+    print("Passed other model names, a container's host name and a client that left")
+
+
+def check_cli(exe):
+    for args in (
+        ["--serve", "65536"],
+        ["--serve", "0", "--chat"],
+        ["--temperature", "-1", "hi"],
+        ["--ctx", "0", "hi"],
+        ["--raw", "--chat"],
+        ["--batch", "--chat"],
+        ["--batch", "--stdin"],
+        ["--tokenize-chat", "--raw", "hi"],
+        ["--tokenize-chat", "--tokenize", "hi"],
+        ["--top-k", "257", "hi"],
+        ["--seed"],
+        ["--alias", "a", "hi"],
+        ["--serve", "0", "--schema", "a.json"],
+        ["--schema", "/nowhere/a.json", "hi"],
+    ):
+        cli(exe, *args, error=True)
+    assert "--schema expects a file" in cli(exe, "--schema", "", "hi", error=True)
+    nowhere = cli([exe[0]], "--model", "/nowhere/a.gguf", "hi", error=True)
+    assert "no model at '/nowhere/a.gguf'" in nowhere
+    assert "--schema FILE" in cli(exe, "--help", "--schema", "/nowhere/a.json")
+    presets = json.loads(cli([exe[0]], "--list-models", "--json"))
+    assert all(set(item) == {"name", "path"} for item in presets)
+    info = json.loads(cli(exe, "--inspect", "--json"))
+    assert info["parameters"] > 0
+    print(
+        f"Loaded metadata for {info['architecture']} with {info['parameters']} parameters"
+    )
+    tokens = json.loads(cli(exe, "--tokenize", "--stdin", text="🦙\nOlá"))
+    assert len(tokens) > 1 and min(tokens) >= 0 and max(tokens) < info["vocab_size"]
+    chat = [
+        json.loads(line)
+        for line in cli(
+            exe,
+            "--chat",
+            "--json",
+            "-n",
+            str(CAP),
+            text=f"{QUESTION}\nRepeat it.\n/reset\n{QUESTION}\n/exit\nIgnored\n",
+        ).splitlines()
+    ]
+    assert len(chat) == 3 and chat[0]["text"]
+    assert json.loads(cli(exe, "--tokenize-chat", QUESTION)) == chat[0]["input_ids"]
+    assert chat[0]["cached_tokens"] == chat[2]["cached_tokens"] == 0
+    assert chat[1]["cached_tokens"] > 0
+    assert chat[0]["output_ids"] == chat[2]["output_ids"]
+    assert cli(exe, "--stdin", "-n", str(CAP), text=QUESTION) == chat[0]["text"] + "\n"
+    prompts = f"{QUESTION}\n\n/exit\n \n{QUESTION}\n"
+    output = cli(exe, "--batch", "-n", "4", text=prompts)
+    batch = [json.loads(line) for line in output.splitlines()]
+    assert len(batch) == 3 and all(row["cached_tokens"] == 0 for row in batch)
+    assert batch[0]["input_ids"] == batch[2]["input_ids"] == chat[0]["input_ids"]
+    assert batch[0]["output_ids"] == batch[2]["output_ids"] == chat[0]["output_ids"][:4]
+    exhausted = json.loads(cli(exe, "--raw", "--ctx", "2", "--json", "Hello"))
+    assert exhausted["finish_reason"] == "context" and len(exhausted["output_ids"]) == 1
+    assert "context" in cli(exe, "--ctx", "2", QUESTION, error=True)
+    sampled = cli(
+        exe,
+        "--chat",
+        "--json",
+        "--temperature",
+        "0.8",
+        "--top-k",
+        "10",
+        "--seed",
+        "17",
+        "-n",
+        "8",
+        text="Tell a story.\n/reset\nTell a story.\n",
+    )
+    a, b = map(json.loads, sampled.splitlines())
+    assert len(a["output_ids"]) and a["output_ids"] == b["output_ids"]
+    with tempfile.TemporaryDirectory() as folder:
+        file = Path(folder, "schema.json")
+        for text, message in (
+            ("", f"{file} is empty"),
+            ("{", f"near byte 1 of {file}"),
+            ("{} {}", f"{file} has more than one schema"),
+            ('{"type":"text"}', "unknown type 'text' at #"),
+            ('{"minimum":"3"}', f"near byte 11 of {file}"),
+            ("false", "no value fits the schema"),
+        ):
+            file.write_text(text)
+            assert message in cli(exe, "--schema", str(file), "hi", error=True), text
+        file.write_text(json.dumps(SCHEMA))
+        rule = ["--schema", str(file), "--temperature", "1.5", "--seed"]
+        for seed in "123":
+            check_place(cli(exe, *rule, seed, "Describe Recife as JSON."))
+        rows = cli(exe, *rule, "4", "--chat", "--json", text="Recife?\nAnd Natal?\n")
+        assert len(rows.splitlines()) == 2
+        for row in map(json.loads, rows.splitlines()):
+            assert row["finish_reason"] == "stop" and row["stop_id"] is None
+            check_place(row["text"])
+        file.write_text('{"type":"string","minLength":2000}')
+        for limit, reason in ((["-n", "5"], "length"), (["--ctx", "64"], "context")):
+            cut = cli(exe, "--schema", str(file), *limit, "--json", "Tell a story.")
+            assert json.loads(cut)["finish_reason"] == reason
+    print(
+        "Passed CLI flags, Unicode, context bounds, chat cache, reset, seeded sampling and schemas"
+    )
+    return chat
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--metal", action="store_true", help="test GPU inference")
+    parser.add_argument("--bin", type=Path, default=ROOT / "blood-runner")
+    parser.add_argument("--model", help="preset name or local path")
+    args = parser.parse_args()
+    exe = [args.bin.resolve()]
+    if args.model:
+        exe += ["--model", args.model]
+    if args.metal:
+        exe.append("--metal")
+    turns = check_cli(exe)
+    with server(exe) as (port, _):
+        check_api(port, turns)
+        check_json(port)
+        check_connections(port)
+        taken = cli(exe, "--serve", str(port), error=True)
+        assert f"cannot listen on port {port}" in taken
+    with server(exe, "--alias", "small,default_model", "--stats") as (port, log):
+        check_names(port, log)
+    print("Passed. Test server stopped.")

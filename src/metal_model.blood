@@ -1,0 +1,240 @@
+namespace brunner
+
+@derive(Copy)
+priv struct FileRows {
+    priv base: u64
+    priv stride: u64
+}
+
+@derive(Copy)
+priv struct GpuMatrix {
+    priv data: GpuObject
+    priv offset: u64 = 0
+    priv source: Option<FileRows> = .None
+    priv kind: u32
+    priv rows: u64
+    priv cols: u64
+}
+
+priv struct GpuAttention {
+    priv q: GpuMatrix
+    priv k: GpuMatrix
+    priv v: GpuMatrix
+    priv q_param: GpuObject
+    priv k_param: GpuObject
+    priv v_bias: GpuObject
+    priv out: GpuMatrix
+}
+
+priv enum GpuMixer {
+    Full { weights: GpuAttention }
+    Delta { weights: GpuDelta }
+}
+
+priv struct GpuLayer {
+    priv norm: GpuObject
+    priv mixer: GpuMixer
+    priv mid: GpuObject
+    priv gate: GpuMatrix
+    priv up: GpuMatrix
+    priv down: GpuMatrix
+}
+
+@derive(Copy)
+priv struct Kernels {
+    priv embed: GpuObject
+    priv norm: GpuObject
+    priv activate: GpuObject
+    priv copy: GpuObject
+    priv best_groups: GpuObject
+    priv best_token: GpuObject
+}
+
+// All buffers use shared Metal storage. Those for the inputs of a product hold
+// whole tiles of 64 tokens.
+priv struct GpuSession {
+    priv queue: GpuObject
+    priv kernel: Kernels
+    priv hybrid: Option<GpuHybrid>
+    priv qwen4: Option<GpuQwen4>
+    priv small: Option<GpuSmall>
+    priv sparse: Option<SparseAttention>
+    // The weights that stay in their file, including the experts in use.
+    priv held: Option<GpuObject> = .None
+    priv token: GpuMatrix
+    priv layers: Vec<GpuLayer>
+    priv final_norm: GpuObject
+    priv classifier: GpuMatrix
+    priv batch: u64
+    priv capacity: u64
+    priv state: GpuObject
+    priv normalized: GpuObject
+    priv q: GpuObject
+    priv keys: GpuObject
+    priv values: GpuObject
+    priv attention: GpuObject
+    priv rotary: GpuObject
+    priv gate: GpuObject
+    priv up: GpuObject
+    priv logits: GpuObject
+    // The best token of each row of logits.
+    priv best: GpuObject
+}
+
+priv fn kernels(device: GpuObject, lib: GpuObject) -> Kernels needs { Metal, TextSystem } fails { Problem } {
+    Kernels {
+        embed: gpu_pipeline(device, lib, "embed_tokens")?
+        norm: gpu_pipeline(device, lib, "rms")?
+        activate: gpu_pipeline(device, lib, "activate")?
+        copy: gpu_pipeline(device, lib, "copy_floats")?
+        best_groups: gpu_pipeline(device, lib, "best_groups")?
+        best_token: gpu_pipeline(device, lib, "best_token")?
+    }
+}
+
+priv fn gpu_matrix(d: GpuObject, src: Source, name: str, rows: u64, cols: u64) -> GpuMatrix needs { Metal, std.Unsafe } fails { Problem } {
+    let spec = tensor(src.index, name, rows, cols, 1)?
+    if rows*cols > 4294967295 { fail Problem { message: "matrix too large for Metal indexing" } }
+    let kind = gpu_code(spec.format)
+    let .Some(file) = src.file else {
+        return GpuMatrix { data: gpu_upload(d, src.data[spec.offset..spec.end])?, kind, rows, cols }
+    }
+    let data = gpu_pages(d, file, spec.offset, spec.end-spec.offset, name)?
+    if src.held is .Some(set) { Metal.include(set, data.0) }
+    GpuMatrix { data: data.0, offset: data.1, kind, rows, cols }
+}
+
+// A buffer over part of the mapped file, and where the part starts in it. The
+// buffer consists of whole pages, so it also covers a little of the neighbors.
+// The last page may extend past the end of the file, where it reads as zeros.
+priv fn gpu_pages(d: GpuObject, file: ModelFile, at: u64, bytes: u64, name: str) -> (GpuObject, u64) needs { Metal, std.Unsafe } fails { Problem } {
+    let page: u64 = 16384
+    let start = at/page*page
+    let size = (at+bytes-start+page-1)/page*page
+    if size > Metal.max_buffer(d) { fail Problem { message: "$name does not fit a Metal buffer" } }
+    (owned_gpu(Metal.mapped(d, file.start.byte_add(start), size, 0, .None), "map $name")?, at-start)
+}
+
+// Decode a small tensor that the kernels read as floats.
+priv fn gpu_values(src: Source, name: str, rows: u64, cols: u64) -> Vec<f32> needs { Metal, std.Unsafe } fails { Problem } {
+    let .Some(file) = src.file else { return read_weight(src, name, rows, cols)? }
+    let spec = tensor(src.index, name, rows, cols)?
+    let size = spec.end-spec.offset
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    let _ = Metal.fetch(mut bytes, file.start.byte_add(spec.offset), size)
+    spec.offset = 0
+    spec.end = size
+    decode_tensor(bytes, spec)?
+}
+
+priv fn gpu_vector(d: GpuObject, src: Source, name: str, length: u64, offset: bool = false) -> GpuObject needs { Metal, std.Unsafe } fails { Problem } {
+    let values = gpu_values(src, name, length, 0)?
+    if offset {
+        for i in 0..values.len() { values[i] += 1.0 }
+    }
+    gpu_floats(d, values)?
+}
+
+priv fn gpu_mixer(d: GpuObject, src: Source, c: Config, i: u64, p: str, norm: GpuObject) -> GpuMixer needs { Metal, std.Unsafe } fails { Problem } {
+    if c.hybrid is .Some(h) {
+        if is_delta_layer(h, i) { return .Delta { weights: gpu_delta_weights(d, src, c, h, "$p.linear_attn")? } }
+    }
+    let gated = c.hybrid.is_some()
+    let a = "$p.self_attn"
+    let q = c.heads*c.head_dim
+    let kv = c.kv_heads*c.head_dim
+    .Full { weights: GpuAttention {
+        q: gpu_matrix(d, src, "$a.q_proj.weight", if gated { 2*q } else { q }, c.width)?
+        k: gpu_matrix(d, src, "$a.k_proj.weight", kv, c.width)?
+        v: gpu_matrix(d, src, "$a.v_proj.weight", kv, c.width)?
+        q_param: if c.qk_norm { gpu_vector(d, src, "$a.q_norm.weight", c.head_dim, gated)? } else { gpu_vector(d, src, "$a.q_proj.bias", q)? }
+        k_param: if c.qk_norm { gpu_vector(d, src, "$a.k_norm.weight", c.head_dim, gated)? } else { gpu_vector(d, src, "$a.k_proj.bias", kv)? }
+        v_bias: if c.qk_norm { norm } else { gpu_vector(d, src, "$a.v_proj.bias", kv)? }
+        out: gpu_matrix(d, src, "$a.o_proj.weight", c.width, q)?
+    } }
+}
+
+priv fn gpu_layer(d: GpuObject, src: Source, c: Config, i: u64, p: str) -> GpuLayer needs { Metal, std.Unsafe } fails { Problem } {
+    let norm = gpu_vector(d, src, "$p.input_layernorm.weight", c.width, c.hybrid.is_some())?
+    GpuLayer {
+        norm
+        mixer: gpu_mixer(d, src, c, i, p, norm)?
+        mid: gpu_vector(d, src, "$p.post_attention_layernorm.weight", c.width, c.hybrid.is_some())?
+        gate: gpu_matrix(d, src, "$p.mlp.gate_proj.weight", c.hidden, c.width)?
+        up: gpu_matrix(d, src, "$p.mlp.up_proj.weight", c.hidden, c.width)?
+        down: gpu_matrix(d, src, "$p.mlp.down_proj.weight", c.width, c.hidden)?
+    }
+}
+
+priv fn gpu_session(move src: Source, c: Config, capacity: u64, copies: u64 = COPIES, draft: bool = true, tiles: bool = true) -> GpuSession needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    let d = owned_gpu(Metal.acquire(), "find a GPU on this Mac")?
+    let queue = owned_gpu(Metal.queue(d), "create command queue")?
+    if src.file.is_some() { src.held = .Some(gpu_set(d)?) }
+    let nested = if c.hybrid is .Some(h) { h.nested } else { false }
+    let prefix = if nested { "model.language_model" } else { "model" }
+    let token = if c.qwen4 { q4_embeddings(d, src, c, capacity)? }
+        else { gpu_matrix(d, src, "$prefix.embed_tokens.weight", c.vocab, c.width)? }
+    let classifier = if c.tied { token } else { gpu_matrix(d, src, if c.qwen4 { "output.weight" } else { "lm_head.weight" }, c.vocab, c.width)? }
+    let layers: Vec<GpuLayer> = []
+    if !c.qwen4 {
+        for i in 0..c.layers { layers.push(gpu_layer(d, src, c, i, "$prefix.layers.$i")?) }
+    }
+    let shapes = if c.qwen4 { SmallShapes {} } else { small_shapes(c, layers, classifier, tiles && has_tiles(d)) }
+    let lib = if c.qwen4 { q4_library(d)? } else { small_library(d, c, shapes)? }
+    let room = (capacity+63)/64*64
+    let batch = std.num.min(if c.qwen4 { Q4_BATCH } else { SMALL_BATCH }, room)
+    let step = std.num.min(if c.qwen4 { Q4_STEP } else { SMALL_BATCH }, room)
+    let q = step*c.heads*c.head_dim
+    let qwen4: Option<GpuQwen4> = if c.qwen4 { .Some(q4_session(d, lib, src, c, step, batch, capacity, classifier, copies, draft)?) } else { .None }
+    // The layers with attention, then the block that guesses.
+    let full: Vec<u64> = []
+    for i in 0..c.layers { if !(c.hybrid is .Some(h) && is_delta_layer(h, i)) { full.push(i) } }
+    if qwen4 is .Some(q) { if q.draft.is_some() { full.push(c.layers) } }
+    // Prompts read whole blocks of 128 keys, even at the end.
+    let cache = (capacity*full.len()+128)*c.kv_heads*c.head_dim
+    if !c.qwen4 { cache /= 2 }
+    let final_norm = if qwen4 is .Some(moe) { moe.head.norm } else {
+        gpu_vector(d, src, "$prefix.norm.weight", c.width, c.hybrid.is_some())?
+    }
+    GpuSession {
+        queue
+        qwen4: move qwen4
+        small: if c.qwen4 { .None } else { .Some(small_session(d, lib, c, shapes, batch)?) }
+        held: src.held
+        sparse: if c.qwen4 { .Some(qsa_session(d, lib, src, full, capacity, step)?) } else { .None }
+        kernel: kernels(d, lib)?
+        hybrid: if c.hybrid is .Some(h) { .Some(gpu_hybrid(d, c, h, step, copies)?) } else { .None }
+        token
+        layers: move layers
+        final_norm
+        classifier
+        batch
+        capacity
+        state: gpu_buffer(d, batch*c.width)?
+        normalized: gpu_buffer(d, batch*c.width)?
+        q: gpu_buffer(d, q)?
+        keys: gpu_buffer(d, cache)?
+        values: gpu_buffer(d, cache)?
+        attention: gpu_buffer(d, q)?
+        rotary: gpu_floats(d, rotary_table(rotary_width(c), c.theta, capacity))?
+        gate: gpu_buffer(d, batch*c.hidden)?
+        up: gpu_buffer(d, batch*c.hidden)?
+        logits: gpu_buffer(d, 2*c.vocab)?
+        best: gpu_buffer(d, 2*best_words(c.vocab))?
+    }
+}
+
+priv fn load_gpu(dir: str, c: Config, mut state: Session) -> Model
+    needs { std.sys.Fs, Metal, TextSystem, std.Unsafe } fails { Problem, std.sys.IoError, std.os.Errno, std.json.Bad } {
+    let gg = dir.ends_with(".gguf")
+    let file = if gg { dir.clone() } else { hf_weight_file(dir)? }
+    let mapping = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file))?
+    defer std.ReadMap.close(move mapping)?
+    let data = mapping.view_of()
+    if data.len() > 8589934592 { fail Problem { message: "Metal checkpoint exceeds 8 GiB" } }
+    let index = if gg { gg_weights(data, data.len())? } else { index_weights(data, c.hybrid.is_some())? }
+    let parameters = index.elements
+    let src = Source { data, index: move index, inspect: false }
+    state.gpu = .Some(gpu_session(move src, c, state.capacity, state.copies.len())?)
+    Model { config: c.clone(), embedding: [], layers: [], norm: [], classifier: [], parameters }
+}

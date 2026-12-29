@@ -1,0 +1,15 @@
+namespace brunner
+
+test "safetensors reads two bfloat16 values" {
+    let header = r#"{"v":{"dtype":"BF16","data_offsets":[0,4],"shape":[2]}}"#
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(header.len())
+    b.push_str(header)
+    b.push_u16_le(16256)
+    b.push_u16_le(49152)
+    let idx = index_weights(b)?
+    let got = decode_tensor(b, tensor(idx, "v", 2, 0)?)?
+    assert got[0] == 1.0
+    assert got[1] == -2.0
+    assert (try tensor(idx, "v", 1, 2)).is_err()
+}

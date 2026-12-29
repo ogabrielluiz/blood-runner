@@ -1,0 +1,250 @@
+namespace brunner
+
+priv const HELP: str = """
+Blood Runner • Local Qwen inference
+
+  blood-runner "Give one example of a prime number."
+  blood-runner --model PATH --chat
+  blood-runner --serve 8080
+  blood-runner --raw --max-tokens 32 "Once upon a time"
+  blood-runner --stdin < prompt.txt
+
+  --model PATH       Hugging Face directory, Qwen GGUF file or local short name
+                     Defaults to BLOOD_MODEL or the first installed preset
+  --list-models      Show detected qwen2.5, qwen3, qwen3.5 and qwen4 presets
+  --inspect          Check model layout and print metadata without running inference
+  --tokenize         Print token IDs for the unformatted text
+  --tokenize-chat    Print the full token IDs for a first user turn
+  --batch            Run independent prompts from stdin, one JSON reply per line
+  --chat             Keep a conversation in memory. Use /reset or /exit on their own lines
+  --serve PORT       Serve /v1/chat/completions on 127.0.0.1 (0 picks a free port)
+  --alias NAMES      Model names for --serve to answer to, separated by commas
+                     (default blood-runner)
+  --stdin            Read a single prompt to EOF, up to 1 MiB
+  --system TEXT      Override the system message
+  --raw              Plain continuation, no chat formatting
+  --schema FILE      Keep every reply to the JSON schema in this file
+  -n, --max-tokens N Maximum sampled tokens per turn. Defaults to 128, or with
+                     --serve or --schema to the rest of the context
+  --ctx N            Total session capacity in tokens (default 2048)
+  --temperature T    0 for greedy, up to 5 for sampling (default 0)
+  --top-k N          Sample among the top 1 to 256 tokens (default 40)
+  --seed N           Random seed for sampling (default 42)
+  --metal            Run on the Apple GPU with packed weights
+  --resident-layers N  Memory for Qwen4 experts, as a number of layers (0 to 40)
+                     of 428 MiB each, at least 600 MiB. Defaults to what fits
+  --no-draft         Do not let Qwen4 guess the next token ahead of time. The text
+                     is the same either way
+  --stats            Write load and generation timings to stderr
+  --json             Emit JSON with token IDs and timings, one object per turn
+  -h, --help         Show this help
+
+"""
+
+@derive(Copy)
+priv enum TokenMode { Plain, Chat }
+
+priv struct Options {
+    priv dir: str = ""
+    priv prompt: str = ""
+    priv system: Option<str> = .None
+    priv raw: bool = false
+    priv chat: bool = false
+    priv batch: bool = false
+    priv port: Option<u16> = .None
+    priv names: Vec<str> = ["blood-runner"]
+    priv stdin: bool = false
+    priv inspect: bool = false
+    priv list: bool = false
+    priv tokenize: Option<TokenMode> = .None
+    priv metal: bool = false
+    priv stats: bool = false
+    priv json: bool = false
+    priv help: bool = false
+    priv schema_file: Option<str> = .None
+    priv schema: Option<Schema> = .None
+    priv limit: u64 = 128
+    priv capacity: u64 = 2048
+    priv resident: Option<u64> = .None
+    priv draft: bool = true
+    priv temperature: f32 = 0.0
+    priv top_k: u64 = 40
+    priv seed: u64 = 42
+}
+
+priv fn number(flag: str, value: str) -> u64 fails { Problem } {
+    std.num.parse_u64(value) catch {
+        std.Malformed { .. } | std.Overflow { .. } => { fail Problem { message: "$flag expects an unsigned integer" } }
+    }
+}
+
+priv fn parse_options(args: [str]) -> Options fails { Problem } {
+    let opts = Options {}
+    let positional = false
+    let seen_prompt = false
+    let renamed = false
+    let limit: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if !positional && flag == "--" { positional = true; continue }
+        if positional || !flag.starts_with("-") {
+            if seen_prompt { fail Problem { message: "quote the prompt as a single argument" } }
+            opts.prompt = flag.clone()
+            seen_prompt = true
+            continue
+        }
+        match flag {
+            "--help" | "-h" => { opts.help = true }
+            "--list-models" => { opts.list = true }
+            "--inspect" => { opts.inspect = true }
+            "--tokenize" | "--tokenize-chat" => {
+                if opts.tokenize.is_some() { fail Problem { message: "choose one tokenization mode" } }
+                opts.tokenize = if flag == "--tokenize-chat" { .Some(.Chat) } else { .Some(.Plain) }
+            }
+            "--raw" => { opts.raw = true }
+            "--batch" => { opts.batch = true; opts.json = true }
+            "--chat" => { opts.chat = true }
+            "--stdin" => { opts.stdin = true }
+            "--metal" => { opts.metal = true }
+            "--no-draft" => { opts.draft = false }
+            "--stats" => { opts.stats = true }
+            "--json" => { opts.json = true }
+            "--model" | "--serve" | "--alias" | "--schema" | "--resident-layers" | "--system" | "--temperature" | "--ctx" | "--max-tokens" | "-n" | "--top-k" | "--seed" => {
+                if i == args.len() { fail Problem { message: "$flag requires a value" } }
+                let arg = args[i]
+                i += 1
+                match flag {
+                    "--serve" => {
+                        let port = number(flag, arg)?
+                        if port > 65535 { fail Problem { message: "port must be between 0 and 65535" } }
+                        opts.port = .Some(port.to_u16())
+                    }
+                    "--alias" => {
+                        renamed = true
+                        opts.names.clear()
+                        for name in arg.split(",") {
+                            if name.is_empty() { fail Problem { message: "--alias expects names with commas between them" } }
+                            opts.names.push(name.clone())
+                        }
+                    }
+                    "--schema" => {
+                        if arg.is_empty() { fail Problem { message: "--schema expects a file" } }
+                        opts.schema_file = .Some(arg.clone())
+                    }
+                    "--model" => { opts.dir = arg.clone() }
+                    "--system" => { opts.system = .Some(arg.clone()) }
+                    "--temperature" => {
+                        let value = std.num.parse_f64(arg) catch {
+                            std.Malformed { .. } => { fail Problem { message: "invalid temperature" } }
+                        }
+                        if !std.f64.is_finite(value) || value < 0.0 || value > 5.0 {
+                            fail Problem { message: "temperature must be in [0, 5]" }
+                        }
+                        opts.temperature = value.to_f32()
+                    }
+                    "--resident-layers" => {
+                        let count = number(flag, arg)?
+                        if count > 40 { fail Problem { message: "--resident-layers must be between 0 and 40" } }
+                        opts.resident = .Some(count)
+                    }
+                    "--ctx" => { opts.capacity = number(flag, arg)? }
+                    "--top-k" => { opts.top_k = number(flag, arg)? }
+                    "--seed" => { opts.seed = number(flag, arg)? }
+                    _ => { limit = .Some(number(flag, arg)?) }
+                }
+            }
+            _ => { fail Problem { message: "unknown argument $flag, see --help" } }
+        }
+    }
+    if args.is_empty() { opts.help = true }
+    if opts.help { return move opts }
+    let formatted = opts.schema_file.is_some()
+    opts.limit = limit ?? (if formatted || opts.port.is_some() { opts.capacity } else { 128 })
+    if opts.capacity == 0 || opts.capacity > 32768 || opts.limit == 0 || opts.limit > 32768 {
+        fail Problem { message: "--ctx and --max-tokens must be between 1 and 32768" }
+    }
+    if opts.top_k == 0 || opts.top_k > 256 { fail Problem { message: "--top-k must be between 1 and 256" } }
+    if opts.batch && (opts.list || opts.stdin || opts.chat || opts.port.is_some() || opts.tokenize.is_some() || opts.inspect || seen_prompt) {
+        fail Problem { message: "--batch takes independent prompts on stdin" }
+    }
+    if formatted && (opts.list || opts.port.is_some() || opts.tokenize.is_some() || opts.inspect) {
+        fail Problem { message: "--schema is for replies on the command line. With --serve, requests bring their own" }
+    }
+    if renamed && opts.port.is_none() { fail Problem { message: "--alias is for --serve" } }
+    if opts.list {
+        if seen_prompt || opts.port.is_some() || opts.resident.is_some() || !opts.draft || opts.chat || opts.inspect || opts.tokenize.is_some() ||
+            opts.raw || opts.stdin || opts.system.is_some() || !opts.dir.is_empty() {
+            fail Problem { message: "--list-models takes no input or model" }
+        }
+        return move opts
+    }
+    if opts.port.is_some() && (seen_prompt || opts.chat || opts.inspect || opts.tokenize.is_some() || opts.raw || opts.stdin || opts.json) {
+        fail Problem { message: "--serve requires a port and accepts no prompt or other input or output modes" }
+    }
+    if opts.chat && (opts.raw || opts.stdin || opts.tokenize.is_some() || opts.inspect || seen_prompt) {
+        fail Problem { message: "--chat takes one user message per line, without --raw, --stdin or a prompt argument" }
+    }
+    if opts.inspect && (opts.stdin || opts.tokenize.is_some() || opts.raw || seen_prompt) {
+        fail Problem { message: "--inspect takes only the model and output options" }
+    }
+    if opts.raw && opts.tokenize is .Some(.Chat) { fail Problem { message: "--tokenize-chat requires chat formatting" } }
+    if opts.system.is_some() && (opts.raw || opts.tokenize is .Some(.Plain) || opts.inspect) {
+        fail Problem { message: "--system requires chat formatting" }
+    }
+    if opts.stdin && seen_prompt { fail Problem { message: "choose --stdin or a prompt argument" } }
+    if !seen_prompt && !opts.stdin && !opts.batch && !opts.chat && !opts.inspect && !opts.port.is_some() {
+        fail Problem { message: "provide a prompt, --stdin, --chat or --serve" }
+    }
+    move opts
+}
+
+@derive(std.Json)
+priv struct Preset {
+    priv name: str
+    priv path: str
+}
+
+priv fn installed_models() -> Vec<Preset> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let hf_home = std.sys.Env.var("HF_HOME") ?? "$home/.cache/huggingface"
+    let cache = std.sys.Env.var("HF_HUB_CACHE") ?? "$hf_home/hub"
+    let small = "$cache/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
+    let hybrid = "$cache/models--Qwen--Qwen3.5-0.8B/snapshots/2fc06364715b967f1860aea9cf38778875588b17"
+    let gguf_file = "models/Qwen3-0.6B-Q4_K_M.gguf"
+    let choices: Vec<Preset> = []
+    if std.sys.Fs.exists("$small/model.safetensors")? && std.sys.Fs.exists("$small/config.json")? &&
+        std.sys.Fs.exists("$small/tokenizer.json")? {
+        choices.push(Preset { name: "qwen2.5", path: move small })
+    }
+    if std.sys.Fs.exists("$hybrid/model.safetensors-00001-of-00001.safetensors")? &&
+        std.sys.Fs.exists("$hybrid/model.safetensors.index.json")? && std.sys.Fs.exists("$hybrid/config.json")? &&
+        std.sys.Fs.exists("$hybrid/tokenizer.json")? {
+        choices.push(Preset { name: "qwen3.5", path: move hybrid })
+    }
+    if std.sys.Fs.exists(gguf_file)? { choices.push(Preset { name: "qwen3", path: move gguf_file }) }
+    let large = "$home/Models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS"
+    let first = "$large-00001-of-00002.gguf"
+    if std.sys.Fs.exists(first)? && std.sys.Fs.exists("$large-00002-of-00002.gguf")? {
+        choices.push(Preset { name: "qwen4", path: move first })
+    }
+    move choices
+}
+
+priv fn model_directory(dir: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let chosen = if dir.is_empty() { std.sys.Env.var("BLOOD_MODEL") ?? "" } else { dir.clone() }
+    let names: Vec<str> = ["qwen2.5", "qwen3", "qwen3.5", "qwen4"]
+    if !chosen.is_empty() && !names.contains(chosen) {
+        if !std.sys.Fs.exists(chosen)? {
+            fail Problem { message: "there is no model at '$chosen'. Give the path of a GGUF file or a Hugging Face folder, or one of the names ${std.text.join(names, ", ")}" }
+        }
+        return move chosen
+    }
+    let local = installed_models()?
+    for entry in local {
+        if chosen.is_empty() || entry.name == chosen { return entry.path.clone() }
+    }
+    if chosen.is_empty() { fail Problem { message: "no model found, get a small one with tools/get-qwen3.sh or pass --model PATH" } }
+    fail Problem { message: "model $chosen is not in its usual place, get it as the README says or pass --model PATH" }
+}

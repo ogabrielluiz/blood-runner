@@ -1,0 +1,318 @@
+namespace brunner
+
+test "Qwen4 routes the top eight logits deterministically and renormalizes" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let k = q4_kernels(b.d, b.lib)?
+        let scores: Vec<f32> = Vec.filled(512, -30.0)
+        for i in 0..8 { scores[256+(7-i)*33] = (1000-i).to_f32() }
+        let out = gpu_buffer(b.d, 32)?
+        let cmd = gpu_command(b.queue)?
+        Metal.bind(cmd.1, gpu_floats(b.d, scores)?, 0, 0)
+        Metal.bind(cmd.1, out, 0, 1)
+        dispatch(cmd.1, k.route, Args {}, 2, 1, 32)
+        complete_gpu(cmd.0, cmd.1)?
+        let routes: Vec<f32> = Vec.filled(32, 0.0)
+        gpu_output(out, mut routes)
+        let sum: f32 = 0.0
+        for i in 0..8 {
+            assert routes[2*i].to_bits().to_u64() == i
+            assert routes[2*i+1] == 0.125
+            assert routes[16+2*i].to_bits().to_u64() == (7-i)*33
+            sum += routes[17+2*i]
+        }
+        assert std.f32.abs(sum-1.0) < 0.00001
+        assert std.f32.abs(routes[17]-0.6323327) < 0.00001
+    }
+}
+
+// Three synthetic blocks checked against libggml-base of llama.cpp b13005.
+test "IQ4 nonlinear embeddings and multi-scale experts decode exactly" {
+    let raw = quant_bytes(.IQ4XS, 18)
+    let dst: Vec<f32> = Vec.filled(96, 0.0)
+    unpack_iq4(raw, mut dst, false)
+    let bits = std.bytes.Bytes.new()
+    for x in dst { bits.push_u32_le(x.to_bits()) }
+    assert std.hash.crc32(bits.view_of()) == 0xed32f30e
+    assert unpack_crc(.IQ4XS, 136, 256)? == 0x1ab83602
+}
+
+test "Qwen4 PLE hashes past the prefill boundary and cuts history at EOS" {
+    let table = PleTable {
+        start: 0, end: 0
+        multipliers: [23703573157769, 20109073645365, 8052911324071]
+        offsets: [0, 0, 0, 0, 0, 0, 0, 0, 80000960]
+        sizes: [10000019, 1, 1, 1, 1, 1, 1, 1, 10000223]
+    }
+    let ids: Vec<u64> = [248045, 8678, 198, 248044, 42]
+    assert ple_row(table, ids, 0, 0) == 9099422
+    assert ple_row(table, ids, 0, 8) == 89441606
+    assert ple_row(table, ids, 1, 8) == 85866329
+    assert ple_row(table, ids, 2, 0) == 6288163
+    assert ple_row(table, ids, 2, 8) == 82513618
+    assert ple_row(table, ids, 4, 8) == 89619142
+    assert ple_row(table, ids, 4, 8) == ple_row(table, [42], 0, 8)
+}
+
+test "Qwen4 enforces architecture, context, file and residency limits" {
+    let c = tiny_config()
+    c.qwen4 = true
+    c.limit = 1048576
+    assert (try session(c, 32769, true)).is_err()
+    assert (try session(c, 128, false)).is_err()
+    assert (try qwen4_config([])).is_err()
+    assert (try q4_second("model-00002-of-00002.gguf")).is_err()
+    assert q4_second("my model-00001-of-00002.gguf")? == "my model-00002-of-00002.gguf"
+    assert (try parse_options(["--resident-layers", "41", "hi"])).is_err()
+    let opts = parse_options(["--resident-layers", "0", "--metal", "hi"])?
+    assert (opts.resident ?? 1) == 0
+}
+
+test "Metal QSA picks 512 causal pools with ties at the boundary and at 32K" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let k = gpu_pipeline(b.d, b.lib, "qsa_select")?
+        let activations: Vec<f32> = []
+        for i in 0..8*8192 {
+            // Ties across SIMD groups, including rows of all zeros.
+            let v: f32 = if (i/8192)%2 == 0 { 0.0 } else { (i%29).to_f32() }
+            activations.push(v)
+        }
+        let input = gpu_floats(b.d, activations)?
+        let out = gpu_buffer(b.d, 8*512)?
+        let bits = gpu_buffer(b.d, 8*256)?
+        let starts: Vec<u64> = [2051, 4091, 32760]
+        for pos in starts {
+            let cmd = gpu_command(b.queue)?
+            Metal.bind(cmd.1, input, 0, 0)
+            Metal.bind(cmd.1, out, 0, 1)
+            Metal.bind(cmd.1, bits, 0, 2)
+            dispatch(cmd.1, k, Args { a: pos.to_u32(), b: 8192, c: 256 }, 8, 1, 256)
+            complete_gpu(cmd.0, cmd.1)?
+            let indices: Vec<f32> = Vec.filled(512*8, 0.0)
+            gpu_output(out, mut indices)
+            let chosen: Vec<f32> = Vec.filled(8*256, 0.0)
+            gpu_output(bits, mut chosen)
+            for t in 0..8 {
+                let visible = (pos+t+1)/4
+                let take: Vec<bool> = Vec.filled(visible, false)
+                let left: u64 = 512
+                for rev in 0..29 {
+                    for i in 0..visible {
+                        if left > 0 && activations[t*8192+i] == (28-rev).to_f32() {
+                            take[i] = true
+                            left -= 1
+                        }
+                    }
+                }
+                let slot: u64 = 0
+                for i in 0..visible {
+                    assert ((chosen[t*256+i/32].to_bits() >> (i%32).to_u32()) & 1 == 1) == take[i]
+                    if take[i] {
+                        assert indices[t*512+slot].to_bits().to_u64() == i
+                        slot += 1
+                    }
+                }
+                assert slot == 512
+            }
+        }
+    }
+}
+
+// The number of places if there is memory for so many experts of 2 MiB.
+priv fn places(free: u64, layers: Option<u64>) -> u64 fails { Problem } {
+    expert_places((2454+2*free)*1048576, 2454*1048576, 2*1048576, 10240, layers)?
+}
+
+test "experts get the memory that is left, down to a layer and a half" {
+    assert places(8000, .None)? == 8000-512 && places(10752, .None)? == 10240 && places(20000, .None)? == 10240
+    // Without room for the spare GiB one layer still works. Less does not.
+    assert places(900, .None)? == 388 && places(896, .None)? == 384 && places(384, .None)? == 384
+    assert (try places(383, .None)).is_err() && (try expert_places(0, 1048576, 2*1048576, 10240, .None)).is_err()
+    // An explicit number of layers may use the last GiB, but no more.
+    assert places(8000, .Some(0))? == 384 && places(8000, .Some(31))? == 7936 && places(20000, .Some(40))? == 10240
+    assert (try places(8000, .Some(32))).is_err()
+}
+
+// Partial rows, partial token tiles, a submatrix and a nonzero output
+// offset exercise the layout used for QKV splits and KV cache writes.
+test "Qwen4 matrix tiles agree with independent unpacked dots" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let k = tile_kernels(b.d, b.lib, [0, 8, 13, 14, 30])?
+        let cases: Vec<(Format, u64, u64, u64)> = [
+            (.Q8, 34, 32, 107), (.Q5K, 176, 256, 107), (.Q6K, 210, 256, 107), (.BF16, 2, 1, 107), (.F32, 4, 1, 64)
+        ]
+        let n: u64 = 70
+        let cols: u64 = 512
+        let input: Vec<f32> = []
+        // Two whole tiles of tokens. The rows after the last token are not numbers.
+        for j in 0..128*cols { input.push(if j < n*cols { ((j*7+j/11+3)%19).to_f32()-9.0 } else { std.f32.NAN }) }
+        let x = gpu_floats(b.d, input)?
+        for item in cases {
+            let rows = item.3
+            let stride = item.1*(cols/item.2)
+            let data: Vec<u8> = if item.1 > 4 { quant_bytes(item.0, item.1, (rows+1)*(cols/item.2)) } else { [] }
+            if item.1 <= 4 {
+                for j in 0..(rows+1)*cols {
+                    let bits = ((((j*29+j/7)%61).to_f32()-30.0)/64.0).to_bits()
+                    for b in (4-item.1)..4 { data.push(((bits >> (8*b.to_u32())) & 255).to_u8()) }
+                }
+            }
+            let weights = decode_tensor(data, Tensor { offset: stride, end: data.len(), format: item.0, rows, cols })?
+            let m = GpuMatrix { data: gpu_upload(b.d, data)?, offset: stride, rows, cols, kind: gpu_code(item.0) }
+            let .Some(kernel) = tile_kernel(k, m) else { fail Problem { message: "no kernel for this format" } }
+            let actual: Vec<f32> = Vec.filled(4+rows*n+4, -2.0)
+            let y = gpu_floats(b.d, actual)?
+            let cmd = gpu_command(b.queue)?
+            encode_tiles(cmd.1, kernel, m, x, y, n, 16)
+            complete_gpu(cmd.0, cmd.1)?
+            gpu_output(y, mut actual)
+            for i in 0..4 { assert actual[i] == -2.0 && actual[rows*n+4+i] == -2.0 }
+            for t in 0..n {
+                for r in 0..rows {
+                    let dot: f32 = 0.0
+                    let size: f32 = 0.0
+                    for j in 0..cols {
+                        let v = weights[r*cols+j]*input[t*cols+j]
+                        dot += v
+                        size += std.f32.abs(v)
+                    }
+                    assert std.f32.abs(actual[4+t*rows+r]-dot) <= size*0.0005
+                }
+            }
+        }
+    }
+}
+
+// Distinct rotations only at the *first* token of two adjacent pools.
+// This catches averaging post-normalization, a shifted RoPE position,
+// rotating all 128 coordinates, or admitting an incomplete pool.
+test "QSA pools raw keys, rotates 64 channels and sums four rectified head scores" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let reduce = gpu_pipeline(b.d, b.lib, "qsa_pool")?
+        let score = gpu_pipeline(b.d, b.lib, "qsa_score")?
+        let keys: Vec<f32> = Vec.filled(2056*128, 0.0)
+        let scale: Vec<f32> = []
+        let rope: Vec<f32> = Vec.filled(2056*64, 0.0)
+        for i in 0..32 {
+            rope[2048*64+i] = 1.0
+            rope[2052*64+i+32] = 1.0
+        }
+        for i in 0..128 {
+            scale.push(1.0+i.to_f32()/256.0)
+            for j in 0..8 {
+                keys[(2048+j)*128+i] = (j+1).to_f32()*(((i*13+j*7)%19).to_f32()-9.0)
+            }
+        }
+        let eps: f32 = 0.000001
+        let expected: Vec<f32> = Vec.filled(256, 0.0)
+        let queries: Vec<f32> = []
+        for i in 0..5*512 { queries.push((((i*17+i/13)%31).to_f32()-15.0)/32.0) }
+        for p in 0..2 {
+            let mean: Vec<f32> = Vec.filled(128, 0.0)
+            let ss: f32 = 0.0
+            for j in 0..128 {
+                for k in 0..4 { mean[j] += keys[(2048+p*4+k)*128+j]*0.25 }
+                ss += mean[j]*mean[j]
+            }
+            let rms = std.f32.sqrt(ss/128.0+eps)
+            for j in 0..128 {
+                let v = mean[j]*scale[j]/rms
+                if p == 1 && j < 32 { expected[128+j+32] = v }
+                else if p == 1 && j < 64 { expected[128+j-32] = -v }
+                else { expected[p*128+j] = v }
+            }
+        }
+        let pooled: Vec<f32> = Vec.filled(514*128, 0.0)
+        let scores: Vec<f32> = Vec.filled(5*514, -1.0)
+        let out = gpu_floats(b.d, pooled)?
+        let dst = gpu_floats(b.d, scores)?
+        let cmd = gpu_command(b.queue)?
+        Metal.bind(cmd.1, gpu_floats(b.d, keys)?, 0, 0)
+        Metal.bind(cmd.1, gpu_floats(b.d, scale)?, 0, 1)
+        Metal.bind(cmd.1, gpu_floats(b.d, rope)?, 0, 2)
+        Metal.bind(cmd.1, out, 0, 3)
+        dispatch(cmd.1, reduce, Args { a: 512, b: eps.to_bits() }, 2, 1, 32)
+        Metal.bind(cmd.1, gpu_floats(b.d, queries)?, 0, 0)
+        Metal.bind(cmd.1, out, 0, 1)
+        Metal.bind(cmd.1, dst, 0, 2)
+        dispatch(cmd.1, score, Args { a: 2051, b: 514 }, 129, 5, 128)
+        complete_gpu(cmd.0, cmd.1)?
+        gpu_output(out, mut pooled)
+        gpu_output(dst, mut scores)
+        for j in 0..256 {
+            assert std.f32.abs(pooled[512*128+j]-expected[j]) < 0.00001
+        }
+        for t in 0..5 {
+            for p in 0..2 {
+                let value = scores[t*514+512+p]
+                if p == 1 && t < 4 { assert value == -1.0; continue }
+                let sum: f32 = 0.0
+                for h in 0..4 {
+                    let dot: f32 = 0.0
+                    for j in 0..128 { dot += expected[p*128+j]*queries[(t*4+h)*128+j] }
+                    if dot > 0.0 { sum += dot }
+                }
+                assert std.f32.abs(value-sum) < 0.0001
+            }
+        }
+    }
+}
+
+// Per-layer embeddings use a four-tap filter at lags 9, 6, 3, 0.
+// Supply a nonzero ring first and reuse it after a simulated reset.
+test "Qwen4 PLE convolution keeps its dilation across tiles and ignores stale state" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let kernel = gpu_pipeline(b.d, b.lib, "q4_ple_conv")?
+        let n: u64 = 17
+        let values: Vec<f32> = []
+        for j in 0..n*8192 { values.push((((j*13+j/17)%31).to_f32()-15.0)/32.0) }
+        let coefficients: Vec<f32> = [0.5, -0.25, 0.375, 0.125]
+        let filter: Vec<f32> = []
+        for j in 0..8192*4 { filter.push(coefficients[j%4]) }
+        let input = gpu_floats(b.d, values)?
+        let weights = gpu_floats(b.d, filter)?
+        let initial: Vec<f32> = Vec.filled(81920, 64.0)
+        let ring = gpu_floats(b.d, initial)?
+        let parts: Vec<u64> = [5, 12, 17]
+        let pos: u64 = 0
+        for size in parts {
+            let base_values: Vec<f32> = Vec.filled(size*8192, -0.25)
+            let residual = gpu_floats(b.d, base_values)?
+            let cmd = gpu_command(b.queue)?
+            Metal.bind(cmd.1, residual, 0, 0)
+            Metal.bind(cmd.1, input, pos*8192*4, 1)
+            Metal.bind(cmd.1, input, pos*8192*4, 2)
+            Metal.bind(cmd.1, weights, 0, 3)
+            Metal.bind(cmd.1, ring, 0, 4)
+            dispatch(cmd.1, kernel, Args { a: pos.to_u32(), b: size.to_u32() }, 64, 1, 128)
+            complete_gpu(cmd.0, cmd.1)?
+            let out: Vec<f32> = Vec.filled(size*8192, 0.0)
+            gpu_output(residual, mut out)
+            for i in 0..size*8192 {
+                let base = pos*8192+i
+                let sum: f32 = 0.0
+                for k in 0..4 {
+                    let delay = (3-k)*3*8192
+                    if delay <= base { sum += values[base-delay]*coefficients[k] }
+                }
+                let expected = -0.25+values[base]+sum/(1.0+std.f32.exp(-sum))
+                assert std.f32.abs(out[i]-expected) < 0.00001
+            }
+            pos = (pos+size)%n
+        }
+    }
+}

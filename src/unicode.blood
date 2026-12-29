@@ -1,0 +1,53 @@
+namespace brunner
+
+// The Hugging Face tokenizer requests NFC, while GGUF's Qwen splitter
+// sees the original byte stream.
+@repr(transparent) @derive(Copy)
+priv struct CfString { priv raw: u64 }
+
+@repr(C) @derive(Copy)
+priv struct CfRange { priv location: i64, priv length: i64 }
+
+priv extern service TextSystem {
+    priv fn create(allocator: Option<CfString>, bytes: [u8], encoding: u32, external: u8) -> Option<CfString> = "CFStringCreateWithBytes";
+    priv fn copy_mut(allocator: Option<CfString>, length: i64, source: CfString) -> Option<CfString> = "CFStringCreateMutableCopy";
+    priv fn normalize(text: CfString, form: i64) = "CFStringNormalize";
+    priv fn length(text: CfString) -> i64 = "CFStringGetLength";
+    priv fn get_bytes(text: CfString, move range: CfRange, encoding: u32, loss: u8, external: u8, mut buffer: [u8], @ptr mut used: [i64]) -> i64 = "CFStringGetBytes";
+    priv fn release(text: CfString) = "CFRelease";
+}
+
+priv fn nfc(text: str) -> str needs { TextSystem } fails { Problem } {
+    if text.is_empty() || std.text.is_ascii(text) { return text.clone() }
+    let utf8: u32 = 0x08000100
+    let .Some(raw) = TextSystem.create(.None, text, utf8, 0) else {
+        fail Problem { message: "cannot read Unicode input" }
+    }
+    defer TextSystem.release(raw)
+    let .Some(value) = TextSystem.copy_mut(.None, 0, raw) else {
+        fail Problem { message: "cannot copy Unicode input" }
+    }
+    defer TextSystem.release(value)
+    TextSystem.normalize(value, 2)
+    cf_text(value)?
+}
+
+priv fn cf_text(value: CfString) -> str needs { TextSystem } fails { Problem } {
+    let length = TextSystem.length(value)
+    let buffer: Vec<u8> = Vec.filled(3 * length.to_u64(), 0)
+    let used: Vec<i64> = [0]
+    let count = TextSystem.get_bytes(value, CfRange { location: 0, length }, 0x08000100, 0, 0, mut buffer, mut used)
+    if count != length || used[0] < 0 || used[0].to_u64() > buffer.len() {
+        fail Problem { message: "cannot read Unicode text" }
+    }
+    std.text.from_utf8_slice(buffer.view_of()[0..used[0].to_u64()]) catch {
+        std.Malformed { .. } => { fail Problem { message: "invalid UTF-8 from the system" } }
+    }
+}
+
+test "NFC keeps emoji and NULs and composes Portuguese accents" {
+    provide { TextSystem } {
+        assert nfc("café com açúcar 🌎")? == "café com açúcar 🌎"
+        assert nfc("a\u{0}b")? == "a\u{0}b"
+    }
+}

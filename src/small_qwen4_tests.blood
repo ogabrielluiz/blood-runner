@@ -1,0 +1,853 @@
+namespace brunner
+
+// Four layers with the shapes and formats of Qwen4-35B: three recurrent ones,
+// of which the second has the lookup, and one with attention. After them comes
+// the block that guesses. The weights are noise. Matrices of the same format
+// overlap in the file, each from a start of its own, so the experts take less
+// than 500 MiB in all instead of 416 MiB per layer. The file is written piece by
+// piece, because several tests may each have one at the same time.
+priv struct SmallFile {
+    priv size: u64 = 0
+    priv index: Index
+    priv count: u64 = 0
+    priv banks: u64 = 0
+}
+
+// Bytes and weights of a block, and the halves that keep its weights near 0.05.
+priv fn block_shape(format: Format) -> (u64, u64, u64, u64) {
+    match format {
+        .Q8 => (34, 32, 0x0C00, 0)
+        .Q4K => (144, 256, 0x0C00, 0x1800)
+        .Q5K => (176, 256, 0x0800, 0x1800)
+        .Q6K => (210, 256, 0x0400, 0)
+        .BF16 => (2, 1, 0, 0)
+        _ => (136, 256, 0x0400, 0)
+    }
+}
+
+priv fn add_bytes(mut f: SmallFile, out: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(out, bytes)?
+    f.size += bytes.len()
+}
+
+priv fn page_start(mut f: SmallFile, out: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gap: Vec<u8> = Vec.filled((16384-f.size%16384)%16384, 0)
+    add_bytes(mut f, out, gap)?
+    f.size
+}
+
+priv fn put_half(mut bytes: [u8], at: u64, value: u64) {
+    bytes[at] = (value & 255).to_u8()
+    bytes[at+1] = (value >> 8).to_u8()
+}
+
+priv fn add_blocks(mut f: SmallFile, out: std.os.Fd, format: Format, blocks: u64, seed: u64) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = page_start(mut f, out)?
+    let shape = block_shape(format)
+    let stride = shape.0
+    // A prime number of blocks, so no two rows or experts are alike.
+    let noise = std.rand.stream_bytes(seed, 1021*stride)
+    for i in 0..1021 {
+        put_half(mut noise, i*stride+if format is .Q6K { 208 } else { 0 }, shape.2)
+        if format is .Q4K | .Q5K { put_half(mut noise, i*stride+2, shape.3) }
+    }
+    let left = blocks*stride
+    while left > 0 {
+        let n = std.num.min(left, noise.len())
+        add_bytes(mut f, out, noise.view_of()[0..n])?
+        left -= n
+    }
+    start
+}
+
+priv fn add_floats(mut f: SmallFile, out: std.os.Fd, count: u64, seed: u64, low: f32, high: f32) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = page_start(mut f, out)?
+    let rng = std.rand.seeded(seed)
+    let data = std.bytes.Bytes.new()
+    for _ in 0..count { data.push_u32_le(rng.range_f32(low, high).to_bits()) }
+    add_bytes(mut f, out, data.view_of())?
+    start
+}
+
+priv fn add_halves(mut f: SmallFile, out: std.os.Fd, count: u64, seed: u64, low: f32, high: f32) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = page_start(mut f, out)?
+    let rng = std.rand.seeded(seed)
+    let data = std.bytes.Bytes.new()
+    for _ in 0..count {
+        let bits = rng.range_f32(low, high).to_bits() >> 16
+        data.push_byte((bits & 255).to_u8())
+        data.push_byte((bits >> 8).to_u8())
+    }
+    add_bytes(mut f, out, data.view_of())?
+    start
+}
+
+priv fn add_small(mut f: SmallFile, name: str, format: Format, start: u64, rows: u64, cols: u64, banks: u64 = 1) {
+    let n = banks*rows*std.num.max(1, cols)
+    f.count += 1
+    if banks > 1 { f.banks += 1 }
+    let shape = block_shape(format)
+    let offset = start+if format is .F32 { f.count*64 } else if banks > 1 { f.banks*4096*shape.0 } else { f.count*16*shape.0 }
+    let size = if format is .F32 { n*4 } else { n/shape.1*shape.0 }
+    f.index.tensors.insert(name.clone(), Tensor { offset, end: offset+size, format, rows, cols, banks })
+}
+
+priv fn small_config() -> Config {
+    let h = Hybrid { interval: 4, rotary: 64, kernel: 4, key_heads: 16, value_heads: 32, dk: 128, dv: 128, nested: false }
+    Config {
+        width: 2048, hidden: 512, layers: 4, heads: 16, kv_heads: 2, head_dim: 256, vocab: 512, limit: 32768
+        eps: 0.000001, theta: 10000000.0, tied: false, qk_norm: true, hybrid: .Some(h), qwen4: true
+    }
+}
+
+priv fn small_file(c: Config, out: std.os.Fd) -> (SmallFile, PleTable) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = SmallFile { index: Index { tensors: Map.new(), elements: 0 } }
+    // Room for the starts of 256 matrices behind the largest one, or those of
+    // 16 banks.
+    let q8 = add_blocks(mut f, out, .Q8, 8192*64+4096, 1)?
+    let q5 = add_blocks(mut f, out, .Q5K, (256+16)*4096, 2)?
+    let q6 = add_blocks(mut f, out, .Q6K, 8192+4096, 3)?
+    let iq4 = add_blocks(mut f, out, .IQ4XS, (256+16)*4096, 4)?
+    let q4 = add_blocks(mut f, out, .Q4K, (256+16)*4096, 5)?
+    let half = add_halves(mut f, out, 512*2048+4096, 11, -0.1, 0.1)?
+    let ones = add_floats(mut f, out, 16384, 6, 0.8, 1.2)?
+    let small = add_floats(mut f, out, 256*2048+16384, 7, -0.1, 0.1)?
+    let filters = add_floats(mut f, out, 8192*4+16384, 8, -0.6, 0.6)?
+    let rates = add_floats(mut f, out, 4096, 9, -0.2, -0.001)?
+    let table = page_start(mut f, out)?
+    let rows = std.rand.stream_bytes(10, 976*72)
+    for i in 0..976*4 { put_half(mut rows, i*18, 0x1800) }
+    add_bytes(mut f, out, rows)?
+    let _ = page_start(mut f, out)?
+
+    add_small(mut f, "token_embd.weight", .Q5K, q5, c.vocab, 2048)
+    add_small(mut f, "output.weight", .Q6K, q6, c.vocab, 2048)
+    add_small(mut f, "output_hc_norm.weight", .F32, ones, 8192, 0)
+    add_small(mut f, "output_hc_down.weight", .Q8, q8, 256, 8192)
+    add_small(mut f, "output_hc_up.weight", .Q6K, q6, 8192, 256)
+    add_small(mut f, "blk.1.ple_conv1d.weight", .F32, filters, 8192, 4)
+    add_small(mut f, "blk.1.ple_key.weight", .Q8, q8, 8192, 2048)
+    add_small(mut f, "blk.1.ple_value.weight", .Q8, q8, 2048, 2048)
+    for name in ["key", "query", "conv"] { add_small(mut f, "blk.1.ple_norm_$name.weight", .F32, ones, 8192, 0) }
+    let last = "blk.${c.layers}.nextn"
+    add_small(mut f, "$last.enorm.weight", .F32, ones, 2048, 0)
+    add_small(mut f, "$last.hnorm.weight", .F32, ones, 8192, 0)
+    add_small(mut f, "$last.eh_proj.weight", .Q5K, q5, 2048, 4096)
+    add_small(mut f, "$last.hc_head_norm.weight", .F32, ones, 8192, 0)
+    add_small(mut f, "$last.hc_head_down.weight", .Q5K, q5, 256, 8192)
+    add_small(mut f, "$last.hc_head_up.weight", .Q5K, q5, 8192, 256)
+    for i in 0..=c.layers {
+        let p = "blk.$i"
+        let guesses = i == c.layers
+        // The format and the place of its usual weights.
+        let usual: (Format, u64) = if guesses { (.Q5K, q5) } else { (.Q8, q8) }
+        for part in ["attn", "ffn"] {
+            add_small(mut f, "$p.hc_${part}_norm.weight", .F32, ones, 8192, 0)
+            add_small(mut f, "$p.hc_${part}_down_inject.weight", usual.0, usual.1, 260, 8192)
+            add_small(mut f, "$p.hc_${part}_up.weight", if guesses { .Q5K } else { .Q6K }, if guesses { q5 } else { q6 }, 8192, 256)
+        }
+        add_small(mut f, "$p.ffn_gate_inp.weight", .F32, small, 256, 2048)
+        add_small(mut f, "$p.ffn_gate_inp_shexp.weight", .F32, small, 2048, 0)
+        for name in ["gate", "up", "down"] {
+            let down = name == "down"
+            let height: u64 = if down { 2048 } else { 512 }
+            add_small(mut f, "$p.ffn_${name}_shexp.weight", usual.0, usual.1, height, 2560-height)
+            let bank: (Format, u64) = if guesses { usual } else if down { (.Q4K, q4) } else { (.IQ4XS, iq4) }
+            add_small(mut f, "$p.ffn_${name}_exps.weight", bank.0, bank.1, height, 2560-height, 256)
+        }
+        if (i+1)%4 == 0 || guesses {
+            add_small(mut f, "$p.indexer.k_proj.weight", .BF16, half, 128, 2048)
+            add_small(mut f, "$p.indexer.q_proj.weight", .BF16, half, 512, 2048)
+            add_small(mut f, "$p.indexer.q_norm.weight", .F32, ones, 128, 0)
+            add_small(mut f, "$p.indexer.k_norm.weight", .F32, ones, 128, 0)
+            add_small(mut f, "$p.attn_q.weight", usual.0, usual.1, 8192, 2048)
+            add_small(mut f, "$p.attn_k.weight", usual.0, usual.1, 512, 2048)
+            add_small(mut f, "$p.attn_v.weight", usual.0, usual.1, 512, 2048)
+            add_small(mut f, "$p.attn_q_norm.weight", .F32, ones, 256, 0)
+            add_small(mut f, "$p.attn_k_norm.weight", .F32, ones, 256, 0)
+            add_small(mut f, "$p.attn_output.weight", usual.0, usual.1, 2048, 4096)
+        } else {
+            add_small(mut f, "$p.attn_qkv_gate.weight", .Q5K, q5, 12288, 2048)
+            add_small(mut f, "$p.ssm_beta_alpha.weight", .Q8, q8, 64, 2048)
+            add_small(mut f, "$p.ssm_conv1d.weight", .F32, filters, 8192, 4)
+            add_small(mut f, "$p.ssm_a", .F32, rates, 32, 0)
+            add_small(mut f, "$p.ssm_dt.bias", .F32, small, 32, 0)
+            add_small(mut f, "$p.ssm_norm.weight", .F32, ones, 128, 0)
+            add_small(mut f, "$p.ssm_out.weight", .Q8, q8, 2048, 4096)
+        }
+    }
+    let ple = PleTable {
+        start: table, end: table+976*72
+        multipliers: [23703573157769, 20109073645365, 8052911324071], offsets: [], sizes: Vec.filled(16, 61)
+    }
+    for i in 0..16 { ple.offsets.push(i*61) }
+    (move f, move ple)
+}
+
+@derive(Copy)
+priv struct Difference {
+    priv count: u64 = 0
+    priv most: f32 = 0.0
+    priv size: f32 = 0.0
+}
+
+priv fn difference(a: [f32], b: [f32]) -> Difference {
+    let d = Difference {}
+    for i in 0..a.len() {
+        if a[i].to_bits() != b[i].to_bits() { d.count += 1 }
+        d.most = std.num.max(d.most, std.f32.abs(a[i]-b[i]))
+        d.size = std.num.max(d.size, std.f32.abs(b[i]))
+    }
+    d
+}
+
+priv fn tell(what: str, d: Difference) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("SMALL $what: ${d.count} differ, at most ${d.most} with values up to ${d.size}")
+}
+
+// Every state that a request can go on from: the recurrent memory, the last
+// inputs of the convolutions and what the last layer left of the last token.
+// Only the block that guesses needs that, so copies have nothing there if the
+// session does not guess.
+priv struct Moment { priv memory: Vec<f32>, priv ring: Vec<f32>, priv lookup: Vec<f32>, priv left: Vec<f32> }
+
+priv fn same_moment(live: Moment, saved: Moment) -> bool {
+    live.memory == saved.memory && live.ring == saved.ring && live.lookup == saved.lookup && (saved.left.is_empty() || live.left == saved.left)
+}
+
+// The block that guesses is there if the GPU can wait for the CPU.
+priv fn small_guesses(s: Session) -> bool fails { Problem } {
+    let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+    let .Some(q) = g.qwen4 else { fail Problem { message: "no Qwen4 state" } }
+    q.draft.is_some()
+}
+
+priv fn live_moment(s: Session) -> Moment needs { Metal, std.Unsafe } fails { Problem } {
+    let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+    let .Some(b) = g.hybrid else { fail Problem { message: "no recurrent state" } }
+    let .Some(q) = g.qwen4 else { fail Problem { message: "no Qwen4 state" } }
+    let left: Vec<f32> = Vec.filled(8192, 0.0)
+    gpu_row(q.streams, s.ahead.row, mut left)
+    Moment { memory: floats_of(b.memory, b.memory_len), ring: floats_of(b.ring, b.ring_len), lookup: floats_of(q.ple.ring, 81920), left: move left }
+}
+
+priv fn saved_moment(s: Session, at: u64) -> Moment needs { Metal } fails { Problem } {
+    let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+    let .Some(b) = g.hybrid else { fail Problem { message: "no recurrent state" } }
+    let .Some(q) = g.qwen4 else { fail Problem { message: "no Qwen4 state" } }
+    for i in 0..s.copies.len() {
+        if s.copies[i] == at {
+            return Moment {
+                memory: floats_of(b.saved[i].memory, b.memory_len), ring: floats_of(b.saved[i].ring, b.ring_len)
+                lookup: floats_of(q.ple.saved[i], 81920), left: if q.draft is .Some(d) { floats_of(d.saved[i], 8192) } else { [] }
+            }
+        }
+    }
+    fail Problem { message: "no copy at $at" }
+}
+
+priv fn small_tokens(count: u64, seed: u64) -> Vec<u64> {
+    let rng = std.rand.seeded(seed)
+    let ids: Vec<u64> = []
+    for _ in 0..count { ids.push(rng.below(512)) }
+    move ids
+}
+
+// Put values that are not numbers into the live state, into copies that hold
+// nothing of use, and into the caches from a position on.
+priv fn spoil_small(s: Session, from: u64) needs { Metal, std.Unsafe } fails { Problem } {
+    let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+    let .Some(b) = g.hybrid else { fail Problem { message: "no recurrent state" } }
+    let .Some(q) = g.qwen4 else { fail Problem { message: "no Qwen4 state" } }
+    let bad: Vec<u32> = Vec.filled(b.memory_len, 0x7FC00000)
+    let words = bad.view_of()
+    if from < s.pos {
+        gpu_write_words(b.memory, 0, words[0..b.memory_len])?
+        gpu_write_words(b.ring, 0, words[0..b.ring_len])?
+        gpu_write_words(q.ple.ring, 0, words[0..81920])?
+        gpu_write_words(q.streams, 0, words[0..2*8192])?
+    }
+    if q.draft is .Some(d) { gpu_write_words(d.before, 0, words[0..8192])? }
+    for i in 0..s.copies.len() {
+        if s.copies[i] > 0 && s.copies[i] <= from { continue }
+        gpu_write_words(b.saved[i].memory, 0, words[0..b.memory_len])?
+        gpu_write_words(b.saved[i].ring, 0, words[0..b.ring_len])?
+        gpu_write_words(q.ple.saved[i], 0, words[0..81920])?
+        if q.draft is .Some(d) { gpu_write_words(d.saved[i], 0, words[0..8192])? }
+    }
+    let .Some(a) = g.sparse else { fail Problem { message: "no sparse attention" } }
+    let .Some(x) = a.index else { fail Problem { message: "no index" } }
+    // The caches of the layer with attention, then those of the block.
+    for k in 0..x.weights.len() {
+        for p in from..s.capacity {
+            for cache in [g.keys, g.values] { gpu_write_words(cache, (k*s.capacity+p)*512*4, words[0..512])? }
+            gpu_write_words(x.raw, (k*s.capacity+p)*128*4, words[0..128])?
+            if p/4 < s.capacity/4 { gpu_write_words(x.pooled, (k*(s.capacity/4)+p/4)*128*4, words[0..128])? }
+        }
+    }
+}
+
+// Add what the caches hold for all tokens so far, for the layer with attention
+// and for the block that guesses.
+priv fn add_caches(s: Session, mut found: Vec<Vec<f32>>) needs { Metal } fails { Problem } {
+    let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+    let .Some(a) = g.sparse else { fail Problem { message: "no sparse attention" } }
+    let .Some(x) = a.index else { fail Problem { message: "no index" } }
+    let layers = x.weights.len()
+    for item in [(g.keys, s.capacity, 512u64, s.pos), (g.values, s.capacity, 512, s.pos), (x.raw, s.capacity, 128, s.pos), (x.pooled, s.capacity/4, 128, s.pos/4)] {
+        let all = floats_of(item.0, layers*item.1*item.2)
+        for k in 0..layers { found.push(all.slice(k*item.1*item.2, (k*item.1+item.3)*item.2)) }
+    }
+}
+
+// Read a prompt from where the session can go on, and once more from nothing.
+// Return how many values differ in the logits, in the state behind them and
+// in the logits of the next three tokens, and how many guesses differ.
+priv fn reads_differ(engine: Engine, mut s: Session, ids: [u64], marks: [u64], known: u64) -> u64
+    needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+    let p = Prompt { ids: [], marks: [] }
+    for id in ids { p.ids.push(id) }
+    for mark in marks { p.marks.push(mark) }
+    let seen: Vec<Vec<f32>> = []
+    let guesses: Vec<u64> = []
+    for from in [known, 0] {
+        if from == 0 { forget(mut s) }
+        spoil_small(s, from)?
+        assert read_prompt(engine, mut s, p)? == from
+        seen.push(s.logits.clone())
+        let m = live_moment(s)?
+        seen.push(move m.memory)
+        seen.push(move m.ring)
+        seen.push(move m.lookup)
+        seen.push(move m.left)
+        for id in [7u64, 300, 41] {
+            forward(engine, mut s, [id])?
+            seen.push(s.logits.clone())
+            guesses.push(s.ahead.guess ?? 512)
+        }
+        add_caches(s, mut seen)?
+    }
+    let count: u64 = 0
+    let half = seen.len()/2
+    for i in 0..half { count += difference(seen[i], seen[i+half]).count }
+    let guessing = small_guesses(s)?
+    for i in 0..3 { if guesses[i] != guesses[i+3] || (guesses[i] < 512) != guessing { count += 1 } }
+    count
+}
+
+// What went wrong, if anything.
+priv fn failure(engine: Engine, mut s: Session, ids: [u64]) -> str needs { blas.Blas, std.Unsafe, Reader, Metal } fails { blas.Error } {
+    try { forward(engine, mut s, ids)?; "" } catch {
+        Problem { message } => message
+        _ => ?
+    }
+}
+
+// Run work with the small model, once with its lookup table and once without
+// one. The session can leave out the block that guesses, as with --no-draft.
+// Its kernels can be the ones that do not wait for the CPU, which rules guesses
+// out too. There is room for the experts of two of the four layers. With room
+// for three, experts also come before the GPU asks for them.
+priv fn with_small(work: (Engine, Engine, mut Session) -> () fails E, guess: bool = true, wait: bool = true, room: u64 = 2)
+    needs { std.sys.Host, std.test.Asserts, Disk, Reader, Metal, TextSystem, std.Unsafe } fails { Problem, std.sys.IoError, E } {
+    std.test.with_temp_dir("brunner", |dir| {
+        let c = small_config()
+        let fd = std.sys.Fs.open("$dir/small.bin", .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let made = small_file(c, fd)?
+        let raw = fd.borrow().raw_fd()
+        let shared = share_file(raw, made.0.size)?
+        defer {
+            let _ = Disk.unmap(shared.start, shared.size)
+        }
+        let src = Source { data: "", index: move made.0.index, inspect: false, file: .Some(shared) }
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let _ = kernel_bench()?
+        let model = Model { config: c.clone(), embedding: [], layers: [], norm: [], classifier: [], parameters: 0 }
+        let engine = Engine { model: model.clone(), files: .Some(Qwen4Files { weights: raw, rows: raw, ple: made.1.clone() }) }
+        let broken = Engine { model: move model, files: .Some(Qwen4Files { weights: raw, rows: -1, ple: move made.1 }) }
+        let s = session(c, 4608, true)?
+        let gpu = gpu_session(move src, c, 4608, COPIES, guess && wait)?
+        // Tests about guesses skip if there are none. That may only happen
+        // where the GPU cannot wait.
+        if gpu.qwen4 is .Some(q) { assert q.draft.is_some() == (guess && wait && q.experts.kernel.can_wait) }
+        if !wait {
+            let .Some(q) = move gpu.qwen4 else { fail Problem { message: "no Qwen4 state" } }
+            q.experts.kernel = ask_library(q.device, false)?
+            gpu.qwen4 = .Some(move q)
+        }
+        if gpu.qwen4 is .Some(q) { s.experts = q4_hold(gpu, q, raw, .Some(room))? }
+        s.gpu = .Some(move gpu)
+        work(engine, broken, mut s)?
+    })?
+}
+
+// Everything here compares bits. A prompt must not notice where it is cut, or
+// an answer would depend on what the session has read before.
+@tag("slow")
+test "a small Qwen4 goes on from its copies exactly as if it had read everything" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            // Copies on the way do not disturb a prompt, and each one is the
+            // state of a prompt that ends there.
+            let ids = small_tokens(700, 21)
+            forward(engine, mut s, ids)?
+            let whole = s.logits.clone()
+            let after = live_moment(s)?
+            forget(mut s)
+            let marks: Vec<u64> = [100, 301, 695]
+            let first = Prompt { ids: ids.clone(), marks: marks.clone() }
+            assert read_prompt(engine, mut s, first)? == 0 && s.logits == whole
+            assert same_moment(live_moment(s)?, after)
+            let kept: Vec<Moment> = []
+            for at in marks { kept.push(saved_moment(s, at)?) }
+            for i in 0..3 {
+                forget(mut s)
+                forward(engine, mut s, ids.view_of()[0..marks[i]])?
+                assert same_moment(live_moment(s)?, kept[i])
+            }
+
+            // The same request again, one that changes at 500, one that keeps
+            // the first 120 tokens.
+            forget(mut s)
+            let _ = read_prompt(engine, mut s, first)?
+            for id in [3u64, 9, 27, 81] { forward(engine, mut s, [id])? }
+            assert reads_differ(engine, mut s, ids, marks, 695)? == 0
+            let edited = ids.slice(0, 500)
+            for id in small_tokens(333, 22) { edited.push(id) }
+            assert reads_differ(engine, mut s, edited, [100, 301, 828], 301)? == 0
+            let other = ids.slice(0, 120)
+            for id in small_tokens(1000, 23) { other.push(id) }
+            assert reads_differ(engine, mut s, other, [100, 1115], 100)? == 0
+
+            // A token on its own takes the kernels for replies. So none is left
+            // for the end of a prompt, and no prompt goes on after the first.
+            forget(mut s)
+            let _ = read_prompt(engine, mut s, Prompt { ids: ids.slice(0, 699), marks: marks.clone() })?
+            assert reads_differ(engine, mut s, ids, marks, 695)? == 0
+            forget(mut s)
+            forward(engine, mut s, ids.view_of()[0..1])?
+            assert read_prompt(engine, mut s, first)? == 0 && s.logits == whole
+        })?
+    }
+}
+
+@tag("slow")
+test "a small Qwen4 goes on from its copies past a window of its prompt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        for way in [(true, true), (false, true), (false, false)] {
+            with_small({ engine, _broken, s =>
+                // The windows have 4,096 tokens, and the sparse index is in use.
+                let long = small_tokens(4400, 24)
+                let first = Prompt { ids: long.slice(0, 1120), marks: [100, 1115] }
+                assert read_prompt(engine, mut s, first)? == 0
+                // The live state has a token that the next prompt lacks.
+                forward(engine, mut s, [(long[1120]+1)%512])?
+                assert reads_differ(engine, mut s, long, [100, 1120, 4140, 4395], 1115)? == 0
+                let last = long.slice(0, 4200)
+                for id in small_tokens(150, 25) { last.push(id) }
+                assert reads_differ(engine, mut s, last, [100, 4140, 4345], 4140)? == 0
+            }, way.0, way.1)?
+        }
+    }
+}
+
+@tag("slow")
+test "a small Qwen4 does not notice where a prompt is cut" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        // One token more than fits a step, a batch or a window.
+        let long = small_tokens(4097, 24)
+        for count in [257u64, 1025, 4097] {
+            let seen: Vec<Vec<f32>> = []
+            for room in [2u64, 3] {
+                with_small({ engine, _broken, s =>
+                    forward(engine, mut s, long.view_of()[0..count])?
+                    seen.push(s.logits.clone())
+                    forget(mut s)
+                    forward(engine, mut s, long.view_of()[0..200])?
+                    forward(engine, mut s, long.view_of()[200..count])?
+                    seen.push(s.logits.clone())
+                }, true, true, room)?
+            }
+            for scores in seen { assert scores == seen[0] }
+        }
+    }
+}
+
+@tag("slow")
+test "a small Qwen4 starts again after a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, broken, s =>
+            let ids = small_tokens(700, 21)
+            let first = Prompt { ids: ids.clone(), marks: [100, 301, 695] }
+            assert read_prompt(engine, mut s, first)? == 0
+            let whole = s.logits.clone()
+
+            // The first layer has run when the lookup fails.
+            let edited = ids.slice(0, 500)
+            for id in small_tokens(333, 22) { edited.push(id) }
+            let lost: Option<u64> = try read_prompt(broken, mut s, Prompt { ids: edited.clone(), marks: [100, 301, 828] })
+            assert lost.is_none() && s.pos == 0 && s.copies == [0, 0, 0]
+            assert read_prompt(engine, mut s, first)? == 0 && s.logits == whole
+            // The memory can rest again after a request that fails.
+            s.hold_until = .None
+            let cut: Option<()> = try forward(broken, mut s, [5])
+            assert cut.is_none() && s.pos == 0 && s.hold_until.is_some()
+            assert read_prompt(engine, mut s, first)? == 0 && s.logits == whole
+
+            // A state that is not a number gives no token.
+            spoil_small(s, 0)?
+            assert failure(engine, mut s, [5])? == "non-finite model output" && s.pos == 0
+            assert read_prompt(engine, mut s, first)? == 0 && s.logits == whole
+        })?
+    }
+}
+
+@tag("slow")
+test "a small Qwen4 goes on from its own reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let ids = small_tokens(700, 21)
+            let _ = read_prompt(engine, mut s, Prompt { ids: ids.clone(), marks: [100, 301, 695] })?
+
+            // Single tokens take 32-bit kernels, so a follow-up after a reply
+            // is close to a fresh read but not the same. Scores of up to 7
+            // differ by 0.022 on an M5 Pro. This also shows that the
+            // comparisons above can fail.
+            let talk = ids.clone()
+            for id in small_tokens(40, 26) { forward(engine, mut s, [id])?; talk.push(id) }
+            for id in small_tokens(60, 27) { talk.push(id) }
+            let p = Prompt { ids: move talk, marks: [100, 745, 795] }
+            assert read_prompt(engine, mut s, p)? == 740
+            let live = s.logits.clone()
+            forget(mut s)
+            assert read_prompt(engine, mut s, p)? == 0
+            let d = difference(live, s.logits)
+            tell("a follow-up", d)
+            assert d.count > 0 && d.most < 0.04
+        })?
+    }
+}
+
+@tag("slow")
+test "a small Qwen4 says the same without guesses and where the GPU cannot wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        let seen: Vec<Vec<f32>> = []
+        for way in [(true, true), (false, true), (false, false)] {
+            with_small({ engine, _broken, s =>
+                let ids = small_tokens(1400, 21)
+                let done: u64 = 0
+                for n in [1100u64, 1, 1, 1, 1, 1, 90, 1, 1, 203] {
+                    forward(engine, mut s, ids.view_of()[done..done+n])?
+                    done += n
+                    seen.push(s.logits.clone())
+                }
+                assert done == ids.len() && (s.timing.guesses > 0) == small_guesses(s)?
+            }, way.0, way.1)?
+        }
+        for i in 0..20 { assert seen[i] == seen[i+10] }
+    }
+}
+
+// The lookup of exactly two tokens fails.
+priv layer LostReader: Reader needs { Reader } {
+    fn copy(file: i32, pieces: [Piece]) fails { Problem } {
+        if pieces.len() == 32 { fail Problem { message: "the disk is gone" } }
+        Reader.copy(file, pieces)?
+    }
+    fn expect(file: i32, at: u64, bytes: u64) { Reader.expect(file, at, bytes) }
+}
+
+// The first experts come only after the GPU has given up, which takes it four
+// seconds. The word at this address says so.
+priv layer StuckReader(late: u64): Reader needs { Reader, std.sys.Clock, std.Unsafe } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn copy(file: i32, pieces: [Piece]) fails { Problem } {
+        if pieces[0].bytes == GATE_EXPERT && calls.fetch_add(1, .Relaxed) == 0 {
+            let word: std.ffi.Ptr<u32> = std.ffi.Ptr.from_raw(late)
+            for _ in 0..60000 {
+                if word.read() != 0 { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+        Reader.copy(file, pieces)?
+    }
+    fn expect(file: i32, at: u64, bytes: u64) { Reader.expect(file, at, bytes) }
+}
+
+// The disk fails when experts are read for the last time of so many.
+priv layer BrokenReader(times: u64): Reader needs { Reader } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)
+    fn copy(file: i32, pieces: [Piece]) fails { Problem } {
+        if pieces[0].bytes == GATE_EXPERT && calls.fetch_add(1, .Relaxed) == times { fail Problem { message: "the disk is gone" } }
+        Reader.copy(file, pieces)?
+    }
+    fn expect(file: i32, at: u64, bytes: u64) { Reader.expect(file, at, bytes) }
+}
+
+priv fn stuck_failure(engine: Engine, mut s: Session, ids: [u64], late: u64) -> str needs { blas.Blas, std.sys.Clock, std.Unsafe, Reader, Metal } fails { blas.Error } {
+    provide { StuckReader(late) } { failure(engine, mut s, ids)? }
+}
+
+@tag("slow")
+test "a request that waited too long fails, and the next one is right" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            if !small_guesses(s)? { std.test.skip("no early writes") }
+            let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+            let .Some(q) = g.qwen4 else { fail Problem { message: "no Qwen4 state" } }
+            let late = Metal.contents(q.experts.mail).byte_add(4*MAIL_LATE).raw()
+            for count in [2u64, 1100] {
+                let ids = small_tokens(count, 21)
+                forget(mut s)
+                forward(engine, mut s, ids)?
+                let whole = s.logits.clone()
+                // Other tokens take the place of the experts.
+                forget(mut s)
+                forward(engine, mut s, small_tokens(1100, 22))?
+                forget(mut s)
+                assert stuck_failure(engine, mut s, ids, late)? == "the GPU waited too long for an expert"
+                assert s.pos == 0
+                forward(engine, mut s, ids)?
+                assert s.logits == whole
+            }
+        })?
+    }
+}
+
+// A generated token, a few tokens of a prompt and many take their own ways to
+// the experts, and so do kernels that cannot wait.
+@tag("slow")
+test "a request fails if the GPU sees other weights, and the next one is right" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        for wait in [true, false] {
+            with_small({ engine, _broken, s =>
+                let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+                let .Some(q) = g.qwen4 else { fail Problem { message: "no Qwen4 state" } }
+                for count in [1u64, 2, 1100] {
+                    let ids = small_tokens(count, 21)
+                    forget(mut s)
+                    forward(engine, mut s, ids)?
+                    let whole = s.logits.clone()
+                    let flags = words_of(q.experts.ready, 1024)
+                    for id in 0..1024 { if flags[id] != 0 { gpu_write_word(q.experts.ready, id, flags[id] ^ 0x40000000)? } }
+                    forget(mut s)
+                    assert failure(engine, mut s, ids)? == WRONG_EXPERT
+                    // They all leave, so that each one is read again.
+                    assert s.pos == 0 && s.experts.free.len() == s.experts.places
+                    forward(engine, mut s, ids)?
+                    assert s.logits == whole && s.experts.free.len() < s.experts.places
+                }
+            }, wait, wait)?
+        }
+    }
+}
+
+@tag("slow")
+test "a request fails if the disk does, and the next one is right" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            for item in [(1u64, 1u64), (2, 2), (200, 3), (1100, 20)] {
+                let ids = small_tokens(item.0, 21)
+                forget(mut s)
+                forward(engine, mut s, ids)?
+                let whole = s.logits.clone()
+                // Other tokens take the place of the experts.
+                forget(mut s)
+                forward(engine, mut s, small_tokens(1100, 22))?
+                forget(mut s)
+                provide { BrokenReader(item.1) } { assert failure(engine, mut s, ids)? == "the disk is gone" }
+                assert s.pos == 0
+                forward(engine, mut s, ids)?
+                assert s.logits == whole && s.experts.free.is_empty()
+            }
+        })?
+    }
+}
+
+@tag("slow")
+test "a small Qwen4 says the same after macOS took half of its memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+            let .Some(held) = g.held else { fail Problem { message: "no weights in a file" } }
+            for count in [1u64, 700] {
+                let ids = small_tokens(count, 21)
+                forget(mut s)
+                forward(engine, mut s, ids)?
+                let whole = s.logits.clone()
+                Metal.unwire(held)
+                expert_rest(mut s.experts)
+                // MTLPurgeableStateEmpty
+                for i in 0..s.experts.blocks.len() { if i%2 == 1 { let _ = Metal.purgeable(s.experts.blocks[i], 4) } }
+                forget(mut s)
+                forward(engine, mut s, ids)?
+                assert s.logits == whole
+            }
+        })?
+    }
+}
+
+// With 1,025 tokens the first 1,023 pass the second layer, and the question
+// about their experts waits in a command that is not sent before the failure.
+@tag("slow")
+test "a question that was never sent does not outlive its request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, LostReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let ids = small_tokens(1025, 21)
+            forward(engine, mut s, ids.view_of()[0..700])?
+            let whole = s.logits.clone()
+            forget(mut s)
+            let lost: Option<()> = try forward(engine, mut s, ids)
+            assert lost.is_none() && s.pos == 0
+            forward(engine, mut s, ids.view_of()[0..700])?
+            assert s.logits == whole
+        })?
+    }
+}
+
+@tag("slow")
+test "a prompt of a few tokens reads its own experts in a new session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let ids = small_tokens(700, 21)
+            let seen: Vec<Vec<f32>> = []
+            for n in [2u64, 3, 4, 5, 700, 2, 3, 4, 5] {
+                forget(mut s)
+                forward(engine, mut s, ids.view_of()[0..n])?
+                seen.push(s.logits.clone())
+            }
+            for i in 0..4 { assert seen[i] == seen[i+5] }
+        })?
+    }
+}
+
+// A schema can turn down the token that the GPU picked. Then the scores have to
+// be there, also after a guess that came true.
+@tag("slow")
+test "the scores behind the GPU's choice stay until the next token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            if !small_guesses(s)? { std.test.skip("no early writes") }
+            let ids = small_tokens(40, 27)
+            let rng = std.rand.seeded(1)
+            let seen: Vec<Vec<f32>> = []
+            for run in 0..2 {
+                forget(mut s)
+                s.timing = GpuTiming {}
+                s.greedy = run == 1
+                forward(engine, mut s, ids)?
+                for i in 0..12 {
+                    assert s.best.is_some() == s.greedy
+                    if s.best is .Some(best) {
+                        fetch_scores(mut s)
+                        assert s.best.is_none() && best.token == sample(s.logits, Options {}, mut rng, { _ => true })?
+                    }
+                    seen.push(s.logits.clone())
+                    forward(engine, mut s, [if i%3 == 1 { 7 } else { s.ahead.guess ?? 511 }])?
+                }
+                assert s.timing.hits > 3
+            }
+            for i in 0..12 { assert seen[i] == seen[i+12] }
+        })?
+    }
+}
+
+// Generate count tokens after a prompt. Where the plan says so, the next token
+// is the one that the block guessed. Otherwise it is another one.
+priv fn walk(engine: Engine, mut s: Session, prompt: [u64], count: u64, plan: u64 -> bool) -> (Vec<u64>, Vec<Vec<f32>>)
+    needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+    forward(engine, mut s, prompt)?
+    let ids: Vec<u64> = []
+    let scores: Vec<Vec<f32>> = [s.logits.clone()]
+    for i in 0..count {
+        let guess = s.ahead.guess ?? 511
+        ids.push(if plan(i) { guess } else { (guess+1+i*37%500)%512 })
+        forward(engine, mut s, [ids[i]])?
+        scores.push(s.logits.clone())
+    }
+    (move ids, move scores)
+}
+
+// The same tokens with right and wrong guesses on the way and without any must
+// give the same scores and leave the same state, to the last bit. Each start
+// comes with the number of tokens to generate. One of the two walks ends on a
+// right guess.
+priv fn guesses_change_nothing(starts: [(u64, u64)])
+    needs { std.sys.Host, std.test.Asserts, Disk, Metal, TextSystem, std.Unsafe, Reader, blas.Blas } fails { Problem, std.sys.IoError, blas.Error } {
+    with_small({ engine, _broken, s =>
+        if !small_guesses(s)? { std.test.skip("no early writes") }
+        let text = small_tokens(4600, 31)
+        let late: u64 = 0
+        for item in starts {
+            let start = item.0
+            let count = item.1
+            let timing = GpuTiming {}
+            s.timing = timing
+            // Right guesses alone and in rows, up to the last token.
+            let made = walk(engine, mut s, text.view_of()[0..start], count, { i => i%5 != 1 && i%7 != 3 })?
+            let full = start+count == s.capacity
+            let right: u64 = 0
+            for i in 0..count { if i%5 != 1 && i%7 != 3 { right += 1 } }
+            tell("guesses from $start on: ${s.timing.hits} of ${s.timing.guesses} right, ${s.ahead.behind} at the end", Difference {})
+            assert s.timing.hits <= right && s.timing.hits+3 > right/2 && s.timing.guesses > s.timing.hits
+            late += s.ahead.behind
+
+            // Then a prompt that goes on from there, and three more tokens.
+            let next = small_tokens(if full { 0 } else { 50 }, start)
+            let ends: Vec<Vec<f32>> = []
+            let guesses: Vec<u64> = []
+            for run in 0..2 {
+                if run == 1 {
+                    forget(mut s)
+                    s.ahead.rest = 1000000
+                    s.timing = timing
+                    forward(engine, mut s, text.view_of()[0..start])?
+                    assert difference(s.logits, made.1[0]).count == 0
+                    for i in 0..count {
+                        forward(engine, mut s, [made.0[i]])?
+                        assert difference(s.logits, made.1[i+1]).count == 0
+                    }
+                    assert s.timing.guesses == 0 && s.ahead.behind == 0
+                    s.ahead.rest = 0
+                }
+                if !full {
+                    forward(engine, mut s, next)?
+                    ends.push(s.logits.clone())
+                    let m = live_moment(s)?
+                    for part in [move m.memory, move m.ring, move m.lookup, move m.left] { ends.push(part.clone()) }
+                    for id in [9u64, 200, 77] {
+                        forward(engine, mut s, [id])?
+                        ends.push(s.logits.clone())
+                        guesses.push(s.ahead.guess ?? 512)
+                    }
+                }
+                add_caches(s, mut ends)?
+            }
+            let half = ends.len()/2
+            for i in 0..half { assert difference(ends[i], ends[i+half]).count == 0 }
+            for i in 0..guesses.len()/2 { assert guesses[i] < 512 && guesses[i] == guesses[i+3] }
+            forget(mut s)
+        }
+        assert late == 1
+    })?
+}
+
+// From an empty session and up to the end of the context.
+@tag("slow")
+test "guesses never change what a small Qwen4 says" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        guesses_change_nothing([(1, 13), (4590, 18)])?
+    }
+}
+
+@tag("slow")
+test "guesses change nothing where attention drops its first pool" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        guesses_change_nothing([(2039, 26), (2042, 9)])?
+    }
+}

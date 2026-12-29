@@ -1,0 +1,563 @@
+namespace brunner
+
+// All experts together take more memory than the GPU may hold. The ones used
+// last stay in memory, whatever layer they belong to. A few experts get most of
+// the picks, so the GPU seldom has to ask for another one.
+//
+// They take turns in places that the GPU holds from the start. Memory that is
+// added while a command runs is not safe: if other programs use much of it,
+// macOS can leave some of it out, and the GPU reads zeros without an error.
+priv struct GpuExperts {
+    priv kernel: AskKernels
+    // By expert: its flag, or 0 while the GPU may not use it. Two more words
+    // tell whether the rows of a guess are there.
+    priv ready: GpuObject
+    // By place: the addresses of the three matrices of an expert. The first
+    // place is always safe to read. It stands in for experts that did not
+    // arrive in time. If there is a block that guesses, its experts have the
+    // next 256 places for good. From the given one on, the others take turns.
+    priv places: GpuObject
+    priv shared: u64
+    // By layer, for each matrix: where it is in the file and the bytes of one
+    // expert.
+    priv spans: Vec<FileRows> = []
+    // The GPU's questions and the words that end its waits.
+    priv mail: GpuObject
+    // The picks of a prompt's tokens, where the chosen experts are, and what
+    // runs before and after the wait for missing ones. The picks of generated
+    // tokens, with the addresses of the weights.
+    priv routes: GpuObject
+    priv found: GpuObject
+    priv shifts: GpuObject
+    priv picks: GpuObject
+}
+
+// The bits of a flag that name a place. The others are a mark of the weights.
+priv const PLACE: u64 = 16383
+// So many places are in one buffer.
+priv const BLOCK: u64 = 64
+
+// Kernels that ask for the experts of a prompt and wait for the rest of them,
+// that do both for one generated token or two, and that ask and wait for what
+// the file has for a guess.
+priv struct AskKernels {
+    priv prompt: GpuObject
+    priv rest: GpuObject
+    priv step: Vec<GpuObject>
+    priv guess: GpuObject
+    priv rows: GpuObject
+    priv can_wait: bool
+}
+
+// Which experts are in memory, and where. They form a ring in the order in
+// which they have to go: first the one used longest ago, last the one used
+// just now. The entry after the last expert is where the ring starts and ends.
+// An expert outside of it follows itself.
+priv struct ExpertRing {
+    priv after: Vec<u64> = []
+    priv before: Vec<u64> = []
+    // The place of each expert in the ring, and the places without one.
+    priv place: Vec<u64> = []
+    priv free: Vec<u64> = []
+    priv places: u64 = 0
+    priv blocks: Vec<GpuObject> = []
+    // Whether macOS may have emptied some of the blocks.
+    priv resting: bool = false
+    // By expert: the number of the last question that asked for it.
+    priv used: Vec<u64> = []
+    // The GPU's questions by their number. They come and are answered in order.
+    priv questions: Vec<Question> = []
+    priv asked: u64 = 0
+    priv answered: u64 = 0
+    // The token that the GPU expects, until the pass has brought its rows.
+    priv guess: Option<u64> = .None
+    // The block that guesses comes after these layers. Its experts are not in
+    // the ring.
+    priv layers: u64 = 0
+    // The layer that many tokens are going through. A layer behind them keeps
+    // its share of experts. The ones to bring early belong to the layer ahead,
+    // the best of them last.
+    priv passing: Option<u64> = .None
+    priv share: u64 = 0
+    priv early: Vec<u64> = []
+}
+
+@derive(Copy)
+priv enum Question {
+    Experts { layer: u64, tokens: u64 }
+    Guess
+}
+
+// The mail starts with a word from the CPU that ends all waits, and after a
+// line of its own one from the GPU that tells of a wait without an answer.
+// Then come the places for this many questions, 32 words each.
+priv const MAIL_LATE: u64 = 32
+// What that word says if the GPU found other weights than it should, not 1.
+priv const MAIL_WRONG: u32 = 2
+priv const MAIL_QUESTIONS: u64 = 64
+priv const QUESTIONS: u64 = 128
+// The CPU stops to encode when so many are open. A Metal queue takes no more
+// than 64 commands, and the CPU cannot answer while it waits for the queue.
+priv const OPEN_QUESTIONS: u64 = 48
+// From so many tokens on, a layer needs most of its experts.
+priv const MANY: u64 = 256
+// Experts to bring before the CPU looks at the mail again.
+priv const PORTION: u64 = 8
+
+priv fn expert_ring(experts: u64, places: u64, first: u64) -> ExpertRing {
+    let itself: Vec<u64> = []
+    for i in 0..=experts { itself.push(i) }
+    let free: Vec<u64> = []
+    for i in 0..places { free.push(first+places-1-i) }
+    ExpertRing {
+        after: itself.clone(), before: move itself, place: Vec.filled(experts, 0), free: move free, places
+        questions: Vec.filled(QUESTIONS, Question.Guess), used: Vec.filled(experts, 0), layers: experts/256
+    }
+}
+
+priv fn ring_unlink(mut r: ExpertRing, id: u64) {
+    r.after[r.before[id]] = r.after[id]
+    r.before[r.after[id]] = r.before[id]
+    r.after[id] = id
+}
+
+// Put an expert right before another entry of the ring.
+priv fn ring_link(mut r: ExpertRing, id: u64, next: u64) {
+    let last = r.before[next]
+    r.after[last] = id
+    r.before[id] = last
+    r.after[id] = next
+    r.before[next] = id
+}
+
+// Give an expert the next free place, and make it the last to go.
+priv fn ring_add(mut r: ExpertRing, id: u64) {
+    let left = r.free.len()-1
+    r.place[id] = r.free[left]
+    r.free.truncate(left)
+    ring_link(mut r, id, r.place.len())
+}
+
+priv fn ring_remove(mut r: ExpertRing, id: u64) {
+    ring_unlink(mut r, id)
+    r.free.push(r.place[id])
+}
+
+// Make an expert that is in memory the last to go.
+priv fn ring_renew(mut r: ExpertRing, id: u64) {
+    ring_unlink(mut r, id)
+    ring_link(mut r, id, r.place.len())
+}
+
+// The experts that have to go until so many places are free.
+priv fn ring_oldest(r: ExpertRing, count: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let id = r.place.len()
+    while r.free.len()+ids.len() < count {
+        id = r.after[id]
+        ids.push(id)
+    }
+    move ids
+}
+
+// Mark experts as used and return those that are not in memory. The others are
+// never among the oldest ones then, because there are more places than a layer
+// has experts.
+priv fn ring_use(mut r: ExpertRing, ids: [u64]) -> Vec<u64> {
+    let absent: Vec<u64> = []
+    for id in ids { if r.after[id] == id { absent.push(id) } else { ring_renew(mut r, id) } }
+    move absent
+}
+
+// Note the GPU's next question and return its number.
+priv fn ring_ask(mut r: ExpertRing, question: Question) -> u32 {
+    r.asked += 1
+    r.questions[r.asked%QUESTIONS] = question
+    (r.asked & 0xFFFFFFFF).to_u32()
+}
+
+// Many tokens go through the layers in turn and need most experts of each.
+// They come back to a layer only after all the others, so the layer behind
+// them makes room for the one ahead. Going by age instead would drop experts
+// of the layers ahead. Return whether many tokens have come to a new layer.
+// The last few of them can come on their own.
+priv fn ring_pass(mut r: ExpertRing, layer: u64, tokens: u64) -> bool {
+    if r.passing is .Some(last) {
+        if last == layer { return false }
+        ring_yield(mut r, last)
+    }
+    let many = tokens >= MANY
+    r.passing = if many { .Some(layer) } else { .None }
+    many
+}
+
+// A command that never ran leaves questions that nobody can answer.
+priv fn ring_forget(mut r: ExpertRing) {
+    r.answered = r.asked
+    r.early.clear()
+    r.guess = .None
+}
+
+// Whatever a layer holds beyond its share goes first, and of that the experts
+// used longest ago.
+priv fn ring_yield(mut r: ExpertRing, layer: u64) {
+    let held = ring_ids(r, layer, true)
+    for i in r.share..held.len() {
+        ring_unlink(mut r, held[i])
+        ring_link(mut r, held[i], r.after[r.place.len()])
+    }
+}
+
+// A layer's experts that are in memory, or those that are not, the ones used
+// last first.
+priv fn ring_ids(r: ExpertRing, layer: u64, held: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in layer*256..layer*256+256 { if (r.after[id] != id) == held { ids.push(id) } }
+    ids.sort_by { a, b => r.used[b].cmp(r.used[a]) }
+    move ids
+}
+
+// Most experts of a layer serve some of many tokens. While the GPU works on one
+// layer, those that the next one lacks can come, the ones used last first.
+// Those that it has count as used now, so none of them leaves for the others.
+priv fn ring_ahead(mut r: ExpertRing, layer: u64) {
+    r.early.clear()
+    if r.share == 0 || layer == r.layers { return }
+    for id in ring_ids(r, layer, true) { ring_renew(mut r, id) }
+    r.early = ring_ids(r, layer, false)
+    r.early.reverse()
+}
+
+priv fn ask_kernels(d: GpuObject) -> AskKernels needs { Metal, TextSystem } fails { Problem } {
+    try {
+        ask_library(d, true)?
+    } catch {
+        Problem { .. } => ask_library(d, false)?
+    }
+}
+
+priv fn ask_library(d: GpuObject, can_wait: bool) -> AskKernels needs { Metal, TextSystem } fails { Problem } {
+    let scope = if can_wait { ASK_AT_ONCE } else { ASK_AT_END }
+    let places = "constexpr constant uint LATE = $MAIL_LATE, WRONG = $MAIL_WRONG, QUESTIONS = $MAIL_QUESTIONS, SLOTS = $QUESTIONS, PLACE = $PLACE;"
+    let lib = gpu_library(d, "$scope\n$places\n$ASK_SHADERS", .None, true)?
+    let step: Vec<GpuObject> = [gpu_pipeline(d, lib, "ask_step_1")?, gpu_pipeline(d, lib, "ask_step_2")?]
+    AskKernels {
+        prompt: gpu_pipeline(d, lib, "ask_prompt")?
+        rest: gpu_pipeline(d, lib, "ask_rest")?
+        step: move step
+        guess: gpu_pipeline(d, lib, "ask_guess")?
+        rows: gpu_pipeline(d, lib, "ask_rows")?
+        can_wait
+    }
+}
+
+// Find the experts of all layers in the file. Those of the block that guesses
+// are used all the time, and in a format of their own. The GPU reads them in
+// place from the mapped file.
+priv fn gpu_experts(d: GpuObject, src: Source, held: GpuObject, move ask: AskKernels, layers: u64, guesses: bool, batch: u64, safe: GpuMatrix) -> GpuExperts
+    needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    let spans: Vec<FileRows> = []
+    for i in 0..layers { expert_spans(src, i, mut spans)? }
+    let places: Vec<u32> = []
+    for _ in 0..3 { push_address(mut places, Metal.address(safe.data)+safe.offset) }
+    let flags: Vec<u32> = []
+    if guesses {
+        let .Some(file) = src.file else { fail Problem { message: "Qwen4 needs its weights in a file" } }
+        let own: Vec<FileRows> = []
+        expert_spans(src, layers, mut own)?
+        let parts: Vec<(GpuObject, u64)> = []
+        for span in own {
+            let part = gpu_pages(d, file, span.base, 256*span.stride, "the experts that guess")?
+            Metal.include(held, part.0)
+            parts.push(part)
+        }
+        for e in 0..256 {
+            let weights: Vec<std.ffi.MutPtr<u8>> = []
+            for i in 0..3 {
+                let at = parts[i].1+e*own[i].stride
+                push_address(mut places, Metal.address(parts[i].0)+at)
+                weights.push(Metal.writable(parts[i].0).byte_add(at))
+            }
+            flags.push(expert_flag(1+e, weights))
+        }
+    }
+    let shared = places.len()/6
+    let ready = gpu_buffer(d, (layers+1)*256+2)?
+    gpu_write_words(ready, 4*256*layers, flags)?
+    let table = gpu_buffer(d, 6*(shared+256*layers))?
+    gpu_write_words(table, 0, places)?
+    GpuExperts {
+        kernel: move ask
+        ready
+        places: table
+        shared
+        spans: move spans
+        mail: gpu_buffer(d, MAIL_QUESTIONS+32*QUESTIONS)?
+        routes: gpu_buffer(d, batch*16)?
+        found: gpu_buffer(d, 6*256)?
+        shifts: gpu_buffer(d, 20)?
+        picks: gpu_buffer(d, 2*8*8)?
+    }
+}
+
+priv fn expert_spans(src: Source, layer: u64, mut spans: Vec<FileRows>) fails { Problem } {
+    for name in ["gate", "up", "down"] {
+        let down = name == "down"
+        let w = tensor(src.index, "blk.$layer.ffn_${name}_exps.weight", if down { 2048 } else { 512 }, if down { 512 } else { 2048 }, 256)?
+        spans.push(FileRows { base: w.offset, stride: (w.end-w.offset)/256 })
+    }
+}
+
+priv fn push_address(mut words: Vec<u32>, address: u64) {
+    words.push((address & 0xFFFFFFFF).to_u32())
+    words.push((address >> 32).to_u32())
+}
+
+// The experts of all layers are equally large.
+priv fn expert_bytes(x: GpuExperts) -> u64 { x.spans[0].stride+x.spans[1].stride+x.spans[2].stride }
+
+// Make so many places, hold them with the other weights, and start with equally
+// many experts of every layer. Many tokens then find about as many missing in
+// each, which the disk can bring while the GPU works on the layer before.
+priv fn expert_fill(x: GpuExperts, d: GpuObject, held: GpuObject, queue: GpuObject, file: i32, places: u64) -> ExpertRing
+    needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let layers = x.spans.len()/3
+    let ring = expert_ring(256*layers, places, x.shared)
+    let bytes = expert_bytes(x)
+    let table: Vec<u32> = []
+    let made: u64 = 0
+    while made < places {
+        let n = std.num.min(BLOCK, places-made)
+        let block = gpu_buffer(d, n*bytes/4)?
+        Metal.include(held, block)
+        let at = Metal.address(block)
+        for i in 0..3*n {
+            push_address(mut table, at)
+            at += x.spans[i%3].stride
+        }
+        ring.blocks.push(block)
+        made += n
+    }
+    gpu_write_words(x.places, 24*x.shared, table)?
+    gpu_hold(held, queue)
+    let first: Vec<u64> = []
+    for i in 0..places { first.push(i%layers*256+i/layers) }
+    let timing = GpuTiming {}
+    expert_bring(x, mut ring, file, first, mut timing)?
+    // Two layers are complete while many tokens go from one to the other.
+    if places > 512 && layers > 2 { ring.share = (places-512)/(layers-2) }
+    move ring
+}
+
+// The memory of a place that experts take turns in.
+priv fn expert_memory(x: GpuExperts, r: ExpertRing, place: u64) -> std.ffi.MutPtr<u8> needs { Metal, std.Unsafe } {
+    let i = place-x.shared
+    Metal.writable(r.blocks[i/BLOCK]).byte_add(i%BLOCK*expert_bytes(x))
+}
+
+// A flag names a place and marks what is in it. The kernels make the same mark
+// of the first word of each matrix.
+priv fn expert_flag(place: u64, weights: [std.ffi.MutPtr<u8>]) -> u32 needs { std.Unsafe } {
+    let mark: u64 = 0
+    for i in 0..3 {
+        let word: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(weights[i].raw())
+        let turned = word.read().to_u64() << 11*i
+        mark ^= turned | turned >> 32
+    }
+    (mark & (0xFFFFFFFF-PLACE) | place).to_u32()
+}
+
+// Let the GPU use an expert that is in its place.
+priv fn expert_show(x: GpuExperts, r: ExpertRing, id: u64) needs { Metal, std.Unsafe } fails { Problem } {
+    let gate = expert_memory(x, r, r.place[id])
+    let up = gate.byte_add(x.spans[0].stride)
+    gpu_write_word(x.ready, id, expert_flag(r.place[id], [gate, up, up.byte_add(x.spans[1].stride)]))?
+}
+
+// Free the places of experts. No kernel that is running may use them.
+priv fn expert_leave(x: GpuExperts, mut r: ExpertRing, ids: [u64]) needs { Metal, std.Unsafe } fails { Problem } {
+    for id in ids {
+        gpu_write_word(x.ready, id, 0)?
+        ring_remove(mut r, id)
+    }
+    std.sync.fence(.SeqCst)
+}
+
+// Read experts that are not in memory. The oldest ones make room. The GPU may
+// already be waiting, so it gets the new ones in portions and sees progress.
+priv fn expert_bring(x: GpuExperts, mut r: ExpertRing, file: i32, ids: [u64], mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    if ids.is_empty() { return }
+    let started = std.perf.now_ns()
+    let first: u64 = 0
+    while first < ids.len() {
+        let end = std.num.min(first+PORTION, ids.len())
+        let leave = ring_oldest(r, end-first)
+        expert_leave(x, mut r, leave)?
+        expert_read(x, mut r, file, ids[first..end])?
+        first = end
+    }
+    timing.added += ids.len()
+    timing.added_ns += std.perf.now_ns()-started
+}
+
+// Fill free places. If the disk fails, they stay free.
+priv fn expert_read(x: GpuExperts, mut r: ExpertRing, file: i32, ids: [u64]) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let pieces: Vec<Piece> = []
+    for i in 0..ids.len() {
+        let to = expert_memory(x, r, r.free[r.free.len()-1-i])
+        for part in 0..3 {
+            let span = x.spans[ids[i]/256*3+part]
+            pieces.push(Piece { at: span.base+ids[i]%256*span.stride, bytes: span.stride, to })
+            to = to.byte_add(span.stride)
+        }
+    }
+    Reader.copy(file, pieces)?
+    std.sync.fence(.SeqCst)
+    for id in ids {
+        ring_add(mut r, id)
+        expert_show(x, r, id)?
+    }
+}
+
+// While the program is idle, macOS may take the memory of all experts. It does
+// not have to save them first, because they are still in the file.
+priv fn expert_rest(mut r: ExpertRing) needs { Metal } {
+    // MTLPurgeableStateVolatile
+    for block in r.blocks { let _ = Metal.purgeable(block, 3) }
+    r.resting = true
+}
+
+// Go on with the experts that are still there.
+priv fn expert_wake(x: GpuExperts, mut r: ExpertRing) needs { Metal, std.Unsafe } fails { Problem } {
+    if !r.resting { return }
+    let empty: Vec<bool> = []
+    // MTLPurgeableStateNonVolatile and MTLPurgeableStateEmpty
+    for block in r.blocks { empty.push(Metal.purgeable(block, 2) == 4) }
+    r.resting = false
+    let lost: Vec<u64> = []
+    for id in ring_oldest(r, r.places) { if empty[(r.place[id]-x.shared)/BLOCK] { lost.push(id) } }
+    expert_leave(x, mut r, lost)?
+}
+
+// Bring a portion of them, unless the GPU has come to another layer. It uses
+// what it finds in memory without waiting for an answer, so nothing may leave
+// then. The GPU asks before it looks, and the CPU looks for a question after it
+// has cleared the flags of those that leave, so one of the two always notices
+// the other.
+priv fn expert_early(x: GpuExperts, mut r: ExpertRing, file: i32, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let come: Vec<u64> = []
+    let left = r.early.len()
+    while come.len() < PORTION && left > 0 {
+        left -= 1
+        let id = r.early[left]
+        if r.after[id] == id { come.push(id) }
+    }
+    let leave = ring_oldest(r, come.len())
+    for id in leave { gpu_write_word(x.ready, id, 0)? }
+    std.sync.fence(.SeqCst)
+    let number = r.answered+1
+    if mail_words(x, number).any({ word => word.to_u64() >> 8 == number & 0xFFFFFF }) {
+        for id in leave { expert_show(x, r, id)? }
+        return
+    }
+    r.early.truncate(left)
+    for id in leave { ring_remove(mut r, id) }
+    expert_bring(x, mut r, file, come, mut timing)?
+    timing.early += come.len()
+}
+
+// What the GPU has said about a question so far.
+priv fn mail_words(x: GpuExperts, number: u64) -> Vec<u32> needs { Metal, std.Unsafe } {
+    let words: Vec<u32> = Vec.filled(32, 0)
+    let _ = Metal.peek(mut words, Metal.contents(x.mail).byte_add(4*(MAIL_QUESTIONS+32*(number%QUESTIONS))), 128)
+    move words
+}
+
+// Ask which experts of a layer the tokens need. Return what the kernel that
+// asks has to know, and the layer.
+priv fn expert_question(mut r: ExpertRing, layer: u64, tokens: u64, wait: bool) -> Args {
+    Args { a: ring_ask(mut r, .Experts { layer, tokens }), b: if wait { 1 } else { 0 }, c: (8*tokens).to_u32(), d: layer.to_u32() }
+}
+
+priv fn expert_bind(e: GpuObject, x: GpuExperts, layer: u64) needs { Metal } {
+    Metal.bind(e, x.ready, layer*1024, 1)
+    Metal.bind(e, x.mail, 0, 2)
+    Metal.bind(e, x.places, 0, 3)
+}
+
+// Answer the questions that have arrived, in their order.
+priv fn expert_answer(x: GpuExperts, mut r: ExpertRing, file: i32, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    while r.answered < r.asked {
+        let number = r.answered+1
+        let words = mail_words(x, number)
+        for word in words { if word.to_u64() >> 8 != number & 0xFFFFFF { return } }
+        match r.questions[number%QUESTIONS] {
+            .Guess => { r.guess = .Some(guess_of(words)) }
+            .Experts { layer, tokens } => if layer < r.layers {
+                let ids: Vec<u64> = []
+                for i in 0..256 { if (words[i/8].to_u64() >> i%8) & 1 == 1 { ids.push(layer*256+i) } }
+                let ahead = ring_pass(mut r, layer, tokens) && x.kernel.can_wait
+                for id in ids { r.used[id] = number }
+                let absent = ring_use(mut r, ids)
+                expert_bring(x, mut r, file, absent, mut timing)?
+                if ahead { ring_ahead(mut r, layer+1) }
+            }
+        }
+        r.answered = number
+    }
+}
+
+// Where the two words of a guess are among the ready ones.
+priv fn guess_flags(x: GpuExperts) -> u64 needs { Metal } { Metal.byte_length(x.ready)/4-2 }
+
+priv fn guess_of(words: [u32]) -> u64 {
+    let id: u64 = 0
+    for i in 0..4 { id |= (words[i].to_u64() & 255) << 8*i }
+    id
+}
+
+// Answer until no more than a few questions are open. The GPU asks while its
+// command still runs. All questions must be there once the last command has
+// ended, so this cannot wait forever, even where early writes are not visible.
+// Between two questions there is time to bring some experts early.
+priv fn expert_finish(x: GpuExperts, mut r: ExpertRing, line: GpuLine, file: i32, open: u64, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    while true {
+        let over = line.sent.is_empty() || Metal.status(line_last(line)) >= 4
+        expert_answer(x, mut r, file, mut timing)?
+        if r.asked-r.answered <= open { break }
+        if over { line_missing(line, "the selected experts")? }
+        if r.early.is_empty() { let _ = Metal.nap(10) } else { expert_early(x, mut r, file, mut timing)? }
+    }
+}
+
+// Whatever a command has read in a place, the GPU can go on seeing it until the
+// command ends, even when another expert is there. So no expert may leave during
+// a command that has used it, and the next question has to wait for the next
+// command if it could make one leave. Those are the experts used longest ago.
+// With many tokens, they are those of the layer before.
+priv fn expert_apart(mut line: GpuLine, r: ExpertRing, layer: u64, tokens: u64) needs { Metal } {
+    if layer == r.layers { return }
+    let most = std.num.min(256, 8*tokens)
+    if line.experts > 0 && (tokens >= MANY || line.experts+most > r.places) { line_send(mut line, layer+1) }
+    line.experts += if tokens >= MANY { r.places } else { most }
+}
+
+// Put the experts within reach that a layer's tokens picked. The kernel that
+// asks can wait for them within its command, which saves the pause between two
+// commands. Otherwise the command ends here, and the next one asks again.
+priv fn expert_ask(mut line: GpuLine, queue: GpuObject, x: GpuExperts, mut r: ExpertRing, file: i32, layer: u64, tokens: u64, mut timing: GpuTiming,
+    ask: (GpuObject, Args) -> ()) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let wait = x.kernel.can_wait
+    expert_apart(mut line, r, layer, tokens)
+    ask(line_encoder(mut line, queue)?, expert_question(mut r, layer, tokens, wait))
+    if wait {
+        expert_answer(x, mut r, file, mut timing)?
+        if r.asked-r.answered < OPEN_QUESTIONS { return }
+        line_send(mut line, layer+1)
+        return expert_finish(x, mut r, line, file, OPEN_QUESTIONS/2, mut timing)?
+    }
+    line_send(mut line, layer+1)
+    expert_finish(x, mut r, line, file, 0, mut timing)?
+    line_wait(mut line, mut timing)?
+    ask(line_encoder(mut line, queue)?, expert_question(mut r, layer, tokens, false))
+}

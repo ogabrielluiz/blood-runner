@@ -1,0 +1,409 @@
+namespace brunner
+
+priv fn schema_of(source: str) -> Schema fails { Problem, std.json.Bad } {
+    let cursor = std.json.Cursor.new(source)
+    let .Some(at) = cursor.next_doc()? else { return any_object()? }
+    read_schema(at)?
+}
+
+// What the guide makes of a text, in the notation of the tables below: a bar
+// before the first character that does not fit, and dots after a text that fits
+// but is not whole.
+priv fn judged(s: Schema, text: str) -> str fails { Problem } {
+    let bytes = std.bytes.of_str(text)
+    let g = guide()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let next = at+std.text.decode_char(text, at).len
+        if !guide_tries(s, mut g, bytes.view_of()[at..next], false) { return "${text[0..at]}¦${text[at..text.len()]}" }
+        guide_take(s, mut g, bytes.view_of()[at..next])?
+        at = next
+    }
+    if guide_done(g) { text.clone() } else { "$text…" }
+}
+
+// Wherever a text is cut in two, the guide says the same about it. This leaves
+// out the rules for whole tokens.
+priv fn check_cuts(s: Schema, marked: str) needs { std.test.Asserts } fails { Problem } {
+    let plain = std.bytes.of_str(marked.replace("¦", "").replace("…", ""))
+    let fits = marked.replace("…", "").find("¦") ?? plain.len()
+    let bytes = plain.view_of()
+    for i in 0..=fits {
+        let g = guide()
+        assert guide_tries(s, mut g, bytes[0..i], false)
+        guide_take(s, mut g, bytes[0..i])?
+        assert guide_tries(s, mut g, bytes[i..fits], false)
+        assert !(fits < bytes.len() && guide_tries(s, mut g, bytes[i..bytes.len()], false))
+        guide_take(s, mut g, bytes[i..fits])?
+        assert fits < bytes.len() || guide_done(g) == !marked.ends_with("…")
+    }
+}
+
+priv fn check_replies(schema: str, replies: [str]) needs { std.test.Asserts } fails { Problem, std.json.Bad } {
+    let s = schema_of(schema)?
+    for reply in replies {
+        std.test.assert_eq_str(schema, judged(s, reply.replace("¦", "").replace("…", ""))?, reply)
+        check_cuts(s, reply)?
+    }
+}
+
+test "an object has its fields in the order of the schema" {
+    check_replies(r#"{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"},"maxItems":2}},"required":["name","tags"]}"#, [
+        r#"{"name":"a","tags":[]}"#
+        r#"{"name": "a", "age": 12, "tags": ["x", "y"]}"#
+        "{\n  \"name\": \"a\",\n  \"tags\": [\n    \"x\"\n  ]\n}\n"
+        r#"{"name":"a","tags":["x","y"¦,"z"]}"#
+        r#"{"¦age":1,"tags":[]}"#
+        r#"{"name":"a"¦}"#
+        r#"{"name":"a"¦ ,"tags":[]}"#
+        r#"{"name"¦ :"a","tags":[]}"#
+        r#"{"name":"a","tags":[] }"#
+        r#"{"name":"a","tags":[]} ¦x"#
+        r#"{"name":"a","¦other":1}"#
+        r#"{"name":"a","age":0¦12,"tags":[]}"#
+        r#"{"name":"a","age":1¦.5,"tags":[]}"#
+        r#"{"name":"a","tags":[]¦,}"#
+        r#"{"name":"a","tags":[…"#
+    ])?
+}
+
+test "names that the schema does not list come last and only once" {
+    check_replies(r#"{"type":"object","properties":{"a":{"type":"integer"},"no":false},"additionalProperties":{"type":"string"}}"#, [
+        r#"{}"#
+        r#"{"a":1,"b":"x","c":"y"}"#
+        r#"{"ab":"x","A":"x"}"#
+        r#"{"b":"x","a¦":1}"#
+        r#"{"\u0061¦":"x"}"#
+        r#"{"b":"x","b¦":"y"}"#
+        r#"{"b":"x","\u0062¦":"y"}"#
+        r#"{"no¦":"x"}"#
+        r#"{"b":¦1}"#
+        r#"{"é\n\"":"x","é\n":"x","\u00e9\n¦":"y"}"#
+    ])?
+    // However many fields can be left out, the one after them can come first.
+    let fields = ""
+    for i in 0..300 { fields.push("\"f$i\":{\"type\":\"null\"},") }
+    check_replies("{\"properties\":{$fields\"must\":{\"type\":\"integer\"}},\"required\":[\"must\"],\"additionalProperties\":{\"type\":\"boolean\"}}", [
+        r#"{"must":1}"#
+        r#"{"f7":null,"f299":null,"must":1,"f":true}"#
+        r#"{"f7":null,"f6¦":null}"#
+        r#"{"f¦":true}"#
+        r#"{"must":1,"f7¦":true}"#
+    ])?
+    check_replies(r#"{"type":"object","additionalProperties":{"type":"number"},"propertyNames":{"type":"string","enum":["x","y"]},"required":["y"]}"#, [
+        r#"{"y":2}"#
+        r#"{"x":1,"y":2}"#
+        r#"{"x":1¦}"#
+        r#"{"¦z":1}"#
+    ])?
+}
+
+test "a list has the number of items that the schema allows" {
+    check_replies(r#"{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":3}"#, [
+        "[1]", "[1, 2, 3]", "[¦]", "[1,2,3¦,4]", "[1,¦]", "[¦,1]", "[ 1 ]",
+    ])?
+    check_replies(r#"{"type":"array","prefixItems":[{"type":"string"},{"type":"integer"}],"items":{"type":"null"},"minItems":2}"#, [
+        r#"["a",1]"#, r#"["a",1,null,null]"#, r#"["a"¦]"#, r#"["a",1,¦2]"#, r#"[¦1]"#,
+    ])?
+    // What the schema does not speak of is left out.
+    check_replies(r#"{"prefixItems":[{"type":"string"},{"type":"integer"}]}"#, [r#"[]"#, r#"["a"]"#, r#"["a",1]"#, r#"["a",1¦,2]"#])?
+    check_replies(r#"{"items":[{"type":"string"}],"additionalItems":{"type":"integer"}}"#, [r#"["a",1,2]"#, r#"["a",¦"b"]"#])?
+}
+
+test "strings are whole characters and are counted as such" {
+    check_replies(r#"{"type":"string"}"#, [
+        r#""a\u00e9\ud83d\ude00\n\/""#
+        r#""é😀 ""#
+        r#""\ud83d¦""#
+        r#""\ud¦e00""#
+        r#""\¦x""#
+        r#""\u00¦g0""#
+        "\"a¦\nb\""
+        "\"a¦\tb\""
+        "\"a…"
+        "¦a"
+    ])?
+    check_replies(r#"{"type":"string","minLength":2,"maxLength":3}"#, [
+        r#""éé""#
+        r#""😀😀😀""#
+        r#""é¦""#
+        r#""ééé¦é""#
+        r#""ab\n""#
+        r#""abc¦\n""#
+        r#""a\ud83d\ude00\u00e9""#
+        r#""a\u00e9b¦c""#
+    ])?
+}
+
+test "numbers without limits can be long but not endless" {
+    let forty = "1234567890123456789012345678901234567890"
+    check_replies(r#"{"type":"number"}"#, [
+        "-1.5e-10", "1E+5", "0.0", "-0", "1e…", "1.…", "-…", "0¦1", "1.5¦.2", "1e10¦0", "¦+1", "¦.5", "1.0e5¦.0",
+        "$forty.$forty", "$forty¦1", "0.$forty¦1",
+    ])?
+    check_replies(r#"{"type":"integer"}"#, ["12", "-7", "1¦.0", "1¦e2", "$forty", "$forty¦1"])?
+}
+
+test "a number stays within its limits from the first digit on" {
+    check_replies(r#"{"type":"integer","minimum":5,"maximum":120}"#, ["4…", "5", "9", "13", "12", "120", "12¦1", "13¦0", "¦-1", "¦0", "2¦.0"])?
+    check_replies(r#"{"type":"integer","minimum":-20,"maximum":-3}"#, ["-2…", "-3", "-20", "-2¦1", "-¦0", "¦3"])?
+    check_replies(r#"{"type":"integer","minimum":-5,"maximum":12}"#, ["-5", "0", "12", "-¦6", "1¦3", "-¦0"])?
+    check_replies(r#"{"type":"number","minimum":0,"maximum":1}"#, ["0", "0.75", "1.0", "1.0¦1", "¦-0", "0¦e1", "¦2"])?
+    check_replies(r#"{"type":"number","exclusiveMinimum":0,"maximum":1}"#, ["0…", "0.0…", "0.01", "1"])?
+    check_replies(r#"{"type":"number","minimum":0,"exclusiveMinimum":true,"maximum":5,"exclusiveMaximum":true}"#, ["0…", "4.99", "¦5"])?
+    check_replies(r#"{"type":"number","maximum":98.6}"#, ["98.6", "98.6¦1", "-1000", "9¦9", "9"])?
+    check_replies(r#"{"type":"number","minimum":1e2,"maximum":1.5E+2}"#, ["1…", "100", "150.0", "15¦1", "¦9"])?
+    check_replies(r#"{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}"#, ["9007199254740991", "900719925474099¦2", "-9007199254740991"])?
+    check_replies(r#"{"type":"integer","minimum":0,"maximum":18446744073709551615}"#, ["9999999999999999999", "1844674407370955161¦5"])?
+    check_replies(r#"{"type":"integer","maximum":1e300}"#, ["9999999999999999999", "9999999999999999999¦9"])?
+    // Limits with more digits than a reply can have become a little tighter.
+    check_replies(r#"{"type":"number","minimum":1e-17}"#, ["0…", "0.0000000000000002", "0.000000000000000¦1", "¦-1"])?
+    check_replies(r#"{"type":"number","maximum":-1e-17}"#, ["-0…", "-0.0000000000000002", "¦0"])?
+    check_replies(r#"{"type":"number","minimum":-1e-17,"maximum":1e-17}"#, ["0", "0.0000000000000000", "0.000000000000000¦1", "¦-0"])?
+}
+
+test "a multiple of a step is reached or not begun" {
+    check_replies(r#"{"type":"integer","multipleOf":5,"minimum":12,"maximum":31}"#, ["15", "2…", "20", "25", "30", "1¦0", "3¦5"])?
+    check_replies(r#"{"type":"number","multipleOf":0.25,"minimum":0}"#, ["0", "1.5", "1.25", "1.2…", "1.2¦6", "7.0"])?
+    check_replies(r#"{"type":"number","multipleOf":0.01}"#, ["19.99", "19.99¦9", "19.990", "-3.1"])?
+    check_replies(r#"{"allOf":[{"type":"number","multipleOf":0.5},{"multipleOf":2}]}"#, ["4", "3…", "4¦.0"])?
+}
+
+test "a constant can have more digits than the guide counts" {
+    check_replies(r#"{"type":"integer","const":18446744073709551615}"#, ["18446744073709551615"])?
+    check_replies(r#"{"type":"integer","const":1e25}"#, ["1e25"])?
+    check_replies(r#"{"type":"number","minimum":0,"const":9e-17}"#, ["9e-17"])?
+    check_replies(r#"{"maximum":1e-16,"enum":[1e-16,1.1e-16]}"#, ["1e-16", "1¦.1e-16"])?
+    check_replies(r#"{"type":"integer","enum":[3,3.5,2.0,1e19,-4,"5"],"minimum":-3}"#, ["3", "3¦.5", "¦-4"])?
+}
+
+test "a choice stays open until the text decides it" {
+    check_replies(r#"{"enum":["ab","abc","b",1,12,null,true]}"#, [r#""ab""#, r#""abc""#, "1", "12", "nul…", "true", r#""a¦c""#, "12¦3", "¦false", r#""ab¦d""#])?
+    check_replies(r#"{"type":"string","enum":["ab",1]}"#, [r#""ab""#, "¦1"])?
+    check_replies(r#"{"enum":["b",[1],"a","b",[1]]}"#, [r#""b""#, "[1]", r#"[1¦,1]"#])?
+    check_replies(r#"{"const":{"a":[1,"é"]}}"#, [r#"{"a":[1,"é"]}"#, r#"{"a": [1, "é"]}"#, r#"{"a":[¦2]}"#, r#"{"a":[1¦]}"#, "{¦}"])?
+    check_replies(r#"{"type":["string","null"],"maxLength":1}"#, ["null", r#""x""#, r#""x¦y""#, "¦1"])?
+    let kinds = r#"{"anyOf":[{"type":"object","properties":{"k":{"const":"a"},"x":{"type":"integer"}},"required":["k","x"]},{"type":"object","properties":{"k":{"const":"b"},"y":{"type":"string"}},"required":["k","y"]}]}"#
+    check_replies(kinds, [r#"{"k":"b","y":"1"}"#, r#"{"k":"a","x":1}"#, r#"{"k":"b","¦x":1}"#, r#"{"k":"¦c"}"#])?
+    // Two choices that begin alike are read side by side.
+    check_replies(r#"{"oneOf":[{"type":"array","items":{"type":"integer"}},{"type":"array","items":{"type":"number"},"maxItems":2}]}"#, ["[1,2,3]", "[1.5,2]", "[1.5,2¦,3]", "[1,2,3¦.5]"])?
+}
+
+test "a schema can contain itself" {
+    check_replies(r##"{"$defs":{"n":{"type":"object","properties":{"v":{"type":"integer"},"next":{"anyOf":[{"$ref":"#/$defs/n"},{"type":"null"}]}},"required":["v","next"]}},"$ref":"#/$defs/n"}"##, [
+        r#"{"v":1,"next":{"v":2,"next":null}}"#
+        r#"{"v":1,"next":¦1}"#
+        r#"{"v":1,"next":{"v":2¦}}"#
+    ])?
+    check_replies(r##"{"type":"array","items":{"$ref":"#"}}"##, ["[]", "[[],[[]]]", "[[],[[…", "[¦1]"])?
+}
+
+test "a value obeys all rules that are given for it" {
+    check_replies(r##"{"$defs":{"s":{"type":"string","minLength":2}},"$ref":"#/$defs/s","maxLength":3}"##, [r#""ab""#, r#""a¦""#, r#""abc¦d""#])?
+    check_replies(r#"{"allOf":[{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},{"type":"object","properties":{"b":{"type":"string"},"a":{"maximum":5}},"required":["b"]}]}"#, [
+        r#"{"a":1,"b":"x"}"#
+        r#"{"a":¦6,"b":"x"}"#
+        r#"{"a":1¦}"#
+    ])?
+    // One part names a field or an item, the other has a rule for all of them.
+    check_replies(r#"{"allOf":[{"properties":{"a":{"type":"integer"}}},{"additionalProperties":{"maximum":5}}]}"#, [r#"{"a":5}"#, r#"{"a":¦6}"#, r#"{"a":5¦,"b":1}"#])?
+    check_replies(r#"{"allOf":[{"prefixItems":[{"type":"integer"}]},{"items":{"maximum":5}}]}"#, ["[5]", "[¦6]"])?
+    // Such a rule also holds for what a third part names, wherever it stands.
+    let a = r#"{"properties":{"a":{"type":"integer"}}}"#
+    let b = r#"{"properties":{"b":{"type":"integer"}}}"#
+    let rule = r#"{"additionalProperties":{"maximum":5}}"#
+    for parts in ["$a,$rule,$b", "$a,$b,$rule"] {
+        check_replies("{\"allOf\":[$parts]}", [r#"{"a":5,"b":5}"#, r#"{"b":¦6}"#, r#"{"b":5¦,"c":1}"#])?
+    }
+    check_replies(r#"{"allOf":[{"prefixItems":[{"type":"integer"}]},{"items":{"maximum":5}},{"prefixItems":[{"type":"integer"},{"type":"integer"}]}]}"#, ["[1,5]", "[1,¦6]"])?
+    check_replies(r#"{"allOf":[{"prefixItems":[{"type":"integer"}]},{"minItems":2}]}"#, ["[1,true]", "[1¦]"])?
+    check_replies(r#"{"type":"integer","enum":[1,2,3,"a"],"minimum":2}"#, ["2", "3", "¦1", r#"¦"a""#])?
+    // Without a type, rules about strings say nothing about numbers.
+    check_replies(r#"{"minLength":2,"minimum":3}"#, [r#""ab""#, "3", r#""a¦""#, "¦true"])?
+    check_replies(r#"{"anyOf":[{"minLength":2},{"type":"null"}]}"#, [r#""ab""#, "null", r#""a¦""#])?
+    check_replies(r#"{"title":"Anything","description":"at all"}"#, ["1", "[1,{\"a\":[]}]", r#""a""#, "null"])?
+    check_replies("true", ["1", "tru…", "{}"])?
+}
+
+test "a pattern can match anywhere and knows its anchors" {
+    check_replies(r#"{"type":"string","pattern":"^[a-z]+$"}"#, [r#""abc""#, r#""¦""#, r#""a¦é""#, r#""a¦ ""#])?
+    check_replies(r#"{"type":"string","pattern":"b"}"#, [r#""abc""#, r#""a¦""#, r#""\"b""#])?
+    check_replies(r#"{"type":"string","pattern":"^a|b$"}"#, [r#""ax""#, r#""xb""#, r#""xa¦""#])?
+    check_replies(r#"{"type":"string","pattern":"^(?:a$|b)"}"#, [r#""a""#, r#""bx""#, r#""a¦x""#])?
+    check_replies(r#"{"type":"string","pattern":"^a\\$"}"#, [r#""a$x""#, r#""a¦b""#])?
+    check_replies(r#"{"type":"string","pattern":"^[^\\s@]+@[^\\s@]+\\.\\w{2,3}$"}"#, [r#""a@b.co""#, r#""a@b.c¦""#, r#""a¦ @b.co""#])?
+    check_replies(r#"{"type":"string","pattern":"^[^-,]+$"}"#, [r#""a b""#, r#""a¦-""#])?
+    check_replies(r#"{"type":"string","pattern":"^[A-Z]{1,300}$"}"#, [r#""AB""#, r#""¦""#, r#""A¦b""#])?
+    check_replies(r#"{"type":"string","pattern":"^.{2}$"}"#, [r#""éa""#, r#""é¦""#, r#""éa¦b""#, r#""é\¦n""#])?
+}
+
+test "the members of a class are the ones that JavaScript finds" {
+    // Each class with all its members among these signs, as node gives them.
+    let signs: Vec<str> = ["!", "\"", "#", "%", "&", "*", "+", ",", "-", ".", "/", "1", "9", ":", "=", "@", "A", "Z", "[", r"\", "]", "^", "_", "a", "b", "z", "{", "|", "~", "é", "٣"]
+    let classes: Vec<(str, str)> = [
+        (r"[+-\d]", "+-19"), (r"[*-\d]", "*-19"), (r"[.-\w]", "-.19AZ_abz"), (r"[\w-.]", "-.19AZ_abz"), (r"[\d-z]", "-19z"), (r"[a-b-z]", "-abz")
+        (r"[\d--z]", "-19z"), (r"[a-\d--1]", "-./19a"), (r"[a-\x62--1]", "-./1ab"), (r"[\s-9]", "-9"), (r"[!--]", "!\"#%&*+,-"), (r"[%--]", "%&*+,-")
+        (r"[--/]", "-./"), (r"[-b]", "-b"), (r"[b-]", "-b"), (r"[^a&&b]", "!\"#%*+,-./19:=@AZ[\\]^_z{|~é٣"), (r"[a-z&&]", "&abz"), (r"[a~~z]", "az~")
+        (r"[a||z]", "az|"), (r"[[:a]", ":[a"), (r"[[:alpha:]", ":[a"), (r"[\w!&&*]", "!&*19AZ_abz"), (r"[\x41-\u005a-b]", "-AZb"), (r"[\u{61}é]", "aé")
+        (r"[^\W]", "19AZ_abz"), (r"[^\W_]", "19AZabz"), (r"[\\\d]", r"19\"), (r"[^]", std.text.join(signs, "")), (r"[^\s\S]", ""), (r"[\]\-\\]", r"-\]")
+        (r#"["-+]"#, "\"#%&*+")
+    ]
+    for case in classes {
+        let s = schema_of("{\"type\":\"string\",\"pattern\":${std.json.encode("^${case.0}$$")}}")?
+        let members = ""
+        for sign in signs { if !judged(s, std.json.encode(sign))?.contains("¦") { members.push(sign) } }
+        std.test.assert_eq_str(case.0, members, case.1)
+    }
+}
+
+test "the formats that OpenAI enforces hold here too" {
+    let formats: Vec<(str, Vec<str>)> = [
+        ("date", ["2026-12-28", "2024-02-29", "2000-02-29", "2026-1¦3-01", "2026-02-¦30", "2026-04-3¦1", "2025-02-2¦9", "1900-02-2¦9", "2026-1¦-1"])
+        ("time", ["10:11:12Z", "23:59:59.123456789+05:30", "10:11:12¦", "2¦4:00:00Z", "10:11:¦60Z", "10:11:12.¦Z"])
+        ("date-time", ["2026-12-28T10:11:12.123Z", "2026-12-28T00:00:00-03:00", "2026-12-28¦ 10:11:12Z", "2026-12-28¦"])
+        ("duration", ["P3D", "PT1H30M", "P1Y2M3DT4S", "P2W", "P¦", "PT¦", "P1M1¦Y", "P1¦H"])
+        ("uuid", ["123e4567-e89b-12d3-a456-426614174000", "123e4567¦e89b", "123e456¦-e89b", "¦g"])
+        ("hostname", ["example.com", "a-1.b", "localhost", "a-¦", "¦-a", "a.¦.b"])
+        ("email", ["ana.b+c@mail.example.com", "ana@mail¦", "ana¦", "ana¦ b@c.d", "a.¦@b.c", "¦@b.c"])
+        ("ipv4", ["192.168.0.1", "255.255.255.255", "25¦6.0.0.1", "0¦1.2.3.4", "1.2.3¦"])
+        ("ipv6", ["::1", "fe80::1:2", "1:2:3:4:5:6:7:8", "::", "::ffff:192.168.0.1", "1:2:3:4:5:6:7:8¦:9", "1::2:¦:3", "1:2¦", "1234¦5"])
+    ]
+    for item in formats {
+        let marked: Vec<str> = []
+        for text in item.1 { marked.push("\"$text\"") }
+        check_replies("{\"type\":\"string\",\"format\":\"${item.0}\"}", marked)?
+    }
+    // Others describe a text and allow all.
+    check_replies(r#"{"type":"string","format":"phone"}"#, [r#""any text""#])?
+}
+
+test "white space between the parts has an end" {
+    let twenty = "                    "
+    let schema = r#"{"type":"array","items":{"type":"integer"}}"#
+    check_replies(schema, [
+        "[ 1, 2 ] ", "[ ¦ 1]", "[1, ¦ 2]", "¦ [1]", "[¦\t1]", "[\n\t1\n]", "[1\n¦,2]", "[\n\n¦\n1]", "[1] ¦ ", "[1]\n\n¦\n"
+        "[\n\n$twenty${twenty}1]"
+        "[\n$twenty$twenty¦ 1]"
+        "[\n\n$twenty$twenty¦ 1]"
+    ])?
+}
+
+test "what a token can start with changes with every token" {
+    let s = schema_of(r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#)?
+    let pieces: Vec<str> = ["{", "{\"", " {", "\"a", " \"a", " \"b", "1", " 1", " x", "}", " }", "  "]
+    let steps: Vec<(str, str)> = [("", "{|{\""), ("{", "\"a| \"a"), ("\"a\":", "1| 1"), (" 1", "1|}| }"), ("}", "")]
+    let g = guide()
+    for step in steps {
+        if !step.0.is_empty() { guide_take(s, mut g, std.bytes.of_str(step.0))? }
+        // The second round is answered from memory where that is possible.
+        for _ in 0..2 {
+            let fitting: Vec<str> = []
+            for piece in pieces { if guide_fits(s, mut g, std.bytes.of_str(piece)) { fitting.push(piece.clone()) } }
+            std.test.assert_eq_str("after ${step.0}", std.text.join(fitting, "|"), step.1)
+        }
+    }
+}
+
+// Why a reply cannot go on with a token, or nothing.
+priv fn take_failure(s: Schema, mut g: Guide, piece: str) -> str {
+    try {
+        guide_take(s, mut g, std.bytes.of_str(piece))?
+        ""
+    } catch { Problem { message } => message }
+}
+
+test "too many choices that begin alike end a reply with a reason" {
+    let reason = "the schema leaves more than 256 ways to read the reply"
+    let objects = "{\"type\":\"null\"}"
+    for i in 0..256 { objects.push(",{\"properties\":{\"f$i\":{}},\"required\":[\"f$i\"],\"type\":\"object\"}") }
+    std.test.assert_eq_str("256 objects", take_failure(schema_of("{\"anyOf\":[$objects]}")?, mut guide(), "{"), "")
+    // Wherever the last choice stands, it is one too many. The end of the reply
+    // has to come from there, not from a model that finds other tokens.
+    for choices in ["$objects,{\"const\":{}}", "{\"const\":{}},$objects"] {
+        let more = schema_of("{\"anyOf\":[$choices]}")?
+        for piece in ["{", "{}", "{\"f7"] {
+            let g = guide()
+            assert guide_fits(more, mut g, std.bytes.of_str(piece))
+            std.test.assert_eq_str(piece, take_failure(more, mut g, piece), reason)
+        }
+        // A trial of such a token does not count.
+        let g = guide()
+        assert guide_fits(more, mut g, std.bytes.of_str("{"))
+        std.test.assert_eq_str("null", take_failure(more, mut g, "null"), "")
+        assert guide_closed(g)
+    }
+    // Short lists of values are read together.
+    let lists = "{\"enum\":[1,2]}"
+    for i in 0..300 { lists.push(",{\"enum\":[\"a$i\",\"b$i\"]}") }
+    check_replies("{\"anyOf\":[$lists]}", ["2", r#""b299""#, r#""b30¦0""#])?
+}
+
+test "a reply is over when nothing else can follow" {
+    let s = schema_of(r#"{"type":["integer","object"]}"#)?
+    for item in [("1", true, false), ("{", false, false), ("{}", true, true)] {
+        let g = guide()
+        guide_take(s, mut g, std.bytes.of_str(item.0))?
+        assert guide_done(g) == item.1 && guide_closed(g) == item.2
+    }
+    let g = guide()
+    guide_take(schema_of(r#"{"enum":["a","b","a"]}"#)?, mut g, std.bytes.of_str("\"a\""))?
+    assert guide_closed(g)
+}
+
+test "the end comes after a whole value, and control tokens never count as text" {
+    let t = byte_tokenizer()?
+    let schema = Option.Some(schema_of(r#"{"type":"string"}"#)?)
+    let g = guide()
+    for step in [("\"<", false), ("\"", true)] {
+        if schema is .Some(s) { guide_take(s, mut g, std.bytes.of_str(step.0))? }
+        assert token_fits(t, schema, mut g, t.end_msg) == step.1 && token_fits(t, schema, mut g, t.end_text) == step.1
+        assert !token_fits(t, schema, mut g, t.start_msg)
+    }
+    assert token_fits(t, .None, mut g, t.start_msg)
+    // A token without a text would leave everything as it is, for ever.
+    if schema is .Some(s) { assert !guide_fits(s, mut g, []) }
+}
+
+test "under a pattern, a token ends with a whole character" {
+    let free = schema_of(r#"{"type":"string"}"#)?
+    let ruled = schema_of(r#"{"type":"string","pattern":"^[é\n]+$"}"#)?
+    let starts: Vec<(str, u64, bool)> = [("\"é", 2, false), ("\"\\n", 2, false), ("\"é", 3, true), ("\"\\n", 3, true)]
+    for item in starts {
+        let piece = std.bytes.of_str(item.0).slice(0, item.1)
+        assert guide_fits(free, mut guide(), piece)
+        assert guide_fits(ruled, mut guide(), piece) == item.2
+    }
+}
+
+// A writer that takes any byte that fits.
+test "a value can always go on or end, and it is JSON" (seed: u64) {
+    let schemas: Vec<str> = [
+        "{}"
+        r#"{"type":"object"}"#
+        r#"{"type":"object","properties":{"a":{"type":"integer","minimum":-40,"maximum":1234567},"b":{"enum":["x","xy",null,1,12]},"c":{"type":"number","exclusiveMinimum":0.25,"maximum":7}},"required":["b"],"additionalProperties":{"type":"boolean"}}"#
+        r#"{"type":"array","prefixItems":[{"type":"string","maxLength":3},{"type":"number","multipleOf":0.05,"minimum":3.01,"maximum":3.1}],"items":{"type":"string","format":"date-time"},"minItems":3,"maxItems":4}"#
+        r#"{"anyOf":[{"type":"string","pattern":"^(ab|cd)+x?$"},{"type":"string","format":"ipv6"},{"type":"string","format":"duration"},{"type":"integer","multipleOf":7,"minimum":10,"maximum":15}]}"#
+        r##"{"$defs":{"n":{"type":"object","properties":{"v":{"type":"string","maxLength":1},"next":{"anyOf":[{"$ref":"#/$defs/n"},{"type":"null"}]}},"required":["v","next"]}},"$ref":"#/$defs/n"}"##
+    ]
+    let rng = std.rand.seeded(seed)
+    for source in schemas {
+        let s = schema_of(source)?
+        for _ in 0..10 {
+            let g = guide()
+            let said: Vec<u8> = []
+            loop {
+                if guide_closed(g) || (guide_done(g) && rng.below(4) == 0) { break }
+                let fitting: Vec<u8> = []
+                for b in 0..256 { if guide_fits(s, mut g, [b.to_u8()]) { fitting.push(b.to_u8()) } }
+                if fitting.is_empty() { std.test.fail_msg("$source leaves no way on after ${std.text.from_utf8_lossy(said)}") }
+                let next = fitting[rng.below(fitting.len())]
+                said.push(next)
+                guide_take(s, mut g, [next])?
+            }
+            assert guide_tries(s, mut guide(), said, false)
+            let cursor = std.json.Cursor.new(said)
+            assert cursor.next_doc()?.is_some() && cursor.at_end()
+            let _ = std.json.decode_value_bytes(said, 1000)?
+        }
+    }
+}

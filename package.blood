@@ -1,0 +1,38 @@
+Package {
+    name: "brunner"
+    version: "0.1.0"
+    entry: "brunner.main"
+    src: "src"
+    toolchain: "0.0.25"
+    deps: [
+        Dep { name: "blas.cblas", source: .Blood, allow_ffi: true }
+        Dep { name: "blas", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "gguf", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "CFStringCreateWithBytes", "CFStringCreateMutableCopy", "CFStringNormalize",
+            "CFStringGetLength", "CFStringGetBytes", "CFRelease",
+            "MTLCreateSystemDefaultDevice", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
+            "objc_release", "newCommandQueue", "newBufferWithLength:options:", "contents",
+            "commandBuffer", "computeCommandEncoder", "computeCommandEncoderWithDispatchType:", "memoryBarrierWithScope:", "endEncoding", "commit", "waitUntilCompleted", "status", "error", "code",
+            "newLibraryWithSource:options:error:", "newFunctionWithName:",
+            "newComputePipelineStateWithFunction:error:", "setComputePipelineState:", "setBuffer:offset:atIndex:",
+            "dispatchThreadgroups:threadsPerThreadgroup:", "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:", "supportsFamily:", "setLanguageVersion:", "memcpy",
+            "objc_autorelease", "objc_retain", "maxTotalThreadsPerThreadgroup", "newBufferWithBytes:length:options:", "maxBufferLength",
+            "threadExecutionWidth", "setBytes:length:atIndex:",
+            "newBufferWithBytesNoCopy:length:options:deallocator:", "length",
+            "GPUStartTime", "GPUEndTime", "pread", "recommendedMaxWorkingSetSize", "currentAllocatedSize",
+            "mmap", "munmap", "poll", "localizedDescription", "gpuAddress", "fcntl", "usleep",
+            "objc_getClass", "new", "newResidencySetWithDescriptor:error:", "addAllocation:", "setPurgeableState:", "containsAllocation:", "requestResidency", "endResidency", "addResidencySet:"
+        ]
+        macos: Link { frameworks: ["CoreFoundation", "Metal", "Foundation"], libs: ["objc"] }
+    }
+}

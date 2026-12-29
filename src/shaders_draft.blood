@@ -1,0 +1,53 @@
+namespace brunner
+
+// Kernels of the block that guesses the next token. Its weights are Q5_K.
+priv const DRAFT_SHADERS: str = """
+// The block reads a token together with what the last layer left of the token
+// before it. Normalize both and join them for each of the four streams. The
+// first token of a prompt's window finds that in a buffer of its own.
+kernel void draft_join(device const float4 *token [[buffer(0)]], device const float4 *streams [[buffer(1)]],
+                       device const float4 *token_norm [[buffer(2)]], device const float4 *left_norm [[buffer(3)]],
+                       device float4 *out [[buffer(4)]], constant uint *p [[buffer(5)]], device const float4 *before [[buffer(6)]],
+                       uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint s = tid/32, lane = tid%32, row = p[1]+t;
+    device const float4 *left = (row == 0 ? before : streams+(row-1)*2048) + s*512;
+    threadgroup float2 part[4];
+    token += t*512;
+    left_norm += s*512;
+    float2 sum = 0;
+    for (uint i = lane; i < 512; i += 32) sum += float2(dot(left[i], left[i]), dot(token[i], token[i]));
+    sum = simd_sum(sum);
+    if (lane == 0) part[s] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float eps = as_type<float>(p[0]);
+    const float a = rsqrt(part[0].y/2048.0f+eps), b = rsqrt((part[0].x+part[1].x+part[2].x+part[3].x)/8192.0f+eps);
+    out += (t*4+s)*1024;
+    for (uint i = lane; i < 512; i += 32) {
+        out[i] = token[i]*a*token_norm[i];
+        out[512+i] = left[i]*b*left_norm[i];
+    }
+}
+
+kernel void draft_gate_up(device const Pick *picks [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+                          uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint lane = tid%32, row = group.x*4+tid/32, block = lane/4, k = lane%4, at = (row*8+block)*176;
+    const Pick pick = picks[group.y];
+    const Quarter q = quarter(x+block*64+k*16);
+    const float2 sum = simd_sum(float2(k_quarter<true>(pick.gate+at, k, q), k_quarter<true>(pick.up+at, k, q)));
+    if (lane == 0) out[group.y*512+row] = sum.x*q4_sigmoid(sum.x)*sum.y;
+}
+
+// Add the weighted experts to the shared one, whose output is there already.
+kernel void draft_experts(device const Pick *picks [[buffer(0)]], device const float4 *hidden [[buffer(1)]],
+                          device float *out [[buffer(2)]], device const float *score [[buffer(3)]],
+                          uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint lane = tid%32, row = group*4+tid/32, block = lane/4%2, k = lane%4;
+    float sum = 0;
+    for (uint e = lane/8; e < 8; e += 4) {
+        const Quarter q = quarter(hidden+e*128+block*64+k*16);
+        sum += picks[e].weight*k_quarter<true>(picks[e].down+(row*2+block)*176, k, q);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) out[row] = out[row]*score[0]+sum;
+}
+"""

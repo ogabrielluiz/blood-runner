@@ -1,0 +1,263 @@
+namespace brunner
+
+priv struct Streams {
+    priv norm: GpuObject
+    priv down: GpuMatrix
+    priv up: GpuMatrix
+}
+
+priv struct Experts {
+    priv router: GpuMatrix
+    priv shared_router: GpuMatrix
+    priv shared_gate: GpuMatrix
+    priv shared_up: GpuMatrix
+    priv shared_down: GpuMatrix
+}
+
+priv struct Qwen4Layer {
+    priv attention: Streams
+    priv mixer: GpuMixer
+    priv ffn: Streams
+    priv experts: Experts
+}
+
+priv struct GpuPle {
+    priv key: GpuMatrix
+    priv value: GpuMatrix
+    priv key_scale: GpuObject
+    priv query_scale: GpuObject
+    priv conv_scale: GpuObject
+    priv filter: GpuObject
+    priv ring: GpuObject
+    priv saved: Vec<GpuObject>
+}
+
+priv struct Qwen4Kernels {
+    priv project: GpuObject
+    priv heads: GpuObject
+    priv queries: GpuObject
+    priv rates: GpuObject
+    priv output_gate: GpuObject
+    priv repeat: GpuObject
+    priv norm: GpuObject
+    priv bottleneck: GpuObject
+    priv reduce: GpuObject
+    priv mix: GpuObject
+    priv inject: GpuObject
+    priv route: GpuObject
+    priv ple_gate: GpuObject
+    priv ple_conv: GpuObject
+}
+
+priv struct GpuQwen4 {
+    priv device: GpuObject
+    priv experts: GpuExperts
+    priv step_size: u64
+    priv batch: u64
+    priv kernel: Qwen4Kernels
+    priv prompt: GpuPrompt
+    priv step: Option<GpuStep>
+    priv draft: Option<GpuDraft>
+    priv ple: GpuPle
+    priv layers: Vec<Qwen4Layer>
+    priv head: Streams
+    priv rows: GpuObject
+    priv streams: GpuObject
+    priv normalized: GpuObject
+    priv low: GpuObject
+    priv compact: GpuObject
+    priv wide: GpuObject
+    priv scores: GpuObject
+    priv shared_score: GpuObject
+    priv hidden: GpuObject
+    priv outputs: GpuObject
+}
+
+priv fn q4_library(d: GpuObject) -> GpuObject needs { Metal, TextSystem } fails { Problem } {
+    if !has_tiles(d) { fail Problem { message: "Qwen4 needs Metal 4, which came with macOS 26" } }
+    let exact = "$SHADERS\n$QWEN4_SHADERS\n$QSA_SHADERS\n$STEP_SHADERS\n$DRAFT_SHADERS\n$PICK_SHADERS"
+    gpu_library(d, "$exact\n$FAST_MATH\n$TILE_SHADERS\n$PROMPT_SHADERS", .Some(tile_language()?), true)?
+}
+
+priv fn q4_kernels(d: GpuObject, lib: GpuObject) -> Qwen4Kernels needs { Metal, TextSystem } fails { Problem } {
+    Qwen4Kernels {
+        project: gpu_pipeline(d, lib, "project")?
+        heads: gpu_pipeline(d, lib, "heads")?
+        queries: gpu_pipeline(d, lib, "q4_queries")?
+        rates: gpu_pipeline(d, lib, "delta_prepare")?
+        output_gate: gpu_pipeline(d, lib, "delta_gate")?
+        repeat: gpu_pipeline(d, lib, "q4_repeat")?
+        norm: gpu_pipeline(d, lib, "q4_norm")?
+        bottleneck: gpu_pipeline(d, lib, "q4_bottleneck")?
+        reduce: gpu_pipeline(d, lib, "q4_reduce")?
+        mix: gpu_pipeline(d, lib, "q4_mix")?
+        inject: gpu_pipeline(d, lib, "q4_inject")?
+        route: gpu_pipeline(d, lib, "q4_route")?
+        ple_gate: gpu_pipeline(d, lib, "q4_ple_gate")?
+        ple_conv: gpu_pipeline(d, lib, "q4_ple_conv")?
+    }
+}
+
+priv fn q4_experts(d: GpuObject, src: Source, p: str) -> Experts needs { Metal, std.Unsafe } fails { Problem } {
+    let gate = gpu_vector(d, src, "$p.ffn_gate_inp_shexp.weight", 2048)?
+    Experts {
+        router: gpu_matrix(d, src, "$p.ffn_gate_inp.weight", 256, 2048)?
+        shared_router: GpuMatrix { data: gate, kind: 0, rows: 1, cols: 2048 }
+        shared_gate: gpu_matrix(d, src, "$p.ffn_gate_shexp.weight", 512, 2048)?
+        shared_up: gpu_matrix(d, src, "$p.ffn_up_shexp.weight", 512, 2048)?
+        shared_down: gpu_matrix(d, src, "$p.ffn_down_shexp.weight", 2048, 512)?
+    }
+}
+
+priv fn q4_streams(d: GpuObject, src: Source, p: str, final: bool = false) -> Streams needs { Metal, std.Unsafe } fails { Problem } {
+    let down = if final { "down" } else { "down_inject" }
+    Streams {
+        norm: gpu_vector(d, src, "${p}_norm.weight", 8192)?
+        down: gpu_matrix(d, src, "${p}_$down.weight", if final { 256 } else { 260 }, 8192)?
+        up: gpu_matrix(d, src, "${p}_up.weight", 8192, 256)?
+    }
+}
+
+priv fn q4_split(d: GpuObject, src: Source, name: str, rows: u64, first: u64) -> (GpuMatrix, GpuMatrix) needs { Metal, std.Unsafe } fails { Problem } {
+    let spec = tensor(src.index, name, rows, 2048)?
+    let top = gpu_matrix(d, src, name, rows, 2048)?
+    let rest = top
+    top.rows = first
+    rest.rows = rows-first
+    rest.offset += first*((spec.end-spec.offset)/rows)
+    (top, rest)
+}
+
+priv fn q4_mixer(d: GpuObject, src: Source, p: str, full: bool) -> GpuMixer needs { Metal, std.Unsafe } fails { Problem } {
+    if full {
+        let q_norm = gpu_vector(d, src, "$p.attn_q_norm.weight", 256)?
+        return .Full { weights: GpuAttention {
+            q: gpu_matrix(d, src, "$p.attn_q.weight", 8192, 2048)?
+            k: gpu_matrix(d, src, "$p.attn_k.weight", 512, 2048)?
+            v: gpu_matrix(d, src, "$p.attn_v.weight", 512, 2048)?
+            q_param: q_norm
+            k_param: gpu_vector(d, src, "$p.attn_k_norm.weight", 256)?
+            v_bias: q_norm
+            out: gpu_matrix(d, src, "$p.attn_output.weight", 2048, 4096)?
+        } }
+    }
+    let qkvz = q4_split(d, src, "$p.attn_qkv_gate.weight", 12288, 8192)?
+    let ba = q4_split(d, src, "$p.ssm_beta_alpha.weight", 64, 32)?
+    .Delta { weights: GpuDelta {
+        qkv: qkvz.0, z: qkvz.1, a: ba.1, b: ba.0
+        conv: gpu_floats(d, gpu_values(src, "$p.ssm_conv1d.weight", 8192, 4)?)?
+        rate: gpu_vector(d, src, "$p.ssm_a", 32)?
+        bias: gpu_vector(d, src, "$p.ssm_dt.bias", 32)?
+        norm: gpu_vector(d, src, "$p.ssm_norm.weight", 128)?
+        output: gpu_matrix(d, src, "$p.ssm_out.weight", 2048, 4096)?
+    } }
+}
+
+priv fn q4_layer(d: GpuObject, src: Source, p: str, full: bool) -> Qwen4Layer needs { Metal, std.Unsafe } fails { Problem } {
+    Qwen4Layer {
+        attention: q4_streams(d, src, "$p.hc_attn")?
+        mixer: q4_mixer(d, src, p, full)?
+        ffn: q4_streams(d, src, "$p.hc_ffn")?
+        experts: q4_experts(d, src, p)?
+    }
+}
+
+// At most 128 MiB for prompt activations across the four streams.
+priv const Q4_WINDOW: u64 = 4096
+
+// A 248,320-row vocabulary would otherwise consume 333 MiB of GPU
+// memory even when the prompt touches only a few dozen input embeddings.
+// Generated tokens need three rows at most.
+priv fn q4_embeddings(d: GpuObject, src: Source, c: Config, capacity: u64) -> GpuMatrix needs { Metal } fails { Problem } {
+    let spec = tensor(src.index, "token_embd.weight", c.vocab, c.width)?
+    let stride = (spec.end-spec.offset)/c.vocab
+    return GpuMatrix {
+        data: gpu_buffer(d, std.num.max(3, std.num.min(capacity, Q4_WINDOW))*stride/4)?
+        source: .Some(FileRows { base: spec.offset, stride }), rows: c.vocab, cols: c.width, kind: gpu_code(spec.format)
+    }
+}
+
+// A row of the embeddings in the file, and its place in their buffer.
+priv fn q4_piece(w: GpuMatrix, id: u64, row: u64) -> Piece needs { Metal, std.Unsafe } fails { Problem } {
+    let .Some(source) = w.source else { fail Problem { message: "missing Qwen4 embeddings" } }
+    let to = gpu_range(w.data, row*source.stride, source.stride)?
+    Piece { at: source.base+id*source.stride, bytes: source.stride, to }
+}
+
+// At least so many experts have a place. A layer can need 256 at once.
+priv const LEAST_PLACES: u64 = 384
+
+// How many experts of the given size have a place, if the rest uses so much of
+// the memory that Metal recommends. Leave 1 GiB of it, as llama.cpp does, unless
+// the user asks for a number of layers.
+priv fn expert_places(recommended: u64, used: u64, bytes: u64, most: u64, layers: Option<u64>) -> u64 fails { Problem } {
+    let free = recommended-std.num.min(recommended, used)
+    let places = if layers is .Some(count) { 256*count } else { (free-std.num.min(free, 1073741824))/bytes }
+    places = std.num.min(std.num.max(places, LEAST_PLACES), most)
+    if places*bytes > free {
+        fail Problem { message: "Qwen4 exceeds the recommended Metal working set. Reduce --ctx or --resident-layers" }
+    }
+    places
+}
+
+// Fill the memory that everything else has left with experts.
+priv fn q4_hold(g: GpuSession, q: GpuQwen4, file: i32, layers: Option<u64>) -> ExpertRing needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let .Some(held) = g.held else { fail Problem { message: "Qwen4 needs its weights in a file" } }
+    let places = expert_places(Metal.working_set(q.device), Metal.allocated(q.device), expert_bytes(q.experts), 256*q.layers.len(), layers)?
+    let ring = expert_fill(q.experts, q.device, held, g.queue, file, places)?
+    // macOS brings held memory in when the first kernel runs, whichever that
+    // is. This one keeps the first answer from waiting.
+    let pool = Metal.pool()
+    defer Metal.drain(pool)
+    let work = gpu_command(g.queue)?
+    gpu_copy(work.1, g.kernel.copy, q.streams, q.streams, 0, 1)
+    complete_gpu(work.0, work.1)?
+    move ring
+}
+
+priv fn q4_session(d: GpuObject, lib: GpuObject, src: Source, c: Config, step: u64, batch: u64, capacity: u64, classifier: GpuMatrix,
+    copies: u64, draft: bool) -> GpuQwen4 needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
+    let .Some(held) = src.held else { fail Problem { message: "Qwen4 needs its weights in a file" } }
+    let kernel = q4_kernels(d, lib)?
+    let layers: Vec<Qwen4Layer> = []
+    for i in 0..c.layers { layers.push(q4_layer(d, src, "blk.$i", (i+1)%4 == 0)?) }
+    let saved: Vec<GpuObject> = []
+    for _ in 0..copies { saved.push(gpu_buffer(d, 10*8192)?) }
+    let generated = q4_step_session(d, lib, layers, classifier)?
+    // The GPU has to wait for what the file has for a guess.
+    let ask = ask_kernels(d)?
+    let guesses = draft && generated.is_some() && ask.can_wait && draft_ready(src.index, c.layers)
+    let embedding = tensor(src.index, "token_embd.weight", c.vocab, c.width)?
+    GpuQwen4 {
+        device: d
+        experts: gpu_experts(d, src, held, move ask, c.layers, guesses, batch, classifier)?
+        step_size: step
+        batch
+        kernel: move kernel
+        prompt: prompt_session(d, lib, step, batch)?
+        step: move generated
+        draft: if guesses { .Some(draft_session(d, lib, src, c, (embedding.end-embedding.offset)/c.vocab, copies)?) } else { .None }
+        layers: move layers
+        head: q4_streams(d, src, "output_hc", true)?
+        ple: GpuPle {
+            key: gpu_matrix(d, src, "blk.1.ple_key.weight", 8192, 2048)?
+            value: gpu_matrix(d, src, "blk.1.ple_value.weight", 2048, 2048)?
+            key_scale: gpu_vector(d, src, "blk.1.ple_norm_key.weight", 8192)?
+            query_scale: gpu_vector(d, src, "blk.1.ple_norm_query.weight", 8192)?
+            conv_scale: gpu_vector(d, src, "blk.1.ple_norm_conv.weight", 8192)?
+            filter: gpu_floats(d, gpu_values(src, "blk.1.ple_conv1d.weight", 8192, 4)?)?
+            ring: gpu_buffer(d, 10*8192)?
+            saved: move saved
+        }
+        rows: gpu_buffer(d, step*16*18)?
+        streams: gpu_buffer(d, std.num.min(capacity, Q4_WINDOW)*8192)?
+        normalized: gpu_buffer(d, step*8192)?
+        low: gpu_buffer(d, step*260)?
+        compact: gpu_buffer(d, step*256)?
+        wide: gpu_buffer(d, step*8192)?
+        scores: gpu_buffer(d, batch*256)?
+        shared_score: gpu_buffer(d, batch)?
+        hidden: gpu_buffer(d, pick_rows(batch)*512)?
+        outputs: gpu_buffer(d, batch*8*2048)?
+    }
+}

@@ -1,0 +1,180 @@
+namespace brunner
+
+// A single session owns the working set. Use nonblocking client sockets
+// with bounded waits so abandoned local connections do not lock it up.
+priv fn send_bytes(fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(text)
+    let offset: u64 = 0
+    let deadline = std.sys.Clock.now() + 10000000000
+    while offset < tx.len() {
+        let n = std.sys.Net.send_from(fd, tx, offset) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.sys.Clock.now() >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "client" } }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+            _ => ?
+        }
+        if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "client" } }
+        offset += n
+    }
+}
+
+priv fn send_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    send_bytes(fd, "HTTP/1.1 $status\r\nContent-Type: application/json; charset=utf-8\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+}
+
+priv fn reject(fd: std.os.Fd, status: str, reason: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let kind = if status.starts_with("5") { "server_error" } else { "invalid_request_error" }
+    send_json(fd, status, "{\"error\":{\"type\":\"$kind\",\"message\":${std.json.encode(reason)}}}")?
+}
+
+priv fn chunk(fd: std.os.Fd, meta: str, delta: str, finish: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let choice = "{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}"
+    send_bytes(fd, "data: {$meta,\"object\":\"chat.completion.chunk\",\"choices\":[$choice]}\n\n")?
+}
+
+// A client that has gone needs no reply, and others may be waiting. If it only
+// closes its sending side, that looks the same from here, so its reply ends too.
+priv fn check_client(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let more = std.bytes.Bytes.new()
+    let count = std.sys.Net.recv_upto(fd, mut more, 1) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => { return }
+        _ => ?
+    }
+    if count == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "client" } }
+}
+
+priv fn break_off(fd: std.os.Fd, opts: Options, stream: bool, reason: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if opts.stats { std.sys.Stdio.eprintln("generation interrupted: $reason") }
+    if stream {
+        send_bytes(fd, "data: {\"error\":{\"message\":${std.json.encode(reason)}}}\n\ndata: [DONE]\n\n")?
+    } else { reject(fd, "500 Internal Server Error", reason)? }
+}
+
+priv fn answer(fd: std.os.Fd, body: [u8], engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let request = api_prompt(body, t, opts, engine.model.config.qk_norm) catch {
+        Problem { message } => { reject(fd, "400 Bad Request", message)?; return }
+        std.json.Bad { at, expected, .. } => { reject(fd, "400 Bad Request", "expected $expected near byte $at")?; return }
+    }
+    let created = std.sys.Clock.wall().ns / 1000000000
+    let meta = "\"id\":\"chatcmpl-$start\",\"created\":$created,\"model\":${std.json.encode(request.model)}"
+    let stream = request.stream
+    let include_usage = request.include_usage
+    if stream {
+        send_bytes(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?
+        chunk(fd, meta, r#"{"role":"assistant","content":""}"#, "null")?
+    }
+    let reply = api_reply(engine, t, request, mut s, start, { part =>
+        if !stream { check_client(fd)? } else if !part.is_empty() { chunk(fd, meta, "{\"content\":${std.json.encode(part)}}", "null")? }
+    }) catch {
+        Problem { message } => { break_off(fd, opts, stream, message)?; return }
+        std.sys.IoError { .. } => {
+            if opts.stats { std.sys.Stdio.eprintln("the client left") }
+            return
+        }
+        _ => { break_off(fd, opts, stream, "inference failed")?; return }
+    }
+    let finish = if reply.finish_reason == "stop" { "\"stop\"" } else { "\"length\"" }
+    let usage = api_usage(reply)
+    if opts.stats { print_stats(reply, s) }
+    if stream {
+        chunk(fd, meta, "{}", finish)?
+        if include_usage { send_bytes(fd, "data: {$meta,\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":$usage}\n\n")? }
+        send_bytes(fd, "data: [DONE]\n\n")?
+    } else {
+        let msg = "{\"role\":\"assistant\",\"content\":${std.json.encode(reply.text)}}"
+        let choice = "{\"index\":0,\"message\":$msg,\"finish_reason\":$finish}"
+        send_json(fd, "200 OK", "{$meta,\"object\":\"chat.completion\",\"choices\":[$choice],\"usage\":$usage}")?
+    }
+}
+
+// Containers reach this Mac as host.docker.internal.
+priv fn is_local(host: str, port: u16) -> bool {
+    for name in ["127.0.0.1", "localhost", "host.docker.internal"] {
+        if host == name || host == "$name:$port" { return true }
+    }
+    false
+}
+
+priv fn model_list(names: Vec<str>) -> str {
+    let models: Vec<str> = []
+    for name in names { models.push("{\"id\":${std.json.encode(name)},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\"}") }
+    "{\"object\":\"list\",\"data\":[${std.text.join(models, ",")}]}"
+}
+
+priv fn handle_one(fd: std.os.Fd, listener: std.os.Fd, port: u16, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let opened = std.sys.Clock.now()
+    let heard = opened
+    let limits = http.ConnLimits { max_head: 16384, max_body: 1048576 }
+    while true {
+        let now = std.sys.Clock.now()
+        // A request has ten seconds to arrive. While others wait, its client
+        // may not be silent for longer than two. Some stop for one second
+        // between the header and the body.
+        if now >= opened + 10000000000 || now >= heard + 2000000000 && is_ready(listener.borrow().raw_fd(), 0) {
+            reject(fd, "408 Request Timeout", "request timed out")?
+            return
+        }
+        let received = std.sys.Net.recv_upto(fd, mut rx, 16384) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+            _ => ?
+        }
+        if received == 0 { return }
+        heard = std.sys.Clock.now()
+        let data = rx.view_of()
+        match http.next_request_with_limits(data, mut scanned, limits) {
+            .More => { continue }
+            .Refused { status, .. } => { reject(fd, "$status Request Rejected", "unsupported or malformed HTTP request")?; return }
+            .Whole { req } => {
+                let host = std.text.ascii_lower_str(http.request_header(req, data, "host") ?? "")
+                if !is_local(host, port) || http.request_header(req, data, "origin").is_some() {
+                    reject(fd, "403 Forbidden", "only local non-browser clients are supported")?
+                    return
+                }
+                let path = http.path(data, req.head)
+                if req.head.method is .Get && path == "/health" {
+                    send_json(fd, "200 OK", r#"{"status":"ok"}"#)?
+                } else if req.head.method is .Get && path == "/v1/models" {
+                    send_json(fd, "200 OK", model_list(opts.names))?
+                } else if req.head.method is .Post && path == "/v1/chat/completions" {
+                    let mime = std.text.ascii_lower_str(http.request_header(req, data, "content-type") ?? "")
+                    if mime != "application/json" && !mime.starts_with("application/json;") {
+                        reject(fd, "415 Unsupported Media Type", "send an application/json request")?
+                        return
+                    }
+                    answer(fd, data[req.body.off..req.body.off+req.body.len], engine, t, opts, mut s)?
+                } else { reject(fd, "404 Not Found", "unknown route")? }
+                return
+            }
+        }
+    }
+}
+
+priv fn serve(port: u16, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { Problem, std.sys.IoError } {
+    let listener = http.listen(port) catch {
+        std.sys.IoError { .. } => { fail Problem { message: "cannot listen on port $port. Is it in use? Try another one, or --serve 0 for a free one" } }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.eprintln("Blood Runner listening on http://127.0.0.1:$bound/v1")
+    while true {
+        await_input(listener.borrow().raw_fd(), mut s)
+        // This also fails for a client that has gone before its turn came.
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        handle_one(fd, listener, bound, engine, t, opts, mut s) catch {
+            std.sys.IoError { .. } => { continue }
+        }
+    }
+}

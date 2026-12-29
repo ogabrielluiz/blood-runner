@@ -1,0 +1,48 @@
+namespace brunner
+
+test "the delta update reads before writing and position zero forgets old memory" {
+    let q: Vec<f32> = [1.0]
+    let k: Vec<f32> = [1.0]
+    let v: Vec<f32> = [8.0, -4.0]
+    let memory: Vec<f32> = [100.0, 100.0]
+    let residual: Vec<f32> = [0.0, 0.0]
+    let out: Vec<f32> = [0.0, 0.0]
+    delta_head(q, k, v, mut memory, mut residual, mut out, 0.5, 1.0, true)
+    assert std.f32.abs(out[0]-4.0) < 0.00001 && std.f32.abs(out[1]+2.0) < 0.00001
+    delta_head(q, k, v, mut memory, mut residual, mut out, 0.5, 0.5, false)
+    assert std.f32.abs(out[0]-5.0) < 0.00001 && std.f32.abs(out[1]+2.5) < 0.00001
+}
+
+test "convolution ring preserves causal order through wrap and reset" {
+    let h = Hybrid { interval: 2, rotary: 2, kernel: 2, key_heads: 1, value_heads: 1, dk: 1, dv: 1, nested: false }
+    let w: Vec<f32> = [1.0, 2.0, 3.0, 0.0, 0.0, 1.0]
+    let history: Vec<f32> = Vec.filled(6, 12.0)
+    let row: Vec<f32> = [1.0, 2.0, 3.0]
+    for i in 0..3 {
+        row[0] = (i+1).to_f32()
+        row[1] = 2.0
+        row[2] = 3.0
+        convolve(h, w, mut history, mut row, i)
+        let x = (3*i+2).to_f32()
+        assert std.f32.abs(row[0] - x*sigmoid(x)) < 0.00001
+        assert row[1] == if i == 0 { 0.0 } else { 6.0*sigmoid(6.0) }
+    }
+    row[0] = 1.0
+    convolve(h, w, mut history, mut row, 0)
+    assert row[0] == 2.0*sigmoid(2.0) && row[1] == 0.0
+}
+
+test "partial rotary embeddings leave the other dimensions intact" {
+    let row: Vec<f32> = [1.0, 0.0, 42.0, 99.0]
+    let bias: Vec<f32> = Vec.filled(4, 0.0)
+    let phase: Vec<f32> = [0.0, 1.0]
+    prepare_heads(mut row, bias, [], phase, 1, 4, 1, 0.000001, 2)
+    assert row == [0.0, 1.0, 42.0, 99.0]
+}
+
+test "an indexed Qwen3.5 checkpoint must use depthwise convolution" {
+    let bad: Option<(u64,u64)> = try matrix_shape(std.json.Cursor.new("[6,2,4]"), "m.linear_attn.conv1d.weight", false)
+    assert !bad.is_some()
+    let shape = matrix_shape(std.json.Cursor.new("[6,1,4]"), "m.linear_attn.conv1d.weight", false)?
+    assert shape == (6,4)
+}

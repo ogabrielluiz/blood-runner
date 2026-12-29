@@ -1,0 +1,509 @@
+namespace brunner
+
+test "generated tokens gate their shared expert, score it and choose their experts" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            let input = noises(2*2048, 1.0/512.0)
+            let picks: Vec<u64> = [7, 0, 5, 3, 1, 2, 4, 6, 11, 10, 9, 8, 0, 1, 2, 3]
+            let a = ask_bench(b, picks, input)?
+            let work = gpu_command(b.queue)?
+            bind_ask(work.1, x, a, expert_question(mut ring, 0, 2, true), 2)
+            complete_gpu(work.0, work.1)?
+            let data = mixed_bytes(.Q8, 34, 2*512*64)
+            let router = noises(2048, 1.0/1024.0)
+            let actual = floats_of(a.out, 1024)
+            let score = floats_of(a.score, 2)
+            for t in 0..2 {
+                assert std.f32.abs(score[t]-1.0/(1.0+std.f32.exp(-dot_of(router, input, t*2048).0))) < 0.00001
+                for row in 0..512 {
+                    if row%37 > 3 { continue }
+                    let gate = dot_of(row_of(data, .Q8, 64*34, row, 2048)?, input, t*2048).0
+                    let up = dot_of(row_of(data, .Q8, 64*34, 512+row, 2048)?, input, t*2048).0
+                    assert std.f32.abs(actual[t*512+row]-silu(gate)*up) <= (1.0+std.f32.abs(gate*up))*0.0001
+                }
+            }
+            // All of them were in memory, so the kernel had nothing to wait for.
+            let places = words_of(x.places, 6*(x.shared+ring.places))
+            let chosen = words_of(x.picks, 16*8)
+            for i in 0..16 { for j in 0..6 { assert chosen[8*i+j] == places[6*ring.place[picks[i]]+j] } }
+        })?
+    }
+}
+
+// Results for tokens that run together must have the same bits as for each
+// alone. Otherwise a guess, even a wrong one, could change the reply. Two
+// tokens' results are in rows of the given width.
+priv fn alone(both: [f32], single: [[f32]], width: u64) -> bool {
+    for t in 0..2 {
+        for i in 0..width { if both[t*width+i].to_bits() != single[t][i].to_bits() { return false } }
+    }
+    true
+}
+
+// The rows of a matrix against independent dot products, for a token at start.
+priv fn rows_agree(data: [u8], format: Format, stride: u64, rows: u64, every: u64, x: [f32], start: u64, actual: [f32], bound: f32) -> bool fails { Problem } {
+    let row: u64 = 0
+    while row < rows {
+        let expected = dot_of(row_of(data, format, stride, row, 2048)?, x, start)
+        if !(std.f32.abs(actual[row]-expected.0) <= expected.1*bound) { return false }
+        row += every
+    }
+    true
+}
+
+test "the projections of generated tokens agree with independent unpacked dots" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let x = noises(2*2048)
+        let qkv = mixed_bytes(.Q5K, 176, 12288*8)
+        let rates = mixed_bytes(.Q8, 34, 64*64)
+        let wide = mixed_bytes(.Q8, 34, 9216*64)
+        let router = noises(256*2048, 0.25)
+        let logits = mixed_bytes(.Q6K, 210, 24*8)
+        let weights = [gpu_upload(b.d, qkv)?, gpu_upload(b.d, rates)?, gpu_upload(b.d, wide)?, gpu_floats(b.d, router)?, gpu_upload(b.d, logits)?]
+        // First each token alone, then both.
+        let seen: Vec<Vec<Vec<f32>>> = []
+        for run in 0..3 {
+            let n: u64 = if run == 2 { 2 } else { 1 }
+            let input = gpu_floats(b.d, if run == 1 { x.view_of()[2048..4096] } else { x.view_of()[0..2048*n] })?
+            let blank: Vec<f32> = Vec.filled(n*24+1, -2.0)
+            let out = [gpu_buffer(b.d, n*12288)?, gpu_buffer(b.d, n*64)?, gpu_buffer(b.d, n*8192)?, gpu_buffer(b.d, n*512)?, gpu_buffer(b.d, n*512)?, gpu_buffer(b.d, n*256)?, gpu_floats(b.d, blank)?]
+            run_kernel(b, "step_qkv_$n", [(0, weights[0]), (1, input), (2, out[0]), (3, weights[1]), (4, out[1])], Args {}, 1552, 1, 128)?
+            let work = gpu_command(b.queue)?
+            for item in [(0u64, 0u64), (3, 8192), (6, 8704)] { Metal.bind(work.1, weights[2], item.1*64*34, item.0) }
+            for item in [(1u64, input), (2, out[2]), (4, out[3]), (7, out[4])] { Metal.bind(work.1, item.1, 0, item.0) }
+            dispatch(work.1, gpu_pipeline(b.d, b.lib, "step_queries_$n")?, Args {}, 2304, 1, 128)
+            complete_gpu(work.0, work.1)?
+            run_kernel(b, "step_router_$n", [(0, weights[3]), (1, input), (2, out[5])], Args {}, 64, 1, 128)?
+            run_kernel(b, "step_logits_$n", [(0, weights[4]), (1, input), (2, out[6])], Args { a: 24 }, 3, 1, 128)?
+            // Put the output gate of each token after its other rows.
+            let raw = floats_of(out[0], n*12288)
+            let first: Vec<f32> = []
+            for t in 0..n {
+                for i in 0..8192 { first.push(raw[t*8192+i]) }
+                for i in 0..4096 { first.push(raw[n*8192+t*4096+i]) }
+            }
+            assert floats_of(out[6], n*24+1)[n*24] == -2.0
+            seen.push([move first, floats_of(out[1], n*64), floats_of(out[2], n*8192), floats_of(out[3], n*512), floats_of(out[4], n*512), floats_of(out[5], n*256), floats_of(out[6], n*24)])
+        }
+        let widths: Vec<u64> = [12288, 64, 8192, 512, 512, 256, 24]
+        for k in 0..widths.len() { assert alone(seen[2][k], [seen[0][k].view_of(), seen[1][k].view_of()], widths[k]) }
+        for t in 0..2 {
+            // These two multiply in half precision.
+            assert rows_agree(qkv, .Q5K, 1408, 12288, 97, x, t*2048, seen[t][0], 0.0001)?
+            assert rows_agree(logits, .Q6K, 1680, 24, 1, x, t*2048, seen[t][6], 0.0001)?
+            assert rows_agree(rates, .Q8, 2176, 64, 1, x, t*2048, seen[t][1], 0.00001)?
+            assert rows_agree(wide, .Q8, 2176, 8192, 61, x, t*2048, seen[t][2], 0.00001)?
+            assert rows_agree(wide.view_of()[8192*2176..wide.len()], .Q8, 2176, 512, 7, x, t*2048, seen[t][3], 0.00001)?
+            assert rows_agree(wide.view_of()[8704*2176..wide.len()], .Q8, 2176, 512, 7, x, t*2048, seen[t][4], 0.00001)?
+            for row in 0..256 {
+                let expected = dot_of(router.view_of()[row*2048..(row+1)*2048], x, t*2048)
+                assert std.f32.abs(seen[t][5][row]-expected.0) <= expected.1*0.00001
+            }
+        }
+    }
+}
+
+// Normalize the streams, squeeze them through the bottleneck and mix them
+// into one input for the block. The last four rows and the norms are gains.
+test "generated tokens mix their four streams like the separate steps" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let eps: f32 = 0.000001
+        let streams: Vec<f32> = []
+        for i in 0..2*8192 { streams.push(noise(i*3)*(1+i/2048%4+i/8192).to_f32()) }
+        let scale: Vec<f32> = []
+        for i in 0..8192 { scale.push(0.002+(i%50).to_f32()/40000.0) }
+        let down = mixed_bytes(.Q8, 34, 260*256)
+        let up = mixed_bytes(.Q6K, 210, 8192)
+        let weights = (gpu_upload(b.d, down)?, gpu_upload(b.d, up)?, gpu_floats(b.d, scale)?)
+        let seen: Vec<Vec<Vec<f32>>> = []
+        for run in 0..3 {
+            let n: u64 = if run == 2 { 2 } else { 1 }
+            let input = gpu_floats(b.d, if run == 1 { streams.view_of()[8192..16384] } else { streams.view_of()[0..8192*n] })?
+            let compact = gpu_buffer(b.d, n*256)?
+            let gains = gpu_buffer(b.d, n*8)?
+            let out = gpu_buffer(b.d, n*2048)?
+            run_kernel(b, "step_down_$n", [(0, weights.0), (1, input), (2, weights.2), (3, compact), (4, gains)], Args { a: eps.to_bits() }, 130, 1, 128)?
+            run_kernel(b, "step_up_$n", [(0, weights.1), (1, compact), (2, out), (3, input), (4, weights.2), (6, gains)], Args {}, 256, 1, 128)?
+            seen.push([floats_of(compact, n*256), floats_of(gains, n*8), floats_of(out, n*2048)])
+        }
+        assert alone(seen[2][0], [seen[0][0].view_of(), seen[1][0].view_of()], 256)
+        assert alone(seen[2][1], [seen[0][1].view_of(), seen[1][1].view_of()], 8)
+        assert alone(seen[2][2], [seen[0][2].view_of(), seen[1][2].view_of()], 2048)
+        for t in 0..2 {
+            let normalized: Vec<f32> = []
+            for s in 0..4 {
+                let square: f32 = 0.0
+                let from = t*8192+s*2048
+                for j in 0..2048 { square += streams[from+j]*streams[from+j] }
+                let rms = std.f32.sqrt(square/2048.0+eps)
+                assert std.f32.abs(seen[t][1][4+s]*rms-1.0) < 0.00001
+                for j in 0..2048 { normalized.push(streams[from+j]*scale[s*2048+j]/rms) }
+            }
+            let low: Vec<f32> = []
+            for row in 0..260 {
+                let value = dot_of(row_of(down, .Q8, 256*34, row, 8192)?, normalized, 0).0/4.0
+                if row < 256 {
+                    assert std.f32.abs(seen[t][0][row]-silu(value)) < 0.0001
+                    low.push(silu(value))
+                } else { assert std.f32.abs(seen[t][1][row-256]-2.0/(1.0+std.f32.exp(-value))) < 0.0001 }
+            }
+            let mixed: Vec<f32> = Vec.filled(2048, 0.0)
+            for row in 0..8192 {
+                let gate = dot_of(row_of(up, .Q6K, 210, row, 256)?, low, 0).0
+                mixed[row%2048] += normalized[row]/(1.0+std.f32.exp(-gate))/4.0
+            }
+            for j in 0..2048 { assert std.f32.abs(seen[t][2][j]-mixed[j]) < 0.0001 }
+        }
+    }
+}
+
+test "generated tokens add their mixers and experts to all four streams" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let rows: u64 = 12
+        let gains: Vec<f32> = [0.5, 1.0, 1.5, -2.0, 0.0, 0.0, 0.0, 0.0, 0.25, -1.0, 0.75, 2.0, 0.0, 0.0, 0.0, 0.0]
+        let start = noises(2*8192)
+        let mixer = mixed_bytes(.Q8, 34, rows*128)
+        let x = noises(2*4096)
+        // Three experts serve all picks.
+        let experts = mixed_bytes(.Q4K, 144, 3*2048*2)
+        let shared = mixed_bytes(.Q8, 34, rows*16)
+        let weights = (gpu_upload(b.d, mixer)?, gpu_upload(b.d, experts)?, gpu_upload(b.d, shared)?)
+        reach(b, weights.1)?
+        let hidden = noises(16*512, 0.25)
+        let extra = noises(2*512, -1.0)
+        let score: Vec<f32> = [0.75, 0.5]
+        let picks: Vec<u32> = []
+        for e in 0..16 {
+            for _ in 0..3 { push_address(mut picks, Metal.address(weights.1)+(e*2%3)*2048*288) }
+            picks.push(((e+1).to_f32()/32.0).to_bits())
+            picks.push(0)
+        }
+        let middle: Vec<Vec<f32>> = []
+        let last: Vec<Vec<f32>> = []
+        for run in 0..3 {
+            let n: u64 = if run == 2 { 2 } else { 1 }
+            let t: u64 = if run == 1 { 1 } else { 0 }
+            let streams = gpu_floats(b.d, start.view_of()[t*8192..(t+n)*8192])?
+            let gain = gpu_floats(b.d, gains.view_of()[t*8..(t+n)*8])?
+            run_kernel(b, "step_out_$n", [(0, weights.0), (1, gpu_floats(b.d, x.view_of()[t*4096..(t+n)*4096])?), (2, streams), (3, gain)],
+                Args {}, rows/4, 1, 128)?
+            middle.push(floats_of(streams, n*8192))
+            run_kernel(b, "step_experts", [
+                (0, gpu_words(b.d, picks.view_of()[t*64..(t+n)*64])?), (1, gpu_floats(b.d, hidden.view_of()[t*4096..(t+n)*4096])?)
+                (2, weights.2), (3, gpu_floats(b.d, extra.view_of()[t*512..(t+n)*512])?), (4, gpu_floats(b.d, score.view_of()[t..t+n])?)
+                (6, streams), (7, gain)
+            ], Args {}, rows/4, n, 128)?
+            last.push(floats_of(streams, n*8192))
+        }
+        assert alone(middle[2], [middle[0].view_of(), middle[1].view_of()], 8192)
+        assert alone(last[2], [last[0].view_of(), last[1].view_of()], 8192)
+        for t in 0..2 {
+            for row in 0..rows {
+                let first = dot_of(row_of(mixer, .Q8, 128*34, row, 4096)?, x, t*4096)
+                let other = dot_of(row_of(shared, .Q8, 16*34, row, 512)?, extra, t*512)
+                let sum = score[t]*other.0
+                let size = other.1
+                for e in t*8..t*8+8 {
+                    let part = dot_of(row_of(experts, .Q4K, 288, e*2%3*2048+row, 512)?, hidden, e*512)
+                    sum += part.0*(e+1).to_f32()/32.0
+                    size += part.1
+                }
+                for s in 0..4 {
+                    let at = s*2048+row
+                    let gain = gains[t*8+s]
+                    assert std.f32.abs(middle[t][at]-start[t*8192+at]-first.0*gain) <= first.1*0.00001
+                    assert std.f32.abs(last[t][at]-middle[t][at]-sum*gain) <= (size+std.f32.abs(middle[t][at]))*0.00001
+                }
+            }
+            for s in 0..4 {
+                for j in rows..2048 { assert last[t][s*2048+j] == start[(t*4+s)*2048+j] }
+            }
+        }
+    }
+}
+
+// The recurrent layer in 64-bit floats, one token after another.
+priv struct SlowDelta { priv ring: Vec<Vec<f32>>, priv memory: Vec<f64> }
+
+priv fn slow_delta(mut s: SlowDelta, x: [f32], filter: [f32], rates: [f32], rate: [f32], bias: [f32]) -> Vec<f64> {
+    let row: Vec<f64> = []
+    for i in 0..8192 {
+        let sum = x[i].to_f64()*filter[4*i+3].to_f64()
+        let known = s.ring.len()
+        for k in 1..4 { if k <= known { sum += s.ring[known-k][i].to_f64()*filter[4*i+3-k].to_f64() } }
+        row.push(sum/(1.0+std.f64.exp(-sum)))
+    }
+    s.ring.push(x.to_vec())
+    for head in 0..32 {
+        let square: f64 = 0.000001
+        for i in head*128..head*128+128 { square += row[i]*row[i] }
+        let length = std.f64.sqrt(square)*(if head < 16 { std.f64.sqrt(128.0) } else { 1.0 })
+        for i in head*128..head*128+128 { row[i] /= length }
+    }
+    let out: Vec<f64> = []
+    for column in 0..4096 {
+        let value = column/128
+        let head = value%16
+        let fade = std.f64.exp(rate[value].to_f64()*std.f64.ln(1.0+std.f64.exp((rates[32+value]+bias[value]).to_f64())))
+        let step = 1.0/(1.0+std.f64.exp(-rates[value].to_f64()))
+        let gap = row[4096+column]
+        for j in 0..128 {
+            s.memory[column*128+j] *= fade
+            gap -= row[(16+head)*128+j]*s.memory[column*128+j]
+        }
+        let sum: f64 = 0.0
+        for j in 0..128 {
+            s.memory[column*128+j] += row[(16+head)*128+j]*gap*step
+            sum += row[head*128+j]*s.memory[column*128+j]
+        }
+        out.push(sum)
+    }
+    move out
+}
+
+// Tokens 0 to 9 in passes of one and two. A pair's second token is a guess: a
+// right one stays, a wrong one is run again with other inputs. The memory only
+// ever holds what is certain, and catches up on a right guess later.
+test "generated tokens carry the recurrent memory over right and wrong guesses" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let count: u64 = 10
+        let x = noises((count+1)*8192)
+        let filter = noises(8192*4, 0.25)
+        let both = noises((count+1)*64, 0.5)
+        let rate: Vec<f32> = []
+        let bias: Vec<f32> = []
+        for i in 0..32 {
+            rate.push(-0.05*(i+1).to_f32())
+            bias.push(noise(i*3))
+        }
+        let slow = SlowDelta { ring: [], memory: Vec.filled(4096*128, 0.0) }
+        let expected: Vec<Vec<f64>> = []
+        for t in 0..count { expected.push(slow_delta(mut slow, x.view_of()[t*8192..(t+1)*8192], filter, both.view_of()[t*64..(t+1)*64], rate, bias)) }
+        let weights = (gpu_floats(b.d, filter)?, gpu_floats(b.d, rate)?, gpu_floats(b.d, bias)?)
+        let outputs: Vec<Vec<f32>> = []
+        let memories: Vec<Vec<f32>> = []
+        // Each entry has a position, the number of tokens, those before it that
+        // the memory lacks, and whether the second token is wrong.
+        let singles: Vec<(u64, u64, u64, bool)> = []
+        for t in 0..count { singles.push((t, 1, 0, false)) }
+        for plan in [move singles, [(0u64, 2u64, 0u64, false), (2, 2, 1, true), (3, 2, 0, false), (5, 1, 1, false), (6, 2, 0, true), (7, 2, 0, false), (9, 1, 1, false)]] {
+            // Whatever an earlier conversation left must not matter.
+            let ring = gpu_floats(b.d, noises(4*8192, 3.0))?
+            let memory = gpu_floats(b.d, noises(4096*128, 3.0))?
+            let rows = gpu_floats(b.d, noises(KEPT_ROWS, 3.0))?
+            let found: Vec<f32> = Vec.filled(count*4096, 0.0)
+            for pass in plan {
+                let input: Vec<f32> = []
+                let rates: Vec<f32> = []
+                for t in 0..pass.1 {
+                    let at = if t == 1 && pass.3 { count } else { pass.0+t }
+                    for i in 0..8192 { input.push(x[at*8192+i]) }
+                    for i in 0..64 { rates.push(both[at*64+i]) }
+                }
+                run_kernel(b, "step_conv", [
+                    (0, gpu_floats(b.d, input)?), (1, weights.0), (2, ring), (3, gpu_floats(b.d, rates)?), (4, rows), (6, weights.1), (7, weights.2)
+                ], Args { a: pass.0.to_u32(), b: pass.1.to_u32() }, 16, 1, 128)?
+                let out = gpu_buffer(b.d, 2*4096)?
+                run_kernel(b, "step_scan", [(0, rows), (1, memory), (2, out)],
+                    Args { a: (pass.0-pass.2).to_u32(), b: pass.0.to_u32(), c: (pass.0+pass.1).to_u32() }, 1024, 1, 128)?
+                let result = floats_of(out, pass.1*4096)
+                for t in 0..(if pass.3 { 1 } else { pass.1 }) {
+                    for i in 0..4096 { found[(pass.0+t)*4096+i] = result[t*4096+i] }
+                }
+            }
+            outputs.push(move found)
+            memories.push(floats_of(memory, 4096*128))
+        }
+        assert outputs[0] == outputs[1] && memories[0] == memories[1]
+        for t in 0..count {
+            for i in 0..4096 { assert std.f64.abs(outputs[0][t*4096+i].to_f64()-expected[t][i]) < 0.00002 }
+        }
+        for i in 0..4096*128 { assert std.f64.abs(memories[0][i].to_f64()-slow.memory[i]) < 0.00002 }
+
+        // Take in token 8 without a pass for token 9.
+        let rows = gpu_buffer(b.d, KEPT_ROWS)?
+        let caught: Vec<Vec<f32>> = []
+        for late in [false, true] {
+            let ring = gpu_buffer(b.d, 4*8192)?
+            let memory = gpu_floats(b.d, noises(4096*128))?
+            let input = gpu_floats(b.d, x.view_of()[7*8192..9*8192])?
+            run_kernel(b, "step_conv", [
+                (0, input), (1, weights.0), (2, ring), (3, gpu_floats(b.d, both.view_of()[7*64..9*64])?), (4, rows), (6, weights.1), (7, weights.2)
+            ], Args { a: 7, b: 2 }, 16, 1, 128)?
+            let blank: Vec<f32> = Vec.filled(2*4096, -2.0)
+            let out = gpu_floats(b.d, blank)?
+            if late {
+                run_kernel(b, "step_scan", [(0, rows), (1, memory), (2, gpu_buffer(b.d, 2*4096)?)], Args { a: 7, b: 7, c: 9 }, 1024, 1, 128)?
+                run_kernel(b, "step_scan", [(0, rows), (1, memory), (2, out)], Args { a: 8, b: 9, c: 9 }, 1024, 1, 128)?
+                assert floats_of(out, 2*4096) == blank
+            } else {
+                for t in [7u32, 8] { run_kernel(b, "step_scan", [(0, rows), (1, memory), (2, out)], Args { a: t, b: t, c: t+1 }, 1024, 1, 128)? }
+            }
+            caught.push(floats_of(memory, 4096*128))
+        }
+        assert caught[0] == caught[1]
+    }
+}
+
+// The gate and up weights overlap by all but one expert, so that a mix-up
+// shows.
+test "generated tokens gate the inputs of their own experts" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let span: u64 = 8*136
+        let data = mixed_bytes(.IQ4XS, 136, 4*512*8)
+        let weights = gpu_upload(b.d, data)?
+        reach(b, weights)?
+        assert (try gpu_range(weights, 4*512*span-span+1, span)).is_err()
+        let x = noises(2*2048, 1.0/1024.0)
+        let chosen: Vec<u64> = [2, 0, 1, 1, 0, 2, 2, 1, 0, 0, 1, 2, 1, 2, 0, 2]
+        let picks: Vec<u32> = []
+        for i in 0..16 {
+            for part in 0..3 { push_address(mut picks, Metal.address(weights)+(chosen[i]+part%2)*512*span) }
+            picks.push(0)
+            picks.push((i/8).to_u32())
+        }
+        let blank: Vec<f32> = Vec.filled(17*512, -2.0)
+        let out = gpu_floats(b.d, blank)?
+        run_kernel(b, "step_gate_up", [(0, gpu_words(b.d, picks)?), (1, gpu_floats(b.d, x)?), (2, out)], Args {}, 128, 16, 128)?
+        let actual = floats_of(out, 17*512)
+        for row in 0..512 {
+            assert actual[16*512+row] == -2.0
+            if row%13 > 1 { continue }
+            for t in 0..2 {
+                for id in 0..3 {
+                    let gate = dot_of(row_of(data, .IQ4XS, span, id*512+row, 2048)?, x, t*2048)
+                    let up = dot_of(row_of(data, .IQ4XS, span, (id+1)*512+row, 2048)?, x, t*2048)
+                    let allowed = 1.1*gate.1*std.f32.abs(up.0)+std.f32.abs(silu(gate.0))*up.1
+                    for e in t*8..t*8+8 {
+                        if chosen[e] == id { assert std.f32.abs(actual[e*512+row]-silu(gate.0)*up.0) <= allowed*0.00001 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Position 2051 completes pool 513. Drop the first four keys, keep the pool
+// that was just completed, then add one, two and three tail keys. Give the
+// omitted keys a huge value so leaking them cannot pass a tolerance. A pair
+// that straddles the position has one token of each kind.
+test "generated tokens drop a whole pool and see only the tail up to themselves" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let count: u64 = 2055
+        let q: Vec<f32> = Vec.filled(2*4096, 0.0)
+        let both: Vec<f32> = Vec.filled(2*8192, 0.0)
+        for head in 0..32 { q[head*256] = 16.0 }
+        // The output gate of the second token's first channel is another one.
+        both[8192+256] = 3.0
+        // The kernel reads four keys at a time, even at the end.
+        let keys: Vec<f32> = Vec.filled((count+1)*512, 0.0)
+        let values: Vec<f32> = Vec.filled(count*512, 0.0)
+        for i in 0..count {
+            for h in 0..2 {
+                let start = i*512+h*256
+                keys[start] = if i >= 2051 { 8.0 } else { (i%3).to_f32() }
+                for j in 0..256 {
+                    values[start+j] = if i < 4 { 1000.0 } else { ((i%7)+h+(j%2)).to_f32() }
+                }
+            }
+        }
+        let pools: Vec<u32> = []
+        for t in 0..2 { for i in 1..513 { pools.push(i.to_u32()) } }
+        let query = gpu_floats(b.d, q)?
+        let key = gpu_floats(b.d, keys)?
+        let value = gpu_floats(b.d, values)?
+        let picked = gpu_words(b.d, pools)?
+        let gates = gpu_floats(b.d, both)?
+        for item in [(2u64, 1u64), (31, 2), (2049, 2), (2050, 1), (2050, 2), (2051, 2), (2053, 2), (2054, 1)] {
+            let pos = item.0
+            let n = item.1
+            // Nothing from an earlier pass may show up.
+            let partials = gpu_floats(b.d, noises(2*16*65*260, 500.0))?
+            let out = gpu_buffer(b.d, 2*4096)?
+            let args = Args { a: pos.to_u32() }
+            run_kernel(b, "step_partial", [(0, query), (1, key), (2, value), (3, picked), (4, partials)], args, (std.num.min(pos+n, 2051)+127)/128, 16*n, 128)?
+            run_kernel(b, "step_merge", [(0, partials), (1, gates), (2, out)], args, 16*n, 1, 32)?
+            let actual = floats_of(out, n*4096)
+            for t in 0..n {
+                let last = pos+t
+                let start: u64 = if last < 2051 { 0 } else { 4 }
+                for h in 0..2 {
+                    for parity in 0..2 {
+                        let sum: f64 = 0.0
+                        let total: f64 = 0.0
+                        for i in start..last+1 {
+                            let at = i*512+h*256
+                            let weight = std.f64.exp(keys[at].to_f64())
+                            total += weight
+                            sum += weight*values[at+parity].to_f64()
+                        }
+                        for i in 0..1024 {
+                            let gate = if t == 1 && h == 0 && i == 0 && parity == 0 { 1.0/(1.0+std.f64.exp(-3.0)) } else { 0.5 }
+                            let expected = (sum/total*gate).to_f32()
+                            assert std.f32.abs(actual[t*4096+h*2048+i*2+parity]-expected) <= 0.0001+expected*0.000003
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the best token is the first among equals and must be a number" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let count: u64 = 140000
+        let groups = best_groups(count)
+        assert groups == 35
+        let cases: Vec<(u64, f32, u32)> = [(139999, 5.0, 0), (4097, 5.0, 0), (31, 5.0, 0), (6000, std.f32.NAN, 1), (0, std.f32.INFINITY, 1), (138000, -std.f32.INFINITY, 1)]
+        for k in 0..cases.len() {
+            // Two rows with different answers.
+            let rows = [cases[k], cases[(k+1)%cases.len()]]
+            let logits: Vec<f32> = []
+            for item in rows {
+                let from = logits.len()
+                for i in 0..count { logits.push(-3.0-(i%7).to_f32()) }
+                logits[from+item.0] = item.1
+                // Later tokens tie with the best one, in the same lane and in
+                // others, both within a group and between groups.
+                if item.2 == 0 {
+                    for i in [item.0+32, item.0+33, item.0+32*4096, count-1] { if i < count && i > item.0 { logits[from+i] = item.1 } }
+                }
+            }
+            let best = gpu_buffer(b.d, 2*best_words(count))?
+            let args = Args { a: count.to_u32(), b: groups.to_u32() }
+            run_kernel(b, "best_groups", [(0, gpu_floats(b.d, logits)?), (1, best)], args, groups, 2, 32)?
+            run_kernel(b, "best_token", [(0, best)], args, 2, 1, 32)?
+            let found = words_of(best, 2*best_words(count))
+            for t in 0..2 {
+                let at = t*best_words(count)
+                let item = rows[t]
+                assert (found[at+2] == 0) == (item.2 == 0)
+                if item.2 == 0 { assert found[at+1].to_u64() == item.0 && found[at] == item.1.to_bits() }
+            }
+        }
+    }
+}

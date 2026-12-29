@@ -1,0 +1,106 @@
+namespace brunner
+
+priv struct GpuDelta {
+    priv qkv: GpuMatrix
+    priv z: GpuMatrix
+    priv a: GpuMatrix
+    priv b: GpuMatrix
+    priv conv: GpuObject
+    priv rate: GpuObject
+    priv bias: GpuObject
+    priv norm: GpuObject
+    priv output: GpuMatrix
+}
+
+// A place for a copy of the recurrent state after some earlier token.
+@derive(Copy)
+priv struct GpuCopy {
+    priv ring: GpuObject
+    priv memory: GpuObject
+}
+
+priv struct GpuHybrid {
+    priv shape: Hybrid
+    priv qkv: GpuObject
+    priv z: GpuObject
+    priv decay: GpuObject
+    priv beta: GpuObject
+    priv out: GpuObject
+    priv ring: GpuObject
+    priv memory: GpuObject
+    // Where a step of a small model leaves the next state of the memory, so
+    // that it can still be thrown away.
+    priv spare: Option<GpuObject>
+    priv saved: Vec<GpuCopy>
+    priv ring_len: u64
+    priv memory_len: u64
+}
+
+priv fn gpu_delta_weights(d: GpuObject, src: Source, c: Config, h: Hybrid, p: str) -> GpuDelta needs { Metal, std.Unsafe } fails { Problem } {
+    let v = h.value_heads*h.dv
+    let rate = read_weight(src, "$p.A_log", h.value_heads, 0)?
+    for i in 0..rate.len() { rate[i] = -std.f32.exp(rate[i]) }
+    GpuDelta {
+        qkv: gpu_matrix(d, src, "$p.in_proj_qkv.weight", delta_channels(h), c.width)?
+        z: gpu_matrix(d, src, "$p.in_proj_z.weight", v, c.width)?
+        a: gpu_matrix(d, src, "$p.in_proj_a.weight", h.value_heads, c.width)?
+        b: gpu_matrix(d, src, "$p.in_proj_b.weight", h.value_heads, c.width)?
+        conv: gpu_floats(d, read_weight(src, "$p.conv1d.weight", delta_channels(h), h.kernel)?)?
+        rate: gpu_floats(d, rate)?
+        bias: gpu_vector(d, src, "$p.dt_bias", h.value_heads)?
+        norm: gpu_vector(d, src, "$p.norm.weight", h.dv)?
+        output: gpu_matrix(d, src, "$p.out_proj.weight", c.width, v)?
+    }
+}
+
+priv fn gpu_hybrid(d: GpuObject, c: Config, h: Hybrid, batch: u64, copies: u64) -> GpuHybrid needs { Metal } fails { Problem } {
+    let count = c.layers - c.layers/h.interval
+    let history = count*delta_channels(h)*h.kernel
+    let state = count*h.value_heads*h.dk*h.dv
+    if history+state > 134217728 { fail Problem { message: "recurrent state would exceed 512 MiB" } }
+    let v = h.value_heads*h.dv
+    let saved: Vec<GpuCopy> = []
+    for _ in 0..copies { saved.push(GpuCopy { ring: gpu_buffer(d, history)?, memory: gpu_buffer(d, state)? }) }
+    GpuHybrid {
+        shape: h
+        qkv: gpu_buffer(d, batch*std.num.max(delta_channels(h), 2*c.heads*c.head_dim))?
+        z: gpu_buffer(d, batch*v)?
+        decay: gpu_buffer(d, batch*h.value_heads)?
+        beta: gpu_buffer(d, batch*h.value_heads)?
+        out: gpu_buffer(d, batch*v)?
+        ring: gpu_buffer(d, history)?
+        memory: gpu_buffer(d, state)?
+        spare: if c.qwen4 { .None } else { .Some(gpu_buffer(d, state)?) }
+        saved: move saved
+        ring_len: history
+        memory_len: state
+    }
+}
+
+// Copy count floats. They start at the same place in both buffers, unless
+// another one is given for the copy.
+priv fn gpu_copy(e: GpuObject, kernel: GpuObject, from: GpuObject, to: GpuObject, start: u64, count: u64, at: Option<u64> = .None) needs { Metal } {
+    Metal.bind(e, from, start*4, 0)
+    Metal.bind(e, to, (at ?? start)*4, 1)
+    dispatch(e, kernel, Args { a: count.to_u32() }, (count+127)/128, 1, 128)
+}
+
+/// Go back to a copy. Everything else is addressed by position.
+priv fn gpu_restore(g: GpuSession, side: u64, place: u64) needs { Metal } fails { Problem } {
+    let .Some(b) = g.hybrid else { return }
+    let pool = Metal.pool()
+    defer Metal.drain(pool)
+    let work = gpu_command(g.queue)?
+    gpu_copy(work.1, g.kernel.copy, b.saved[place].ring, b.ring, 0, b.ring_len)
+    gpu_copy(work.1, g.kernel.copy, b.saved[place].memory, gpu_memory(b, side), 0, b.memory_len)
+    if g.qwen4 is .Some(q) {
+        gpu_copy(work.1, g.kernel.copy, q.ple.saved[place], q.ple.ring, 0, 10*8192)
+        if q.draft is .Some(d) { gpu_copy(work.1, g.kernel.copy, d.saved[place], q.streams, 0, 8192) }
+    }
+    complete_gpu(work.0, work.1)?
+}
+
+// The memory on one of the two sides.
+priv fn gpu_memory(b: GpuHybrid, side: u64) -> GpuObject {
+    if side == 0 { b.memory } else { b.spare ?? b.memory }
+}

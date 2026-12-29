@@ -1,0 +1,112 @@
+namespace brunner
+
+// Check every float of three consecutive blocks against llama.cpp b12676.
+// The reference uses dequantize_row_* from libggml-base. Exact binary
+// scales avoid rounding ambiguities across implementations.
+priv fn quant_bytes(format: Format, stride: u64, count: u64 = 3) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..stride*count { bytes.push(((i*73+29)%256).to_u8()) }
+    for i in 0..count {
+        let offset = i*stride
+        let scale = offset + if format is .Q6K { 208 } else { 0 }
+        bytes[scale] = 0
+        bytes[scale+1] = 0x34
+        if format is .Q4K | .Q5K {
+            bytes[offset+2] = 0
+            bytes[offset+3] = 0x30
+        }
+    }
+    move bytes
+}
+
+priv fn unpack_crc(format: Format, stride: u64, count: u64) -> u32 fails { Problem } {
+    let bytes = quant_bytes(format, stride)
+    let tensor = Tensor { offset: 0, end: bytes.len(), format, rows: 3, cols: count }
+    let output = decode_tensor(bytes, tensor)?
+    let bits = std.bytes.Bytes.new()
+    for x in output { bits.push_u32_le(x.to_bits()) }
+    std.hash.crc32(bits.view_of())
+}
+
+test "GGML Q4_0 and Q8_0 block references" {
+    assert unpack_crc(.Q4, 18, 32)? == 0x75379794
+    assert unpack_crc(.Q8, 34, 32)? == 0x4b848321
+}
+
+test "GGML K-quant block references" {
+    assert unpack_crc(.Q4K, 144, 256)? == 0x9357238c
+    assert unpack_crc(.Q5K, 176, 256)? == 0x292a595a
+    assert unpack_crc(.Q6K, 210, 256)? == 0x88032597
+}
+
+test "Metal unpacks the five GGML block layouts exactly like the CPU" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let device = owned_gpu(found, "find a GPU")?
+        let queue = owned_gpu(Metal.queue(device), "create queue")?
+        let lib = gpu_library(device, SHADERS)?
+        let embed = gpu_pipeline(device, lib, "embed_tokens")?
+        let cases: Vec<(Format, u64, u64)> = [(.Q4, 18, 32), (.Q8, 34, 32), (.Q4K, 144, 256), (.Q5K, 176, 256), (.Q6K, 210, 256)]
+        let matched: u64 = 0
+        for item in cases {
+            let data = quant_bytes(item.0, item.1)
+            let tensor = Tensor { offset: 0, end: data.len(), format: item.0, rows: 3, cols: item.2 }
+            let expected = decode_tensor(data, tensor)?
+            let buffer = gpu_upload(device, data)?
+            let out = gpu_buffer(device, expected.len())?
+            let batch = gpu_command(queue)?
+            gpu_embed(batch.1, embed, buffer, gpu_code(item.0), out, [0, 1, 2], item.2)
+            complete_gpu(batch.0, batch.1)?
+            let actual: Vec<f32> = Vec.filled(expected.len(), 0.0)
+            gpu_output(out, mut actual)
+            if actual == expected { matched += actual.len() }
+        }
+        assert matched == 2496
+    }
+}
+
+// Two blocks per row, an incomplete group of three output rows and five
+// input tokens exercise both dimensions of the tiled projection.
+test "packed Metal projections match float32 dot products for decode and prefill" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let d = owned_gpu(found, "find a GPU")?
+        let queue = owned_gpu(Metal.queue(d), "create queue")?
+        let pipeline = gpu_pipeline(d, gpu_library(d, "$SHADERS\n$QWEN4_SHADERS")?, "project")?
+        let cases: Vec<(Format, u64, u64)> = [(.Q4, 18, 64), (.Q8, 34, 64), (.Q4K, 144, 512), (.Q5K, 176, 512), (.Q6K, 210, 512)]
+        let verified: u64 = 0
+        for item in cases {
+            let data = quant_bytes(item.0, item.1, 6)
+            let width = item.2
+            let spec = Tensor { offset: 0, end: data.len(), format: item.0, rows: 3, cols: width }
+            let weight = decode_tensor(data, spec)?
+            let m = GpuMatrix { data: gpu_upload(d, data)?, kind: gpu_code(spec.format), rows: 3, cols: width }
+            let batches: Vec<u64> = [1, 5]
+            for n in batches {
+                let input: Vec<f32> = []
+                for j in 0..n*width { input.push(((13*j+1)%7).to_f32()-3.0) }
+                let x = gpu_floats(d, input)?
+                let y = gpu_buffer(d, n*3)?
+                let cmd = gpu_command(queue)?
+                encode_projection(cmd.1, pipeline, m, x, y, n, 0)
+                complete_gpu(cmd.0, cmd.1)?
+                let actual: Vec<f32> = Vec.filled(n*3, 0.0)
+                gpu_output(y, mut actual)
+                for t in 0..n {
+                    for row in 0..3 {
+                        let dot: f32 = 0.0
+                        for j in 0..width { dot += weight[row*width+j] * input[t*width+j] }
+                        if actual[t*3+row] == dot { verified += 1 }
+                    }
+                }
+            }
+        }
+        assert verified == 90
+    }
+}

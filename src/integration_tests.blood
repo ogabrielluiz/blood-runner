@@ -1,0 +1,153 @@
+namespace brunner
+
+// Entire tiny models with nonconstant inputs exercise layer wiring,
+// logits, chunking and cache state on a checkout without any checkpoint.
+priv struct Fixture {
+    priv data: std.bytes.Bytes
+    priv index: Index
+}
+
+priv fn add_fixture(mut f: Fixture, name: str, rows: u64, cols: u64, scale: f32 = 0.0) {
+    let n = rows*std.num.max(1, cols)
+    let start = f.data.len()
+    let rng = std.rand.seeded(start)
+    for _ in 0..n {
+        let value = scale + rng.unit_f32()/5.0-0.1
+        f.data.push_u32_le(value.to_bits())
+    }
+    f.index.tensors.insert(name.clone(), Tensor { offset: start, end: f.data.len(), format: .F32, rows, cols })
+    f.index.elements += n
+}
+
+priv fn fixture(c: Config) -> Fixture {
+    let f = Fixture { data: std.bytes.Bytes.new(), index: Index { tensors: Map.new(), elements: 0 } }
+    let scale: f32 = if c.hybrid.is_some() { 0.0 } else { 1.0 }
+    add_fixture(mut f, "model.embed_tokens.weight", c.vocab, c.width)
+    add_fixture(mut f, "model.norm.weight", c.width, 0, scale)
+    add_fixture(mut f, "lm_head.weight", c.vocab, c.width)
+    for i in 0..c.layers {
+        let p = "model.layers.$i"
+        add_fixture(mut f, "$p.input_layernorm.weight", c.width, 0, scale)
+        add_fixture(mut f, "$p.post_attention_layernorm.weight", c.width, 0, scale)
+        add_fixture(mut f, "$p.mlp.gate_proj.weight", c.hidden, c.width)
+        add_fixture(mut f, "$p.mlp.up_proj.weight", c.hidden, c.width)
+        add_fixture(mut f, "$p.mlp.down_proj.weight", c.width, c.hidden)
+        if c.hybrid is .Some(h) {
+            if is_delta_layer(h, i) {
+                let a = "$p.linear_attn"
+                add_fixture(mut f, "$a.in_proj_qkv.weight", delta_channels(h), c.width)
+                add_fixture(mut f, "$a.in_proj_z.weight", h.value_heads*h.dv, c.width)
+                add_fixture(mut f, "$a.in_proj_a.weight", h.value_heads, c.width)
+                add_fixture(mut f, "$a.in_proj_b.weight", h.value_heads, c.width)
+                add_fixture(mut f, "$a.A_log", h.value_heads, 0)
+                add_fixture(mut f, "$a.dt_bias", h.value_heads, 0)
+                add_fixture(mut f, "$a.norm.weight", h.dv, 0, 1.0)
+                add_fixture(mut f, "$a.conv1d.weight", delta_channels(h), h.kernel)
+                add_fixture(mut f, "$a.out_proj.weight", c.width, h.value_heads*h.dv)
+                continue
+            }
+        }
+        let a = "$p.self_attn"
+        let q = c.heads*c.head_dim
+        let kv = c.kv_heads*c.head_dim
+        add_fixture(mut f, "$a.q_proj.weight", if c.hybrid.is_some() { 2*q } else { q }, c.width)
+        add_fixture(mut f, "$a.k_proj.weight", kv, c.width)
+        add_fixture(mut f, "$a.v_proj.weight", kv, c.width)
+        add_fixture(mut f, "$a.o_proj.weight", c.width, q)
+        if c.qk_norm {
+            add_fixture(mut f, "$a.q_norm.weight", c.head_dim, 0, scale)
+            add_fixture(mut f, "$a.k_norm.weight", c.head_dim, 0, scale)
+        } else {
+            add_fixture(mut f, "$a.q_proj.bias", q, 0)
+            add_fixture(mut f, "$a.k_proj.bias", kv, 0)
+            add_fixture(mut f, "$a.v_proj.bias", kv, 0)
+        }
+    }
+    move f
+}
+
+// The layouts of Qwen2.5, Qwen3 and Qwen3.5.
+priv fn fixture_config(kind: u64) -> Config {
+    let h = Hybrid { interval: 2, rotary: 64, kernel: 4, key_heads: 1, value_heads: 2, dk: 128, dv: 64, nested: false }
+    let channels: [u64; 3] = [64, 128, 256]
+    Config {
+        width: 128, hidden: 256, layers: 2, heads: 4, kv_heads: 2, head_dim: channels[kind], vocab: 256
+        limit: 128, eps: 0.000001, theta: 10000.0, tied: false, qk_norm: kind != 0
+        hybrid: if kind == 2 { .Some(h) } else { .None }
+    }
+}
+
+priv fn max_difference(a: [f32], b: [f32]) -> f32 {
+    let error: f32 = 0.0
+    for i in 0..a.len() {
+        if !std.f32.is_finite(a[i]) || !std.f32.is_finite(b[i]) { return 1.0 }
+        error = std.f32.max(error, std.f32.abs(a[i]-b[i]))
+    }
+    error
+}
+
+test "prefill matches 67 single steps across all three decoder layouts" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, blas.cblas.Sys, blas.cblas.Live } {
+        let worst: f32 = 0.0
+        for kind in 0..3 {
+            let c = fixture_config(kind)
+            let f = fixture(c)
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let batch = session(c, 80)?
+            let steps = session(c, 80)?
+            let ids: Vec<u64> = []
+            for i in 0..67 {
+                ids.push((13*i+5)%c.vocab)
+                forward(engine, mut steps, ids.view_of()[i..i+1])?
+            }
+            forward(engine, mut batch, ids)?
+            worst = std.f32.max(worst, max_difference(batch.logits, steps.logits))
+            assert batch.pos == steps.pos && batch.pos == 67
+            for x in batch.logits { assert std.f32.is_finite(x) }
+        }
+        assert worst < 0.0001
+    }
+}
+
+// How far scores of about 2 may be from those of the CPU. The GPU caches half
+// floats, and its matrix units also round the weights and the state. These are
+// twice the largest differences on an M3 Max and an M5 Pro.
+priv const GPU_GAP: f32 = 0.0016
+priv const UNITS_GAP: f32 = 0.006
+
+test "Metal logits match CPU for chunked prefill, decode and a fresh sequence" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let found = Metal.acquire()
+        if !found.is_some() { std.test.skip("no Metal device") }
+        let _ = owned_gpu(found, "find a GPU")?
+        for kind in 0..3 {
+            let c = fixture_config(kind)
+            c.limit = 1024
+            let f = fixture(c)
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let cpu = session(c, 1000)?
+            // With the matrix units where this GPU has them, and without.
+            let fast = session(c, 1000, true)?
+            fast.gpu = .Some(gpu_session(src.clone(), c, 1000)?)
+            let plain = session(c, 1000, true)?
+            plain.gpu = .Some(gpu_session(move src, c, 1000, 0, false, false)?)
+            let batches: Vec<Vec<u64>> = [[77], [26, 19, 3], [5], [6], [], [1], [2]]
+            for i in 0..900 {
+                if i < 67 { batches[4].push((13*i+5)%c.vocab) }
+                batches[4].push((29*i+i/7+1)%c.vocab)
+            }
+            for b in batches {
+                if b.len() == 3 { forget(mut cpu); forget(mut fast); forget(mut plain) }
+                forward(engine, mut cpu, b)?
+                forward(engine, mut fast, b)?
+                forward(engine, mut plain, b)?
+                assert max_difference(cpu.logits, fast.logits) < UNITS_GAP
+                assert max_difference(cpu.logits, plain.logits) < GPU_GAP
+            }
+        }
+    }
+}

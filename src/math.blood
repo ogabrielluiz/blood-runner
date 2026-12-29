@@ -1,0 +1,113 @@
+namespace brunner
+
+/// Weights are row-major [out, in]. Prompt chunks use one GEMM per
+/// projection. Single-token decoding uses GEMV on the same weight buffer.
+priv fn project(input: [f32], weight: [f32], mut out: [f32], batch: u64, cols: u64, rows: u64, residual: bool) needs { blas.Blas } fails { blas.Error } {
+    let beta: f32 = if residual { 1.0 } else { 0.0 }
+    if batch == 1 {
+        blas.Blas.sgemv(.NoTrans, rows, cols, 1.0, weight, cols, input, 1, beta, mut out, 1)?
+    } else {
+        blas.Blas.sgemm(.NoTrans, .Trans, batch, rows, cols, 1.0, input, cols, weight, cols, beta, mut out, rows)?
+    }
+}
+
+priv fn norm_factor(x: [f32], eps: f32) -> f32 {
+    let sum: f32 = 0.0
+    for v in x { sum += v * v }
+    1.0 / std.f32.sqrt(sum / x.len().to_f32() + eps)
+}
+
+priv fn normalize(x: [f32], weight: [f32], mut out: [f32], n: u64, eps: f32) {
+    let w = weight.len()
+    for row in 0..n {
+        let base = w * row
+        let factor = norm_factor(x[base..base+w], eps)
+        for i in 0..w { out[base+i] = (x[base+i] * factor) * weight[i] }
+    }
+}
+
+/// Each position stores one cosine plane followed by one sine plane.
+/// Qwen rotates pairs separated by half a head, before any KV head sharing.
+priv fn rotary_table(d: u64, theta: f32, capacity: u64) -> Vec<f32> {
+    let table: Vec<f32> = Vec.filled(capacity * d, 0.0)
+    let half = d / 2
+    for j in 0..half {
+        let inv = 1.0 / std.f32.pow(theta, j.to_f32() / half.to_f32())
+        for pos in 0..capacity {
+            let sc = std.f32.sin_cos(pos.to_f32() * inv)
+            table[pos*d+j] = sc.1
+            table[pos*d+half+j] = sc.0
+        }
+    }
+    move table
+}
+
+priv fn prepare_heads(mut x: [f32], bias: [f32], norm: [f32], table: [f32], heads: u64, d: u64, n: u64, eps: f32, rotary: u64) {
+    let half = rotary / 2
+    for t in 0..n {
+        for h in 0..heads {
+            let offset = (t*heads+h)*d
+            if !norm.is_empty() {
+                let factor = norm_factor(x[offset..offset+d], eps)
+                for i in 0..d { x[offset+i] = (x[offset+i] * factor) * norm[i] }
+            } else {
+                for i in 0..d { x[offset+i] += bias[h*d+i] }
+            }
+            for i in 0..half {
+                let a = x[offset+i]
+                let b = x[offset+half+i]
+                let cosine = table[t*rotary+i]
+                let sine = table[t*rotary+half+i]
+                x[offset+i] = a * cosine - b * sine
+                x[offset+half+i] = b * cosine + a * sine
+            }
+        }
+    }
+}
+
+priv fn softmax(mut scores: [f32], count: u64) {
+    let largest = scores[0]
+    for i in 1..count { largest = std.f32.max(largest, scores[i]) }
+    let total: f32 = 0.0
+    for i in 0..count {
+        let p = std.f32.exp(scores[i] - largest)
+        scores[i] = p
+        total += p
+    }
+    let inv = 1.0 / total
+    for i in 0..count { scores[i] *= inv }
+}
+
+priv fn attend(c: Config, query: [f32], keys: [f32], values: [f32], mut scores: [f32], mut out: [f32], pos: u64, n: u64) {
+    let d = c.head_dim
+    let stride = c.kv_heads * d
+    let group = c.heads / c.kv_heads
+    let scale = 1.0 / std.f32.sqrt(d.to_f32())
+    for t in 0..n {
+        let count = pos + t + 1
+        for h in 0..c.heads {
+            let offset = (t*c.heads+h)*d
+            let kv = (h / group) * d
+            for p in 0..count {
+                let base = p*stride+kv
+                let dot: f32 = 0.0
+                for j in 0..d { dot += query[offset+j] * keys[base+j] }
+                scores[p] = dot * scale
+            }
+            softmax(mut scores, count)
+            for j in 0..d { out[offset+j] = 0.0 }
+            for p in 0..count {
+                let base = p*stride+kv
+                let prob = scores[p]
+                for j in 0..d { out[offset+j] += prob * values[base+j] }
+            }
+        }
+    }
+}
+
+priv fn swiglu(mut gate: [f32], up: [f32], count: u64) {
+    for i in 0..count {
+        let x = gate[i]
+        gate[i] = x / (1.0 + std.f32.exp(-x)) * up[i]
+    }
+}

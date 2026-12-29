@@ -1,0 +1,402 @@
+namespace brunner
+
+// Kernels for generated tokens: the one that is certain and maybe a guess
+// after it. step_ready checks the tensor formats before any of them run. Each
+// combines every operation that can share a pass, because a switch between
+// kernels costs as much as a small one. Whether a token runs alone or as one
+// of two must not change a bit of its results, so they need exact math.
+priv const STEP_SHADERS: str = """
+// The 64 inputs for a quarter of a K-quant block. Each half also needs its
+// sum, because the format stores a minimum for every 32 weights.
+struct Quarter { float4 x[16]; float a, b; };
+inline Quarter quarter(device const float4 *x) {
+    Quarter q;
+    float4 a = 0, b = 0;
+    for (uint i = 0; i < 16; ++i) q.x[i] = x[i];
+    for (uint i = 0; i < 8; ++i) { a += q.x[i]; b += q.x[i+8]; }
+    q.a = dot(a, 1.0f);
+    q.b = dot(b, 1.0f);
+    return q;
+}
+
+template <bool FIVE> inline float k_quarter(Packed p, uint k, thread const Quarter &x) {
+    float a = 0, b = 0;
+    for (uint i = 0; i < 2; ++i) {
+        Halves q = k_halves<FIVE>(p, k, i);
+        for (uint j = 0; j < 4; ++j) {
+            a += dot(plain_bytes(q.low[j]), x.x[i*4+j]);
+            b += dot(plain_bytes(q.high[j]), x.x[i*4+j+8]);
+        }
+    }
+    float4 s = k_scales(p, k);
+    return s.x*a + s.y*b - s.z*x.a - s.w*x.b;
+}
+
+// Normalize the four residual streams and project them to the bottleneck.
+// A SIMD group owns one stream, so its RMS needs no pass of its own. The
+// last four rows set the gains of this block's residual update.
+template <uint T>
+kernel void step_down(Packed w [[buffer(0)]], device const float4 *streams [[buffer(1)]], device const float4 *scale [[buffer(2)]],
+                      device float *compact [[buffer(3)]], device float *gains [[buffer(4)]], constant uint *p [[buffer(5)]], STEP) {
+    threadgroup float partial[4][2][T];
+    float sum[2][T], square[T];
+    EACH(t) { sum[0][t] = 0; sum[1][t] = 0; square[t] = 0; }
+    for (uint i = 0; i < 8; ++i) {
+        // Eight weights of one block, in each of two rows.
+        uint block = sg*64 + i/4*32 + lane, j = i%4, at = block*8 + 2*j;
+        float4 s0 = scale[at], s1 = scale[at+1];
+        Packed q0 = w + (tg*512+block)*34, q1 = q0 + 256*34;
+        uint2 u0 = packed_words(q0+2+8*j), u1 = packed_words(q1+2+8*j);
+        float d0 = fp16_at(q0), d1 = fp16_at(q1);
+        float4 a0 = d0*signed_bytes(u0.x)*s0, b0 = d0*signed_bytes(u0.y)*s1;
+        float4 a1 = d1*signed_bytes(u1.x)*s0, b1 = d1*signed_bytes(u1.y)*s1;
+        EACH(t) {
+            float4 x = streams[t*2048+at], y = streams[t*2048+at+1];
+            square[t] += dot(x,x) + dot(y,y);
+            sum[0][t] += dot(a0,x) + dot(b0,y);
+            sum[1][t] += dot(a1,x) + dot(b1,y);
+        }
+    }
+    EACH(t) {
+        float inv = rsqrt(simd_sum(square[t])/2048.0f + as_type<float>(p[0]));
+        float a = simd_sum(sum[0][t]), b = simd_sum(sum[1][t]);
+        if (lane == 0) {
+            partial[sg][0][t] = a*inv;
+            partial[sg][1][t] = b*inv;
+            if (tg == 0) gains[t*8+4+sg] = inv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg > 0 || lane > 1) return;
+    uint row = tg*2+lane;
+    EACH(t) {
+        float v = ((partial[0][lane][t]+partial[1][lane][t])+(partial[2][lane][t]+partial[3][lane][t]))*0.25f;
+        if (row < 256) compact[t*256+row] = v*q4_sigmoid(v);
+        else gains[t*8+row-256] = 2.0f*q4_sigmoid(v);
+    }
+}
+SIZES(step_down)
+
+// Expand the bottleneck to a gate per stream and average the gated
+// streams. A quad evaluates one matrix row, a SIMD group two channels.
+template <uint T>
+kernel void step_up(Packed w [[buffer(0)]], device const float4 *compact [[buffer(1)]], device float *out [[buffer(2)]],
+                    device const float *streams [[buffer(3)]], device const float *scale [[buffer(4)]],
+                    device const float *gains [[buffer(6)]], STEP) {
+    uint k = lane%4, s = lane/4%4, channel = (tg*4+sg)*2 + lane/16, row = s*2048+channel;
+    float4 sum[T];
+    EACH(t) sum[t] = 0;
+    w += row*210;
+    compact += k/2*32 + k%2*4;
+    for (uint i = 0; i < 2; ++i) {
+        Planes q = q6k_planes(w, k, i);
+        UNROLL for (uint j = 0; j < 2; ++j) {
+            float4 a = plain_bytes(q.q[0][j])-32.0f, b = plain_bytes(q.q[1][j])-32.0f;
+            float4 c = plain_bytes(q.q[2][j])-32.0f, d = plain_bytes(q.q[3][j])-32.0f;
+            EACH(t) {
+                device const float4 *x = compact+t*64+i*2+j;
+                sum[t] += float4(dot(a,x[0]), dot(b,x[8]), dot(c,x[16]), dot(d,x[24]));
+            }
+        }
+    }
+    float4 d = q6k_scales(w, k);
+    EACH(t) {
+        float gate = quad_sum(dot(d,sum[t]));
+        float v = k == 0 ? streams[t*8192+row]*scale[row]*gains[t*8+4+s]*q4_sigmoid(gate) : 0.0f;
+        float2 both = simd_sum(lane < 16 ? float2(v,0.0f) : float2(0.0f,v));
+        if (lane == 0) { out[t*2048+channel] = both.x*0.25f; out[t*2048+channel+1] = both.y*0.25f; }
+    }
+}
+SIZES(step_up)
+
+// All projections of a recurrent layer. The query, key and value rows share a
+// Q5_K matrix with the output gate, whose results go after those of all
+// tokens. Two rows share each read of the inputs. Half floats leave enough
+// registers for that. The last groups project beta and alpha.
+template <uint T>
+kernel void step_qkv(Packed w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+                     Packed ba [[buffer(3)]], device float *rates [[buffer(4)]], STEP) {
+    if (tg >= 1536) {
+        uint row = (tg-1536)*4+sg;
+        float sum[T];
+        EACH(t) sum[t] = 0;
+        for (uint b = lane; b < 64; b += 32) q8_add(ba+(row*64+b)*34, x+b*8, 512, sum);
+        EACH(t) { float v = simd_sum(sum[t]); if (lane == 0) rates[t*64+row] = v; }
+        return;
+    }
+    uint row = (tg*4+sg)*2, block = lane/4, k = lane%4;
+    float sum[2][T];
+    float4 s[2];
+    Packed p[2];
+    UNROLL for (uint r = 0; r < 2; ++r) {
+        p[r] = w+((row+r)*8+block)*176;
+        s[r] = k_scales(p[r], k);
+        EACH(t) sum[r][t] = 0;
+    }
+    x += block*64+k*16;
+    for (uint i = 0; i < 2; ++i) {
+        half4 y[T][8];
+        EACH(t) UNROLL for (uint j = 0; j < 4; ++j) { y[t][j] = half4(x[t*512+i*4+j]); y[t][j+4] = half4(x[t*512+i*4+j+8]); }
+        UNROLL for (uint r = 0; r < 2; ++r) {
+            Halves q = k_halves<true>(p[r], k, i);
+            UNROLL for (uint j = 0; j < 4; ++j) {
+                half4 a = half4(s[r].x*plain_bytes(q.low[j])-s[r].z), b = half4(s[r].y*plain_bytes(q.high[j])-s[r].w);
+                EACH(t) sum[r][t] += float(dot(a, y[t][j])) + float(dot(b, y[t][j+4]));
+            }
+        }
+    }
+    UNROLL for (uint r = 0; r < 2; ++r) EACH(t) {
+        float v = simd_sum(sum[r][t]);
+        uint at = row+r;
+        if (lane == 0) out[at < 8192 ? t*8192+at : T*8192+t*4096+at-8192] = v;
+    }
+}
+SIZES(step_qkv)
+
+// What the recurrent memory needs to know of a token: 16 query heads, 16 key
+// heads and 32 value heads of 128 channels, then 32 decays and 32 step sizes.
+// A layer keeps the rows of four positions, since its memory may lack a token
+// that is already certain.
+constexpr constant uint ROW = 2064, KEPT = 4;
+
+// The causal convolution, SiLU and normalization of a recurrent layer. Each
+// SIMD group owns one head and takes the tokens in order.
+kernel void step_conv(device const float4 *qkv [[buffer(0)]], device const float4 *filter [[buffer(1)]], device float4 *ring [[buffer(2)]],
+                      device const float *rates [[buffer(3)]], device float4 *rows [[buffer(4)]], constant uint *p [[buffer(5)]],
+                      device const float *rate [[buffer(6)]], device const float *bias [[buffer(7)]], STEP) {
+    uint head = tg*4+sg, i = head*32+lane;
+    float4x4 taps = float4x4(filter[i*4], filter[i*4+1], filter[i*4+2], filter[i*4+3]);
+    for (uint t = 0; t < p[1]; ++t) {
+        uint pos = p[0]+t;
+        device float4 *row = rows+pos%KEPT*ROW;
+        float4 x = qkv[t*2048+i], sum = 0;
+        ring[pos%4*2048+i] = x;
+        for (uint k = 3-min(pos,3u); k < 4; ++k) {
+            float4 v = k == 3 ? x : ring[(pos+k+1)%4*2048+i];
+            sum += v*float4(taps[0][k], taps[1][k], taps[2][k], taps[3][k]);
+        }
+        float4 y = sum/(1.0f+exp(-sum));
+        if (head < 32) {
+            float inv = rsqrt(simd_sum(dot(y,y))+1e-6f);
+            y *= head < 16 ? inv*rsqrt(128.0f) : inv;
+            if (lane == 0) {
+                device float *own = reinterpret_cast<device float *>(row+2048);
+                float a = rates[t*64+32+head]+bias[head];
+                float softplus = max(a,0.0f) + log(1.0f+exp(-abs(a)));
+                own[head] = exp(rate[head]*softplus);
+                own[32+head] = q4_sigmoid(rates[t*64+head]);
+            }
+        }
+        row[i] = y;
+    }
+}
+
+// Advance the recurrent memory from position p[0] to p[2]. The tokens before
+// p[1] have given their output already. A guess may turn out wrong, so the
+// memory is stored after the first new token, which is certain. Each SIMD
+// group owns one of the 4096 columns.
+kernel void step_scan(device const float4 *rows [[buffer(0)]], device float4 *memory [[buffer(1)]], device float *out [[buffer(2)]],
+                      constant uint *p [[buffer(5)]], STEP) {
+    uint column = tg*4+sg, value = column/128, head = value%16, last = min(p[1], p[2]-1);
+    memory += column*32+lane;
+    float4 state = p[0] == 0 ? float4(0.0f) : memory[0];
+    for (uint pos = p[0]; pos < p[2]; ++pos) {
+        device const float4 *row = rows+pos%KEPT*ROW;
+        device const float *own = reinterpret_cast<device const float *>(row+2048);
+        float4 key = row[(16+head)*32+lane];
+        state *= own[value];
+        float gap = reinterpret_cast<device const float *>(row)[4096+column] - simd_sum(dot(key,state));
+        state += key*(gap*own[32+value]);
+        if (pos >= p[1]) {
+            float result = simd_sum(dot(row[head*32+lane],state));
+            if (lane == 0) out[(pos-p[1])*4096+column] = result;
+        }
+        if (pos == last) memory[0] = state;
+    }
+}
+
+// Project a mixer's 4096 outputs and add them to the residual streams.
+template <uint T>
+kernel void step_out(Packed w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *streams [[buffer(2)]],
+                     device const float *gains [[buffer(3)]], STEP) {
+    uint row = tg*4+sg;
+    float sum[T];
+    EACH(t) sum[t] = 0;
+    for (uint b = lane; b < 128; b += 32) q8_add(w+(row*128+b)*34, x+b*8, 1024, sum);
+    EACH(t) { float v = simd_sum(sum[t]); if (lane < 4) streams[t*8192+lane*2048+row] += v*gains[t*8+lane]; }
+}
+SIZES(step_out)
+
+// The queries of an attention layer with their output gates, then its keys
+// and its values.
+template <uint T>
+kernel void step_queries(Packed q [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *both [[buffer(2)]],
+                         Packed k [[buffer(3)]], device float *keys [[buffer(4)]], Packed v [[buffer(6)]],
+                         device float *values [[buffer(7)]], STEP) {
+    uint part = tg < 2048 ? 0 : tg < 2176 ? 1 : 2, row = (part == 0 ? tg : part == 1 ? tg-2048 : tg-2176)*4+sg;
+    Packed w = part == 0 ? q : part == 1 ? k : v;
+    float sum[T];
+    EACH(t) sum[t] = 0;
+    for (uint b = lane; b < 64; b += 32) q8_add(w+(row*64+b)*34, x+b*8, 512, sum);
+    EACH(t) {
+        float y = simd_sum(sum[t]);
+        if (lane > 0) continue;
+        if (part == 0) both[t*8192+row] = y;
+        else if (part == 1) keys[t*512+row] = y;
+        else values[t*512+row] = y;
+    }
+}
+SIZES(step_queries)
+
+// Softmax over runs of 32 selected keys, a pool of four at a time. Each SIMD
+// group retains eight value channels per lane, plus a scaling pair. The same
+// calculation covers short prefixes without consulting the index.
+constexpr constant uint RUN = 32, PART = 65, PARTS = 2048/RUN+1;
+inline uint selected_keys(uint visible) { return min(visible/4, 512u)*4+visible%4; }
+kernel void step_partial(device const float4 *query [[buffer(0)]], device const float4 *keys [[buffer(1)]],
+                         device const float4 *values [[buffer(2)]], device const uint *pools [[buffer(3)]],
+                         device float4 *partial [[buffer(4)]], constant uint *p [[buffer(5)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint t = group.y/16, head = group.y%16, part = group.x*4+tid/32, lane = tid%32;
+    uint visible = p[0]+t+1, n = selected_keys(visible), begin = part*RUN;
+    if (begin >= n) return;
+    query += group.y*64+lane;
+    pools += t*512;
+    float4 q0 = query[0], q1 = query[32], v0 = 0, v1 = 0;
+    float peak = -INFINITY, denom = 0;
+    for (uint j = begin; j < min(n, begin+RUN); j += 4) {
+        // The keys of a pool lie next to each other.
+        uint k = j;
+        if (visible >= 2052) k = j < 2048 ? pools[j/4]*4 : visible/4*4;
+        uint i = (k*2+head/8)*64+lane;
+        bool4 live = j+uint4(0,1,2,3) < n;
+        float4 dots;
+        UNROLL for (uint c = 0; c < 4; ++c) dots[c] = dot(q0, keys[i+c*128]) + dot(q1, keys[i+c*128+32]);
+        float4 s = select(float4(-INFINITY), simd_sum(dots)*0.0625f, live);
+        float high = max(peak, max(max(s.x, s.y), max(s.z, s.w))), a = exp(peak-high);
+        float4 b = exp(s-high);
+        denom = denom*a + dot(b, 1.0f);
+        v0 *= a;
+        v1 *= a;
+        UNROLL for (uint c = 0; c < 4; ++c) if (live[c]) { v0 += b[c]*values[i+c*128]; v1 += b[c]*values[i+c*128+32]; }
+        peak = high;
+    }
+    partial += (group.y*PARTS+part)*PART;
+    partial[lane] = v0;
+    partial[32+lane] = v1;
+    if (lane == 0) partial[64] = float4(peak, denom, 0, 0);
+}
+
+// Join the runs of a head, then apply its output gate.
+kernel void step_merge(device const float4 *partial [[buffer(0)]], device const float4 *both [[buffer(1)]], device float4 *out [[buffer(2)]],
+                       constant uint *p [[buffer(5)]], uint head [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_threadgroup]]) {
+    uint parts = (selected_keys(p[0]+head/16+1)+RUN-1)/RUN;
+    partial += head*PARTS*PART;
+    float peak = -INFINITY, denom = 0;
+    for (uint j = 0; j < parts; ++j) peak = max(peak, partial[j*PART+64].x);
+    float4 v0 = 0, v1 = 0;
+    for (uint j = 0; j < parts; ++j) {
+        float2 scale = partial[j*PART+64].xy;
+        float a = exp(scale.x-peak);
+        denom += a*scale.y;
+        v0 += a*partial[j*PART+lane];
+        v1 += a*partial[j*PART+32+lane];
+    }
+    both += head*128+64+lane;
+    out += head*64+lane;
+    out[0] = v0/denom/(1.0f+exp(-both[0]));
+    out[32] = v1/denom/(1.0f+exp(-both[32]));
+}
+
+template <uint T>
+kernel void step_router(device const float4 *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]], STEP) {
+    uint row = tg*4+sg;
+    float sum[T];
+    EACH(t) sum[t] = 0;
+    for (uint i = lane; i < 512; i += 32) {
+        float4 v = w[row*512+i];
+        EACH(t) sum[t] += dot(v, x[t*512+i]);
+    }
+    EACH(t) { float v = simd_sum(sum[t]); if (lane == 0) out[t*256+row] = v; }
+}
+SIZES(step_router)
+
+// Both halves of the gated input of each expert that was picked. Each SIMD
+// group reconstructs one row, for the gate and for the up weights.
+inline float iq4_dot(Packed p, uint lane, float4 a, float4 b) {
+    uint2 head = *reinterpret_cast<device const uint2 *>(p);
+    uint g = lane/4, scale = ((head.y >> (4*g)) & 15) | (((head.x >> (16+2*g)) & 3) << 4);
+    uchar4 q = as_type<uchar4>(reinterpret_cast<device const uint *>(p+8)[lane]);
+    half2 v0 = iq4_pair[q.x], v1 = iq4_pair[q.y], v2 = iq4_pair[q.z], v3 = iq4_pair[q.w];
+    return float(as_type<half2>(head.x).x)*(float(scale)-32.0f) *
+        (dot(float4(v0.x,v1.x,v2.x,v3.x), a) + dot(float4(v0.y,v1.y,v2.y,v3.y), b));
+}
+kernel void step_gate_up(device const Pick *picks [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint lane = tid%32, row = group.x*4+tid/32;
+    const Pick pick = picks[group.y];
+    Packed gate = pick.gate+row*1088, up = pick.up+row*1088;
+    float gs = 0, us = 0;
+    x += pick.token*512 + (lane/4)*8 + lane%4;
+    for (uint j = 0; j < 8; ++j) {
+        float4 a = x[64*j], b = x[64*j+4];
+        gs += iq4_dot(gate+j*136, lane, a, b);
+        us += iq4_dot(up+j*136, lane, a, b);
+    }
+    gs = simd_sum(gs);
+    us = simd_sum(us);
+    if (lane == 0) out[group.y*512+row] = gs*q4_sigmoid(gs)*us;
+}
+
+// Finish one output channel per SIMD group: eight weighted experts, the
+// gated shared expert and the residual update.
+kernel void step_experts(device const Pick *picks [[buffer(0)]], device const float4 *hidden [[buffer(1)]],
+                         Packed shared [[buffer(2)]], device const float4 *x [[buffer(3)]],
+                         device const float *score [[buffer(4)]], device float *streams [[buffer(6)]],
+                         device const float *gains [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    const uint lane = tid%32, row = group.x*4+tid/32, t = group.y, block = lane/4%2, k = lane%4;
+    float sum = 0;
+    for (uint e = t*8+lane/8; e < t*8+8; e += 4) {
+        Quarter q = quarter(hidden+e*128+block*64+k*16);
+        sum += picks[e].weight*k_quarter<false>(picks[e].down+(row*2+block)*144, k, q);
+    }
+    Packed q = shared+(row*16+lane/2)*34;
+    const uint2 a = packed_words(q+2+16*(lane%2)), b = packed_words(q+10+16*(lane%2));
+    x += t*128+lane*4;
+    const float extra = dot(signed_bytes(a.x),x[0]) + dot(signed_bytes(a.y),x[1]) + dot(signed_bytes(b.x),x[2]) + dot(signed_bytes(b.y),x[3]);
+    sum = simd_sum(sum + extra*fp16_at(q)*score[t]);
+    if (lane < 4) streams[t*8192+lane*2048+row] += sum*gains[t*8+lane];
+}
+
+// Two rows of the vocabulary for each read of the inputs. The weights here
+// are whole numbers up to 32, so the inputs are scaled down to leave room in
+// a half float.
+template <uint T>
+kernel void step_logits(Packed w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *out [[buffer(2)]],
+                        constant uint *p [[buffer(5)]], STEP) {
+    uint row = (tg*4+sg)*2, block = lane/4, k = lane%4;
+    float4 sum[2][T];
+    UNROLL for (uint r = 0; r < 2; ++r) EACH(t) sum[r][t] = 0;
+    x += block*64 + k/2*32 + k%2*4;
+    w += (row*8+block)*210;
+    for (uint i = 0; i < 2; ++i) {
+        half4 y[T][8];
+        EACH(t) UNROLL for (uint j = 0; j < 2; ++j) UNROLL for (uint c = 0; c < 4; ++c) y[t][j*4+c] = half4(x[t*512+i*2+j+8*c]*0.0625f);
+        UNROLL for (uint r = 0; r < 2; ++r) {
+            Planes q = q6k_planes(w+r*1680, k, i);
+            UNROLL for (uint j = 0; j < 2; ++j) {
+                half4 v[4];
+                UNROLL for (uint c = 0; c < 4; ++c) v[c] = half4(as_type<uchar4>(q.q[c][j]))-32.0h;
+                EACH(t) sum[r][t] += float4(half4(dot(v[0],y[t][j*4]), dot(v[1],y[t][j*4+1]), dot(v[2],y[t][j*4+2]), dot(v[3],y[t][j*4+3])));
+            }
+        }
+    }
+    UNROLL for (uint r = 0; r < 2; ++r) {
+        float4 d = 16.0f*q6k_scales(w+r*1680, k);
+        EACH(t) { float v = simd_sum(dot(d, sum[r][t])); if (lane == 0) out[t*p[0]+row+r] = v; }
+    }
+}
+SIZES(step_logits)
+"""

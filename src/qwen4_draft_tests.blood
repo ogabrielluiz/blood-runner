@@ -1,0 +1,177 @@
+namespace brunner
+
+test "the block rests while most of its guesses are wrong" {
+    let a = Ahead {}
+    assert !draft_judge(mut a, 5) && a.luck == 1.0 && draft_wanted(mut a)
+    a.guess = .Some(5)
+    assert draft_judge(mut a, 5) && a.guess.is_none() && !draft_judge(mut a, 5)
+    // One right guess in two is worth it.
+    for i in 0..200 {
+        a.guess = .Some(7)
+        assert draft_judge(mut a, 7+i%2) == (i%2 == 0) && draft_wanted(mut a)
+    }
+    let wrong: u64 = 0
+    while a.rest == 0 {
+        assert draft_wanted(mut a)
+        a.guess = .Some(1)
+        assert !draft_judge(mut a, 2)
+        wrong += 1
+    }
+    assert wrong > 2 && wrong < 8
+    for _ in 0..REST { assert !draft_wanted(mut a) }
+    // Then it gets another chance.
+    for _ in 0..3 {
+        assert draft_wanted(mut a)
+        a.guess = .Some(1)
+        assert !draft_judge(mut a, 2)
+    }
+}
+
+test "a guess comes from the common tokens unless the text has many others" {
+    let ids: Vec<u64> = Vec.filled(100, 5)
+    assert draft_entries(ids, 248320) == COMMON && draft_entries(ids, 512) == 512
+    // Only the last 64 tokens count.
+    for i in 0..36 { ids[i] = COMMON }
+    for i in 0..6 { ids[40+9*i] = 248000 }
+    assert draft_entries(ids, 248320) == COMMON
+    ids[99] = COMMON
+    assert draft_entries(ids, 248320) == 248320
+    assert draft_entries([COMMON], 248320) == COMMON
+}
+
+// A token's embedding, then one stream of the token before it, both with their
+// norms applied. The first token of a window finds the stream elsewhere.
+test "the block joins a token with what the last layer left of the one before" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let eps: f32 = 0.000001
+        let tokens = noises(2*2048, 0.25)
+        let streams: Vec<f32> = []
+        for i in 0..3*8192 { streams.push(noise(i*5)*(1+i/2048).to_f32()) }
+        let before = noises(8192, 3.0)
+        let norms = (noises(2048, 0.5), noises(8192, 0.125))
+        let buffers = [
+            (0u64, gpu_floats(b.d, tokens)?), (1, gpu_floats(b.d, streams)?), (2, gpu_floats(b.d, norms.0)?)
+            (3, gpu_floats(b.d, norms.1)?), (4, gpu_buffer(b.d, 2*4*4096)?), (6, gpu_floats(b.d, before)?)
+        ]
+        for row in [0u64, 2] {
+            run_kernel(b, "draft_join", buffers, Args { a: eps.to_bits(), b: row.to_u32() }, 2, 1, 128)?
+            let actual = floats_of(buffers[4].1, 2*4*4096)
+            for t in 0..2 {
+                let at = row+t
+                let left = if at == 0 { before.view_of() } else { streams.view_of()[(at-1)*8192..at*8192] }
+                let square = dot_of(tokens.view_of()[t*2048..(t+1)*2048], tokens, t*2048).0
+                let scale = 1.0/std.f32.sqrt(square/2048.0+eps)
+                let other = 1.0/std.f32.sqrt(dot_of(left, left, 0).0/8192.0+eps)
+                for s in 0..4 {
+                    for i in 0..2048 {
+                        let from = (t*4+s)*4096+i
+                        assert std.f32.abs(actual[from]-tokens[t*2048+i]*scale*norms.0[i]) < 0.00001
+                        assert std.f32.abs(actual[from+2048]-left[s*2048+i]*other*norms.1[s*2048+i]) < 0.00001
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the block adds its eight experts to the shared one" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        // Four sets of gate or up weights that overlap by all but one, and
+        // three of down weights.
+        let wide = mixed_bytes(.Q5K, 176, 4*512*8)
+        let down = mixed_bytes(.Q5K, 176, 3*2048*2)
+        let weights = (gpu_upload(b.d, wide)?, gpu_upload(b.d, down)?)
+        reach(b, weights.0)?
+        reach(b, weights.1)?
+        let chosen: Vec<u64> = [2, 0, 1, 1, 0, 2, 2, 1]
+        let picks: Vec<u32> = []
+        for i in 0..8 {
+            for part in 0..2 { push_address(mut picks, Metal.address(weights.0)+(chosen[i]+part)*512*1408) }
+            push_address(mut picks, Metal.address(weights.1)+(7-i)%3*2048*352)
+            picks.push(((i+1).to_f32()/32.0).to_bits())
+            picks.push(0)
+        }
+        let list = gpu_words(b.d, picks)?
+        let x = noises(2048, 1.0/1024.0)
+        let hidden = gpu_buffer(b.d, 8*512)?
+        run_kernel(b, "draft_gate_up", [(0, list), (1, gpu_floats(b.d, x)?), (2, hidden)], Args {}, 128, 8, 128)?
+        let inner = floats_of(hidden, 8*512)
+        for row in 0..512 {
+            if row%13 > 1 { continue }
+            for i in 0..8 {
+                let gate = dot_of(row_of(wide, .Q5K, 1408, chosen[i]*512+row, 2048)?, x, 0)
+                let up = dot_of(row_of(wide, .Q5K, 1408, (chosen[i]+1)*512+row, 2048)?, x, 0)
+                let allowed = 1.1*gate.1*std.f32.abs(up.0)+std.f32.abs(silu(gate.0))*up.1
+                assert std.f32.abs(inner[i*512+row]-silu(gate.0)*up.0) <= allowed*0.00001
+            }
+        }
+        let shared = noises(2048)
+        let out = gpu_floats(b.d, shared)?
+        let score: Vec<f32> = [0.75]
+        run_kernel(b, "draft_experts", [(0, list), (1, hidden), (2, out), (3, gpu_floats(b.d, score)?)], Args {}, 512, 1, 128)?
+        let actual = floats_of(out, 2048)
+        for row in 0..2048 {
+            if row%29 > 1 { continue }
+            let sum = 0.75*shared[row]
+            let size = std.f32.abs(sum)
+            for i in 0..8 {
+                let part = dot_of(row_of(down, .Q5K, 352, (7-i)%3*2048+row, 512)?, inner, i*512)
+                sum += part.0*(i+1).to_f32()/32.0
+                size += part.1
+            }
+            assert std.f32.abs(actual[row]-sum) <= size*0.00001
+        }
+    }
+}
+
+// The kernel that waits sees what the CPU wrote after its command had started.
+// Without the CPU it gives up and leaves zeros.
+test "the GPU waits for what the file has for its guess" {
+    provide { Metal, TextSystem, Disk, ExpertMemory, MemoryReader, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        few_experts(b, { x, ring =>
+            if !x.kernel.can_wait { std.test.skip("no early writes") }
+            let arrivals = gpu_buffer(b.d, 1000)?
+            for guess in [197345u32, 0, 248319] {
+                let best = gpu_words(b.d, [7, guess, 0])?
+                let blank: Vec<f32> = Vec.filled(1100, -2.0)
+                let to = gpu_floats(b.d, blank)?
+                let sent = noises(1000, 1.0+guess.to_f32())
+                gpu_write_words(x.ready, 4*guess_flags(x), [0, 0])?
+                let result: Option<()> = try with_line(.Some(x.mail), { line =>
+                    let e = line_encoder(mut line, b.queue)?
+                    draft_tell(e, x, mut ring, best)
+                    draft_rows(e, x, arrivals, 10, 901, 1, to, 5)
+                    line_send(mut line, 1)
+                    let timing = GpuTiming {}
+                    while ring.guess.is_none() { expert_answer(x, mut ring, -1, mut timing)? }
+                    assert ring.guess == .Some(guess.to_u64()) && ring.answered == ring.asked
+                    ring.guess = .None
+                    // The other flag is not the one that it waits for.
+                    gpu_write_word(x.ready, guess_flags(x), 1)?
+                    let _ = Metal.nap(2000)
+                    assert Metal.status(line_last(line)) < 4
+                    if guess == 0 { fail Problem { message: "the disk is gone" } }
+                    gpu_write_floats(arrivals, 0, sent)?
+                    std.sync.fence(.SeqCst)
+                    gpu_write_word(x.ready, guess_flags(x)+1, 1)?
+                    line_wait(mut line, mut timing)?
+                })
+                assert result.is_none() == (guess == 0)
+                let found = floats_of(to, 1100)
+                for i in 0..1100 {
+                    let inside = i >= 5 && i < 906
+                    assert found[i] == if !inside { -2.0 } else if guess == 0 { 0.0 } else { sent[10+i-5] }
+                }
+            }
+        })?
+    }
+}

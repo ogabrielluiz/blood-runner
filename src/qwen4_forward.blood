@@ -1,0 +1,186 @@
+namespace brunner
+
+// Tiles are for more than one token. A single one gets a kernel that reads each
+// row of weights once.
+priv fn q4_project(e: GpuObject, q: GpuQwen4, w: GpuMatrix, input: GpuObject, out: GpuObject, batch: u64, offset: u64 = 0) needs { Metal } {
+    // The kernel for the router's plain floats only writes whole tiles.
+    if batch > 1 && (w.kind != 0 || w.rows%64 == 0) {
+        if tile_kernel(q.prompt.tiles, w) is .Some(kernel) {
+            encode_tiles(e, kernel, w, input, out, batch, 4*offset)
+            return
+        }
+    }
+    encode_projection(e, q.kernel.project, w, input, out, batch, offset)
+}
+
+// The matrix units round their inputs. The results for generated tokens must
+// not depend on how many run together, so those have to be exact.
+priv fn q4_rows(e: GpuObject, q: GpuQwen4, w: GpuMatrix, input: GpuObject, out: GpuObject, n: u64, offset: u64, exact: bool, from: u64 = 0) needs { Metal } {
+    if exact { encode_projection(e, q.kernel.project, w, input, out, n, offset, from) }
+    else { q4_project(e, q, w, input, out, n, offset) }
+}
+
+priv fn encode_projection(e: GpuObject, kernel: GpuObject, w: GpuMatrix, input: GpuObject, out: GpuObject,
+    batch: u64, offset: u64, from: u64 = 0) needs { Metal } {
+    Metal.bind(e, w.data, w.offset, 0)
+    Metal.bind(e, input, from*4, 1)
+    Metal.bind(e, out, offset*4, 2)
+    let args = Args { a: w.rows.to_u32(), b: w.cols.to_u32(), c: batch.to_u32(), d: w.kind }
+    dispatch(e, kernel, args, (w.rows+3)/4, (batch+3)/4, 128)
+}
+
+priv fn q4_heads(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, x: GpuObject, scale: GpuObject,
+    heads: u64, offset: u64, pos: u64, n: u64, width: u64 = 256) needs { Metal } {
+    let turn = rotary_width(c)
+    Metal.bind(e, x, offset*4, 0)
+    Metal.bind(e, scale, 0, 1)
+    Metal.bind(e, g.rotary, pos*turn*4, 2)
+    dispatch(e, q.kernel.heads, Args { a: heads.to_u32(), b: width.to_u32(), c: c.eps.to_bits(), d: turn.to_u32() }, heads, n, 32)
+}
+
+priv fn q4_ffn(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, gate: GpuMatrix, up: GpuMatrix, down: GpuMatrix, n: u64) needs { Metal } {
+    q4_project(e, q, gate, g.normalized, g.gate, n)
+    q4_project(e, q, up, g.normalized, g.up, n)
+    gpu_activate(e, g, n*c.hidden)
+    q4_project(e, q, down, g.gate, g.state, n)
+}
+
+// Turn the two small projections into rates and normalize queries and keys.
+priv fn q4_rates(e: GpuObject, q: GpuQwen4, w: GpuDelta, b: GpuHybrid, n: u64) needs { Metal } {
+    let h = b.shape
+    Metal.bind(e, b.qkv, 0, 0)
+    Metal.bind(e, b.decay, 0, 1)
+    Metal.bind(e, b.beta, 0, 2)
+    Metal.bind(e, w.rate, 0, 3)
+    Metal.bind(e, w.bias, 0, 4)
+    let args = Args { a: h.key_heads.to_u32(), b: h.value_heads.to_u32(), c: delta_channels(h).to_u32() }
+    dispatch(e, q.kernel.rates, args, h.value_heads, n, 32)
+}
+
+// Normalize what the memory returned and apply the output gate z.
+priv fn q4_output_gate(e: GpuObject, q: GpuQwen4, c: Config, w: GpuDelta, b: GpuHybrid, n: u64, z: GpuObject, start: u64 = 0) needs { Metal } {
+    let h = b.shape
+    Metal.bind(e, b.out, 0, 0)
+    Metal.bind(e, z, start*4, 1)
+    Metal.bind(e, w.norm, 0, 2)
+    dispatch(e, q.kernel.output_gate, Args { a: h.dv.to_u32(), b: c.eps.to_bits() }, n*h.value_heads, 1, 32)
+}
+
+priv fn q4_queries(e: GpuObject, g: GpuSession, q: GpuQwen4, b: GpuHybrid, n: u64) needs { Metal } {
+    Metal.bind(e, b.qkv, 0, 0)
+    Metal.bind(e, g.q, 0, 1)
+    dispatch(e, q.kernel.queries, Args {}, 32*n, 1, 128)
+}
+
+// Mix the four streams of n tokens, from start on, into the input of a block.
+// The bottleneck's extra outputs, which set the gains of the block's update,
+// stay in low. The results go to row at of both buffers.
+priv fn q4_mix(e: GpuObject, q: GpuQwen4, streams: GpuObject, w: Streams, eps: f32, n: u64, start: u64,
+    out: GpuObject, low: GpuObject, at: u64 = 0, exact: bool = false) needs { Metal } {
+    Metal.bind(e, streams, start*8192*4, 0)
+    Metal.bind(e, w.norm, 0, 1)
+    Metal.bind(e, q.normalized, 0, 2)
+    dispatch(e, q.kernel.norm, Args { a: eps.to_bits() }, n*4, 1, 32)
+    if n == 1 && w.down.kind == 8 {
+        Metal.bind(e, w.down.data, w.down.offset, 0)
+        Metal.bind(e, q.normalized, 0, 1)
+        Metal.bind(e, low, at*w.down.rows*4, 2)
+        Metal.bind(e, q.compact, 0, 3)
+        dispatch(e, q.kernel.bottleneck, Args {}, w.down.rows, 1, 128)
+    } else {
+        q4_rows(e, q, w.down, q.normalized, low, n, at*w.down.rows, exact)
+        Metal.bind(e, low, at*w.down.rows*4, 0)
+        Metal.bind(e, q.compact, 0, 1)
+        dispatch(e, q.kernel.reduce, Args { a: w.down.rows.to_u32() }, n*2, 1, 128)
+    }
+    q4_rows(e, q, w.up, q.compact, q.wide, n, 0, exact)
+    Metal.bind(e, q.normalized, 0, 0)
+    Metal.bind(e, q.wide, 0, 1)
+    Metal.bind(e, out, at*2048*4, 2)
+    dispatch(e, q.kernel.mix, Args {}, n*16, 1, 128)
+}
+
+priv fn q4_inject(e: GpuObject, q: GpuQwen4, streams: GpuObject, block: GpuObject, low: GpuObject, n: u64, start: u64, at: u64 = 0) needs { Metal } {
+    Metal.bind(e, streams, start*8192*4, 0)
+    Metal.bind(e, block, 0, 1)
+    Metal.bind(e, low, at*260*4, 2)
+    dispatch(e, q.kernel.inject, Args {}, n*64, 1, 128)
+}
+
+priv fn q4_ple(e: GpuObject, g: GpuSession, q: GpuQwen4, input: GpuObject, eps: f32,
+    pos: u64, n: u64, offset: u64, saves: Vec<Save> = [], exact: bool = false) needs { Metal } {
+    let p = q.ple
+    q4_rows(e, q, p.key, input, q.wide, n, 0, exact)
+    q4_rows(e, q, p.value, input, g.state, n, 0, exact)
+    Metal.bind(e, q.wide, 0, 0)
+    Metal.bind(e, q.streams, offset*8192*4, 1)
+    Metal.bind(e, g.state, 0, 2)
+    Metal.bind(e, p.key_scale, 0, 3)
+    Metal.bind(e, p.query_scale, 0, 4)
+    Metal.bind(e, p.conv_scale, 0, 6)
+    Metal.bind(e, q.normalized, 0, 7)
+    dispatch(e, q.kernel.ple_gate, Args { a: eps.to_bits() }, n*4, 1, 32)
+    for part in parts_of(saves, pos, n) {
+        Metal.bind(e, q.streams, (offset+part.first)*8192*4, 0)
+        Metal.bind(e, q.wide, part.first*8192*4, 1)
+        Metal.bind(e, q.normalized, part.first*8192*4, 2)
+        Metal.bind(e, p.filter, 0, 3)
+        Metal.bind(e, p.ring, 0, 4)
+        dispatch(e, q.kernel.ple_conv, Args { a: (pos+part.first).to_u32(), b: part.count.to_u32() }, 64, 1, 128)
+        if part.place is .Some(k) {
+            gpu_copy(e, g.kernel.copy, p.ring, p.saved[k], 0, 10*8192)
+        }
+    }
+}
+
+priv const WRONG_EXPERT: str = "the GPU did not see the weights that were read for it"
+
+// Wait for the last command and answer the GPU's questions until then.
+priv fn q4_finish(mut line: GpuLine, q: GpuQwen4, mut ring: ExpertRing, file: i32, mut timing: GpuTiming) needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    expert_finish(q.experts, mut ring, line, file, 0, mut timing)?
+    line_wait(mut line, mut timing)?
+    let late: Vec<u32> = [0]
+    let _ = Metal.peek(mut late, Metal.contents(q.experts.mail).byte_add(4*MAIL_LATE), 4)
+    if late[0] == MAIL_WRONG {
+        // Read them all again.
+        let ids = ring_oldest(ring, ring.places)
+        expert_leave(q.experts, mut ring, ids)?
+        fail Problem { message: WRONG_EXPERT }
+    }
+    if late[0] != 0 { fail Problem { message: "the GPU waited too long for an expert" } }
+}
+
+// A single token has a path of its own, if the file has the usual formats.
+// Return the row of the scores after the last token.
+priv fn q4_forward(g: GpuSession, q: GpuQwen4, c: Config, files: Qwen4Files, mut history: Vec<u64>, pos: u64, count: u64,
+    saves: Vec<Save>, mut ahead: Ahead, mut ring: ExpertRing, mut timing: GpuTiming) -> u64 needs { Metal, Reader, std.Unsafe } fails { Problem } {
+    let started = std.perf.now_ns()
+    let step: Option<GpuStep> = if count == 1 && saves.is_empty() { q.step } else { .None }
+    if step.is_some() && draft_judge(mut ahead, history[pos]) {
+        // The last pass has run this token already.
+        ahead.behind = 1
+        ahead.row = 1
+        timing.hits += 1
+        return 1
+    }
+    ahead.guess = .None
+    // A request that failed may have left word of a wait that took too long.
+    gpu_write_words(q.experts.mail, 4*MAIL_LATE, [0])?
+    expert_wake(q.experts, mut ring)?
+    if step is .Some(s) {
+        let guess = q.draft.is_some() && pos+2 <= g.capacity && draft_wanted(mut ahead)
+        let pass = Pass { pos, n: if guess { 2 } else { 1 }, behind: ahead.behind, row: ahead.row, guess }
+        q4_step(g, q, s, c, files, mut history, pass, mut ring, mut timing)?
+        ahead.behind = 0
+        ahead.row = 0
+        if guess {
+            ahead.guess = .Some(history[pos+1])
+            timing.guesses += 1
+        }
+    } else {
+        draft_settle(g, q, c, files, history, pos, mut ahead, mut timing)?
+        q4_prompt(g, q, c, files, history, pos, count, saves, mut ahead, mut ring, mut timing)?
+    }
+    timing.wall_ns += std.perf.now_ns()-started
+    0
+}

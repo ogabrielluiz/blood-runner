@@ -1,0 +1,164 @@
+namespace brunner
+
+// Copies of the recurrent state besides the live one. Each takes 64 MiB for
+// Qwen4-35B.
+priv const COPIES: u64 = 3
+// Prompts run 64 tokens at a time at best, so a copy must save at least that.
+priv const WORTH: u64 = 64
+// A long message often changes only at its end.
+priv const TAIL: u64 = 256
+
+/// The tokens of a request and the places where the next request may part
+/// from it, in ascending order.
+priv struct Prompt {
+    priv ids: Vec<u64>
+    priv marks: Vec<u64> = []
+    // Where the reply starts, with the tokens that introduce it.
+    priv reply: u64 = 0
+}
+
+// Leave a copy of the state after this many tokens of the sequence.
+@derive(Copy)
+priv struct Save {
+    priv at: u64
+    priv place: u64
+}
+
+// The system message, the last user message and the reply start here.
+priv fn prompt_marks(system: u64, user: u64, reply: u64) -> Vec<u64> {
+    let marks: Vec<u64> = [system, user]
+    if reply-user > 2*TAIL { marks.push(reply-TAIL) }
+    marks.push(reply)
+    move marks
+}
+
+priv fn shared_prefix(a: [u64], b: [u64]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+/// Where a request can go on. A model without recurrent layers can go back to
+/// any position. Otherwise only the live state and the copies are left. Some
+/// tokens must still run, because only that gives logits. A single one would
+/// take the kernels for generated text, whose results are rounded differently.
+/// So at least two run, and a state after one token is of no use.
+priv fn resume_point(copies: Vec<u64>, rewinds: bool, pos: u64, shared: u64, length: u64) -> u64 {
+    let most = std.num.min(shared, length-std.num.min(length, 2))
+    let best: u64 = 0
+    if rewinds || pos <= most { best = std.num.min(pos, most) } else {
+        for at in copies { if at <= most && at > best { best = at } }
+    }
+    if best > 1 { best } else { 0 }
+}
+
+/// Choose the marks to keep and a place for each new one. Other copies stay
+/// until their place is needed, the shortest prefix first.
+priv fn plan_copies(copies: Vec<u64>, marks: Vec<u64>, from: u64) -> Vec<Save> {
+    let open: Vec<u64> = []
+    for mark in marks { if mark > from || copies.contains(mark) { open.push(mark) } }
+    let wanted: Vec<u64> = []
+    for mark in open {
+        let below = if wanted.is_empty() { 0 } else { wanted[wanted.len()-1] }
+        if mark >= below+WORTH { wanted.push(mark) }
+    }
+    // A short first message leaves its last mark, for want of a better one.
+    if wanted.is_empty() && !open.is_empty() && open[open.len()-1] > 0 { wanted.push(open[open.len()-1]) }
+    while wanted.len() > copies.len() {
+        let least: u64 = 0
+        for i in 1..wanted.len() {
+            if wanted[i]-wanted[i-1] < wanted[least]-if least == 0 { 0 } else { wanted[least-1] } { least = i }
+        }
+        let rest: Vec<u64> = []
+        for i in 0..wanted.len() { if i != least { rest.push(wanted[i]) } }
+        wanted = move rest
+    }
+    let held = copies.clone()
+    let saves: Vec<Save> = []
+    for mark in wanted {
+        if held.contains(mark) { continue }
+        let place: Option<u64> = .None
+        for i in 0..held.len() {
+            if wanted.contains(held[i]) { continue }
+            let better = if place is .Some(p) { held[i] < held[p] } else { true }
+            if better { place = .Some(i) }
+        }
+        if place is .Some(p) {
+            held[p] = mark
+            saves.push(Save { at: mark, place: p })
+        }
+    }
+    move saves
+}
+
+/// Forget the conversation. Also the way out after a failure that may have
+/// left the state half written.
+priv fn forget(mut s: Session) {
+    s.pos = 0
+    for i in 0..s.copies.len() { s.copies[i] = 0 }
+    s.ahead = Ahead {}
+    ring_forget(mut s.experts)
+}
+
+/// Keep what the session already knows of these tokens and return its length.
+priv fn resume(mut s: Session, ids: [u64]) -> u64 needs { Metal } fails { Problem } {
+    let shared = shared_prefix(s.history.view_of()[0..s.pos], ids)
+    let from = resume_point(s.copies, s.rewinds, s.pos, shared, ids.len())
+    errdefer forget(mut s)
+    if from > 0 && from < s.pos {
+        for i in 0..s.copies.len() {
+            if s.copies[i] == from { restore(mut s, i)?; break }
+        }
+    }
+    for i in 0..s.copies.len() { if s.copies[i] > shared { s.copies[i] = 0 } }
+    // A guess was about the old conversation.
+    if from == s.pos { s.ahead.guess = .None } else { s.ahead = Ahead {} }
+    s.pos = from
+    from
+}
+
+priv fn restore(mut s: Session, place: u64) needs { Metal } fails { Problem } {
+    if s.gpu is .Some(g) {
+        gpu_restore(g, s.lead.side, place)?
+        return
+    }
+    s.recurrent = s.saved[place].clone()
+}
+
+/// Read a prompt from where the session can go on. Return how many of its
+/// tokens were already known.
+priv fn read_prompt(engine: Engine, mut s: Session, p: Prompt) -> u64 needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+    let from = resume(mut s, p.ids)?
+    let saves = plan_copies(s.copies, p.marks, from)
+    forward(engine, mut s, p.ids.view_of()[from..p.ids.len()], saves)?
+    from
+}
+
+// The parts of a step of n tokens from pos on. Each ends where a copy is
+// wanted, or with the step.
+@derive(Copy)
+priv struct Part {
+    priv first: u64
+    priv count: u64
+    priv place: Option<u64> = .None
+}
+
+priv fn parts_of(saves: Vec<Save>, pos: u64, n: u64) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let first: u64 = 0
+    for save in saves {
+        if save.at <= pos+first || save.at > pos+n { continue }
+        let count = save.at-pos-first
+        parts.push(Part { first, count, place: .Some(save.place) })
+        first += count
+    }
+    if first < n { parts.push(Part { first, count: n-first }) }
+    move parts
+}
+
+// The next stretch of a prompt. A single token would take other kernels, whose
+// results are rounded differently, so never leave one alone.
+priv fn stretch(left: u64, most: u64) -> u64 {
+    if left == most+1 && most > 2 { most-1 } else { std.num.min(left, most) }
+}

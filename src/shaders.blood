@@ -1,0 +1,103 @@
+namespace brunner
+
+// Embedded so the executable can run outside the checkout. The macOS
+// Metal runtime compiles this source once per GPU session.
+priv const SHADERS: str = """
+// 'kind' uses GGML's numeric type IDs. A GGUF matrix stays packed on
+// the GPU. Only the lane using an element reconstructs its float value.
+inline float read_weight(device const uchar *w, uint i, uint kind) {
+    if (kind == 0) return reinterpret_cast<device const float *>(w)[i];
+    if (kind == 1) return float(reinterpret_cast<device const half *>(w)[i]);
+    if (kind == 30) return as_type<float>(uint(reinterpret_cast<device const ushort *>(w)[i]) << 16);
+    if (kind == 2 || kind == 8) {
+        device const uchar *p = w + (i / 32) * (kind == 2 ? 18 : 34);
+        uint j = i % 32;
+        if (kind == 8) return fp16_at(p) * float(as_type<char>(p[2+j]));
+        uint bits = (p[2+j%16] >> (4*(j/16))) & 15;
+        return fp16_at(p) * (float(bits) - 8.0f);
+    }
+    uint j = i & 255;
+    if (kind == 14) {
+        device const uchar *p = w + (i/256)*210;
+        uint plane = (j%128)/32;
+        uint lo = p[(j/128)*64 + (plane%2)*32 + j%32] >> (4*(plane/2));
+        uint hi = p[128 + (j/128)*32 + j%32] >> (2*plane);
+        float scale = fp16_at(p+208) * float(as_type<char>(p[192+j/16]));
+        return scale * (float((lo & 15) | ((hi & 3) << 4)) - 32.0f);
+    }
+    uint extra = kind == 13 ? 32 : 0;
+    device const uchar *p = w + (i/256)*(144+extra);
+    device const uchar *s = p + 4;
+    uint g = j/32;
+    uint scale = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
+    uint minimum = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
+    uint q = (p[16 + extra + (g/2)*32 + j%32] >> (4*(g%2))) & 15;
+    if (kind == 13) q |= ((p[16+j%32] >> g) & 1) << 4;
+    return fp16_at(p) * float(scale) * float(q) - fp16_at(p+2) * float(minimum);
+}
+
+// The GPU's own pick is none of the p[2] tokens if no score was a number. Any
+// row will do then, because the CPU gives up before it uses the result.
+kernel void embed_tokens(device const uchar *w [[buffer(0)]], device float *out [[buffer(1)]],
+                         constant uint *ids [[buffer(2)]], constant uint *p [[buffer(5)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    uint width = p[0];
+    if (gid.x < width) out[gid.y*width+gid.x] = read_weight(w, min(ids[gid.y], p[2]-1)*width+gid.x, p[1]);
+}
+
+kernel void rms(device const float *x [[buffer(0)]], device const float *scale [[buffer(1)]],
+                device float *out [[buffer(2)]], constant uint *p [[buffer(5)]],
+                uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint d = p[0], base = t*d;
+    float sq = 0.0f;
+    for (uint j = lane; j < d; j += 32) sq += x[base+j] * x[base+j];
+    float factor = rsqrt(simd_sum(sq)/float(d) + as_type<float>(p[1]));
+    for (uint j = lane; j < d; j += 32) out[base+j] = x[base+j] * factor * scale[j];
+}
+
+kernel void activate(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
+                     constant uint *p [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    if (i < p[0]) gate[i] = (gate[i]/(1.0f + exp(-gate[i])))*up[i];
+}
+
+kernel void copy_floats(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                       constant uint *p [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    if (i < p[0]) dst[i] = src[i];
+}
+"""
+
+// Both of these find numbers that are none, so they need exact math.
+priv const PICK_SHADERS: str = """
+// The highest logit of each token, then the lowest entry among equals. There
+// are p[0] entries, and p[1] groups share them.
+struct Best { float value; uint entry; uint invalid; };
+inline Best best_of(Best b) {
+    float top = simd_max(b.value);
+    return Best { top, simd_min(b.value == top ? b.entry : ~0u), simd_or(b.invalid) };
+}
+kernel void best_groups(device const float *logits [[buffer(0)]], device Best *out [[buffer(1)]], constant uint *p [[buffer(5)]],
+                      uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    uint first = group.x*4096;
+    logits += group.y*p[0];
+    Best b = { -INFINITY, ~0u, 0 };
+    for (uint i = first+lane; i < min(first+4096, p[0]); i += 32) {
+        float v = logits[i];
+        b.invalid |= uint(!isfinite(v));
+        if (v > b.value) { b.value = v; b.entry = i; }
+    }
+    b = best_of(b);
+    if (lane == 0) out[group.y*(p[1]+1)+1+group.x] = b;
+}
+kernel void best_token(device Best *best [[buffer(0)]], constant uint *p [[buffer(5)]],
+                       uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    best += t*(p[1]+1);
+    Best b = { -INFINITY, ~0u, 0 };
+    for (uint i = lane; i < p[1]; i += 32) {
+        Best v = best[1+i];
+        b.invalid |= v.invalid;
+        if (v.value > b.value) { b.value = v.value; b.entry = v.entry; }
+    }
+    b = best_of(b);
+    if (lane == 0) best[0] = b;
+}
+"""

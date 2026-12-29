@@ -1,0 +1,136 @@
+namespace brunner
+
+// Every library starts with this, then with what the kernels share. Helpers
+// round as the mode at their own place in the source says, so a library that
+// needs exact math asks for it before all of them.
+priv const SHADER_HEADER: str = """
+#include <metal_stdlib>
+using namespace metal;
+"""
+
+// Keep the order of all sums and round after every operation. By default the
+// compiler may do either differently in two kernels that say the same.
+priv const EXACT_MATH: str = """
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+"""
+priv const FAST_MATH: str = """
+#pragma METAL fp math_mode(fast)
+#pragma METAL fp contract(fast)
+"""
+
+priv const COMMON_SHADERS: str = """
+typedef device const uchar *Packed;
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+inline float fp16_at(Packed p) { return float(*reinterpret_cast<device const half *>(p)); }
+inline uint2 packed_words(Packed p) {
+    return as_type<uint2>(ushort4(*reinterpret_cast<device const packed_ushort4 *>(p)));
+}
+inline float4 signed_bytes(uint q) { return float4(as_type<char4>(q)); }
+inline float4 plain_bytes(uint q) { return float4(as_type<uchar4>(q)); }
+// F32, F16 and BF16.
+inline float4 plain_floats(float4 v) { return v; }
+inline float4 plain_floats(half4 v) { return float4(v); }
+inline float4 plain_floats(ushort4 v) { return as_type<float4>(uint4(v) << 16); }
+inline float q4_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
+
+// An expert that a token chose, and its weight in the sum. The CPU lists where
+// the weights in each place of its memory are. A pick has those of its own
+// expert.
+struct Route { uint expert; float weight; };
+struct Place { Packed gate, up, down; };
+struct Pick { Packed gate, up, down; float weight; uint token; };
+
+// How many groups multiply the picks of a prompt: first those whose experts
+// are in memory, later the others. Each lane has a byte of missing experts.
+struct Groups { uint gate_up[3], down[3]; };
+struct Shifts { Groups now, later; uchar missing[32]; };
+
+// One SIMD group selects exactly eight distinct experts. Normalizing the
+// selected logits is equivalent to renormalizing their softmax weights. Each
+// lane returns a bit for each of eight experts, 8*lane and those after it.
+template <typename Routes> inline uint q4_top8(device const float *scores, Routes out, uint lane) {
+    float local[8];
+    for (uint k = 0; k < 8; ++k) local[k] = scores[32*k+lane];
+    float pivot = 0, total = 0, prob[8];
+    uint picks[8], chosen = 0;
+    for (uint k = 0; k < 8; ++k) {
+        float v = local[0];
+        uint idx = lane;
+        for (uint j = 1; j < 8; ++j) {
+            if (local[j] > v) { v = local[j]; idx = j*32+lane; }
+        }
+        float best = simd_max(v);
+        uint pick = min(255u, simd_min(v == best ? idx : 256u));
+        if (lane == pick%32) local[pick/32] = -INFINITY;
+        if (lane == pick/8) chosen |= 1u << pick%8;
+        picks[k] = pick;
+        if (k == 0) pivot = best;
+        prob[k] = exp(best-pivot);
+        total += prob[k];
+    }
+    if (lane < 8) out[lane] = Route { picks[lane], prob[lane]/total };
+    return chosen;
+}
+
+// Kernels for generated tokens run one token or two. T tokens share each read
+// of the weights, which takes longer than the arithmetic.
+#define STEP uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+#define EACH(t) UNROLL for (uint t = 0; t < T; ++t)
+#define SIZE(name, T) typedef decltype(name<T>) name##_##T##_t; template [[host_name(#name "_" #T)]] kernel name##_##T##_t name<T>;
+#define SIZES(name) SIZE(name, 1) SIZE(name, 2)
+
+// Two scales, then two minimums, from the twelve packed 6-bit fields.
+inline float4 k_scales(Packed p, uint k) {
+    uint3 s = uint3(*reinterpret_cast<device const packed_uint3 *>(p+4));
+    uint a = k < 2 ? s.x & 0x3F3F3F3F : (s.z & 0x0F0F0F0F) | ((s.x >> 2) & 0x30303030);
+    uint b = k < 2 ? s.y & 0x3F3F3F3F : ((s.z >> 4) & 0x0F0F0F0F) | ((s.y >> 2) & 0x30303030);
+    half2 d = *reinterpret_cast<device const half2 *>(p);
+    uint shift = 16*(k%2);
+    return float4(float(d.x)*float2(as_type<uchar4>(a >> shift).xy), float(d.y)*float2(as_type<uchar4>(b >> shift).xy));
+}
+
+// Two groups of 32 weights share their bytes. Q5_K keeps the fifth bits in
+// front of them.
+struct Halves { uint4 low, high; };
+template <bool FIVE> inline Halves k_halves(Packed p, uint k, uint i) {
+    uint4 q = reinterpret_cast<device const uint4 *>(p+(FIVE ? 48 : 16)+k*32)[i];
+    Halves h = { q & 0x0F0F0F0F, (q >> 4) & 0x0F0F0F0F };
+    if (FIVE) {
+        uint4 top = reinterpret_cast<device const uint4 *>(p+16)[i] >> (2*k);
+        h.low |= (top & 0x01010101) << 4;
+        h.high |= (top & 0x02020202) << 3;
+    }
+    return h;
+}
+
+// Q6_K interleaves four planes of 32 values. A quarter holds the same sixteen
+// positions of every plane, each with its own signed scale. This reads eight
+// values of each plane. They still have an offset of 32.
+struct Planes { uint2 q[4]; };
+inline Planes q6k_planes(Packed p, uint k, uint i) {
+    Packed low = p+k/2*64+k%2*16+i*8, high = p+128+k/2*32+k%2*16+i*8;
+    uint2 a = packed_words(low), b = packed_words(low+32), h = packed_words(high);
+    return { { (a & 0x0F0F0F0F) | ((h & 0x03030303) << 4), (b & 0x0F0F0F0F) | ((h & 0x0C0C0C0C) << 2),
+               ((a >> 4) & 0x0F0F0F0F) | (h & 0x30303030), ((b >> 4) & 0x0F0F0F0F) | ((h >> 2) & 0x30303030) } };
+}
+inline float4 q6k_scales(Packed p, uint k) {
+    device const char *s = reinterpret_cast<device const char *>(p+192+k/2*8+k%2);
+    return fp16_at(p+208)*float4(s[0], s[2], s[4], s[6]);
+}
+
+// Multiply a Q8_0 block of 32 weights by the inputs of T tokens, which lie
+// stride vectors apart.
+template <uint T> inline void q8_add(Packed p, device const float4 *x, uint stride, thread float (&sum)[T]) {
+    float part[T];
+    EACH(t) part[t] = 0;
+    UNROLL for (uint i = 0; i < 4; ++i) {
+        uint2 q = packed_words(p+2+8*i);
+        float4 a = signed_bytes(q.x), b = signed_bytes(q.y);
+        EACH(t) part[t] += dot(a, x[t*stride+2*i]) + dot(b, x[t*stride+2*i+1]);
+    }
+    float d = fp16_at(p);
+    EACH(t) sum[t] += part[t]*d;
+}
+"""

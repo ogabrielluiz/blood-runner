@@ -1,0 +1,157 @@
+namespace brunner
+
+priv struct ApiPrompt {
+    priv model: str
+    priv options: Options
+    priv prompt: Prompt
+    priv fresh: bool
+    priv stream: bool
+    priv include_usage: bool
+}
+
+/// HTTP requests always bring all their history. The session finds out which
+/// part of it the model has already read.
+priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiPrompt needs { TextSystem } fails { Problem, std.json.Bad } {
+    let cursor = std.json.Cursor.new(body)
+    let .Some(j) = cursor.next_doc()? else { fail Problem { message: "expected a JSON object" } }
+    if !cursor.at_end() { fail Problem { message: "unexpected text after request" } }
+    let model = j.str_or("model", base.names[0])?
+    if !base.names.contains(model) { fail Problem { message: "use model '${base.names[0]}'" } }
+    let supported: Vec<str> = [
+        "model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_k",
+        "stream", "stream_options", "seed", "n", "user", "top_p", "frequency_penalty", "presence_penalty", "cache_prompt",
+        "response_format", "reasoning_effort",
+    ]
+    let fields = j
+    while true {
+        let .Some(entry) = fields.next_field()? else { break }
+        let name = entry.key_str()?
+        if !supported.contains(name) && !is_off(entry.value)? {
+            fail Problem { message: "unsupported request field '$name'" }
+        }
+    }
+    if j.u64_or("n", 1)? != 1 || j.f64_or("top_p", 1.0)? != 1.0 ||
+        j.f64_or("presence_penalty", 0.0)? != 0.0 || j.f64_or("frequency_penalty", 0.0)? != 0.0 ||
+        j.str_or("reasoning_effort", "none")? != "none" {
+        fail Problem { message: "only n=1, top_p=1, zero penalties and reasoning_effort 'none' are supported" }
+    }
+    let opts = base.clone()
+    let limit = j.opt_u64("max_tokens")?
+    let cap = j.opt_u64("max_completion_tokens")?
+    if limit.is_some() && cap.is_some() { fail Problem { message: "supply only one output limit" } }
+    opts.limit = limit ?? (cap ?? base.limit)
+    opts.seed = j.u64_or("seed", base.seed)?
+    opts.top_k = j.u64_or("top_k", base.top_k)?
+    let temp = j.f64_or("temperature", base.temperature.to_f64())?
+    if !std.f64.is_finite(temp) || temp < 0.0 || temp > 5.0 || opts.top_k == 0 || opts.top_k > 256 ||
+        opts.limit == 0 {
+        fail Problem { message: "expected temperature in [0, 5], top_k in [1, 256], output limit of at least 1" }
+    }
+    opts.temperature = temp.to_f32()
+    let stream = j.bool_or("stream", false)?
+    let usage = if j.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
+    if j.opt_field("response_format")? is .Some(format) { opts.schema = read_format(format)? }
+    let messages = j.field("messages")?
+    let ids: Vec<u64> = []
+    let system: u64 = 0
+    let user: u64 = 0
+    let first = true
+    let ends_with_user = false
+    while true {
+        let .Some(m) = messages.next_elem()? else { break }
+        let said = m.field("role")?.as_str()?
+        // A newer name for the same role.
+        let role = if said == "developer" { "system" } else { said }
+        let content = message_text(m.field("content")?)?
+        if (role != "user" && role != "assistant" && !(first && role == "system")) ||
+            m.opt_field("tool_calls")?.is_some() {
+            fail Problem { message: "expected text user/assistant messages and an optional initial system message" }
+        }
+        if first && role != "system" {
+            system_prefix(t, mut ids, opts, qwen3)?
+            system = ids.len()
+        }
+        if first && role == "system" && t.qwen4 { message(t, mut ids, "system", QWEN4_EFFORT)? }
+        if role == "user" { user = ids.len() }
+        message(t, mut ids, role, content)?
+        if role == "system" { system = ids.len() }
+        first = false
+        ends_with_user = role == "user"
+        if ids.len() >= opts.capacity { fail too_long(opts) }
+    }
+    if !ends_with_user { fail Problem { message: "last message must be from the user" } }
+    let reply = ids.len()
+    assistant_prefix(t, mut ids, qwen3)?
+    if ids.len() >= opts.capacity { fail too_long(opts) }
+    ApiPrompt {
+        model
+        options: move opts
+        prompt: Prompt { ids: move ids, marks: prompt_marks(system, user, reply), reply }
+        fresh: !j.bool_or("cache_prompt", true)?
+        stream
+        include_usage: usage
+    }
+}
+
+// Some clients send every setting that they know, also those they do not use.
+priv fn is_off(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let at = value
+    match at.kind()? {
+        .Null => true
+        .Bool => !at.as_bool()?
+        .Array => at.next_elem()?.is_none()
+        .Object => at.next_field()?.is_none()
+        _ => false
+    }
+}
+
+// A message is one text or a list of texts, which the models' own templates
+// put together without anything between them.
+priv fn message_text(content: std.json.Cursor) -> str fails { Problem, std.json.Bad } {
+    if !(content.kind()? is .Array) { return content.as_str()? }
+    let text = ""
+    let left = content
+    while left.next_elem()? is .Some(part) {
+        let kind = part.field("type")?.as_str()?
+        if kind != "text" { fail Problem { message: "a message has a part of the type '$kind', and only text is supported" } }
+        text.push(part.field("text")?.as_str()?)
+    }
+    text
+}
+
+// Clients look for these words, to try again with less.
+priv fn too_long(opts: Options) -> Problem {
+    Problem { message: "the messages do not fit the maximum context length of ${opts.capacity} tokens" }
+}
+
+// The schema for a reply, which follows it whether the request calls it strict
+// or not. As with llama.cpp, "json_object" can bring a schema too, and any
+// object will do if there is none.
+priv fn read_format(format: std.json.Cursor) -> Option<Schema> fails { Problem, std.json.Bad } {
+    let kind = format.field("type")?.as_str()?
+    let holder: Option<std.json.Cursor> = match kind {
+        "text" => { return .None }
+        "json_object" => .Some(format)
+        "json_schema" => format.opt_field("json_schema")?
+        _ => { fail Problem { message: "unknown response format '$kind'" } }
+    }
+    if holder is .Some(at) {
+        if at.opt_field("schema")? is .Some(schema) { return .Some(read_schema(schema)?) }
+    }
+    .Some(any_object()?)
+}
+
+/// Answer a request. Its settings and its seed count for this reply only.
+priv fn api_reply(engine: Engine, t: Tokenizer, request: ApiPrompt, mut s: Session, started: u64, emit: str -> () fails E) -> Completion
+    needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, E } {
+    if request.fresh { forget(mut s) }
+    let rng = std.rand.seeded(request.options.seed)
+    generate(engine, t, request.options, mut s, mut rng, request.prompt, started, 0.0, emit)?
+}
+
+priv fn api_usage(reply: Completion) -> str {
+    let cached = reply.cached_tokens
+    let input = cached+reply.input_ids.len()
+    let output = sampled_count(reply)
+    "{\"prompt_tokens\":$input,\"completion_tokens\":$output,\"total_tokens\":${input+output},\"prompt_tokens_details\":{\"cached_tokens\":$cached}}"
+}

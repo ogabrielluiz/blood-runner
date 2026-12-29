@@ -58,9 +58,12 @@ priv fn read_tools(t: Tokenizer, form: Form, request: std.json.Cursor) -> Tools 
             b.lenient = !function.bool_or("strict", false)?
             // A reference leads to a place in the schema of its own tool.
             b.known.clear()
-            let shape = read_arguments(function, mut b) catch {
-                Problem { message } => { fail Problem { message: "the tool '$name': $message" } }
-                _ => ?
+            // Without calls, there is nothing to promise.
+            let shape = if choice is .Never { ANY_OBJECT } else {
+                read_arguments(function, mut b) catch {
+                    Problem { message } => { fail Problem { message: "the tool '$name': $message" } }
+                    _ => ?
+                }
             }
             calls.push(("${words.open}$name${words.named}", shape))
         }

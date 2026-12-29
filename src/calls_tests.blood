@@ -249,6 +249,8 @@ test "only a strict tool insists on rules that the guide cannot promise" {
         for tools in ["[$strict]", "[$strict,$loose]", "[$loose,$strict]"] {
             std.test.assert_eq_str(tools, tools_error(.Qwen4, tools), "the tool 'f': ${case.2}")
         }
+        // Without calls, there is nothing to promise.
+        std.test.assert_eq_str("no calls", tools_error(.Qwen4, "[$strict]", ",\"tool_choice\":\"none\""), "")
     }
     // What a loose tool can have still holds.
     check_values(r#"{"type":"string","pattern":"(","maxLength":2}"#, ["ab", "ab¦c"])?

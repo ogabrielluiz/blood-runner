@@ -134,7 +134,7 @@ priv fn cut(t: Tokenizer, mut w: Writer) needs { TextSystem } fails { Problem } 
 
 priv fn put(t: Tokenizer, mut w: Writer, id: u64) needs { TextSystem } fails { Problem } {
     cut(t, mut w)?
-    w.ids.push(id)
+    if !w.more { w.ids.push(id) }
 }
 
 /// Write words of a template. The names of control tokens count only here, so

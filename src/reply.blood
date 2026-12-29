@@ -51,6 +51,8 @@ priv fn new_reply(opts: Options, started: u64, thinking: Thinking = Thinking {})
 
 /// Go on from the text that the reply begins with. The caller has it already.
 priv fn begin_reply(t: Tokenizer, opts: Options, mut r: Reply, text: str) fails { Problem } {
+    // A model that still thinks has not begun, and its first token can be a call.
+    if r.stage is .Thinking { return }
     let .Some(s) = opts.schema else { return }
     guide_take(s, mut r.guide, text, true)?
     if opts.calls is .Some(rules) {

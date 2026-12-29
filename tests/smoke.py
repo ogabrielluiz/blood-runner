@@ -247,7 +247,7 @@ def check_api(port, chat):
         dict(payload, max_tokens=0),
         dict(payload, max_completion_tokens=4),
         dict(payload, chat_template_kwargs={"enable_thinking": "yes"}),
-        dict(payload, reasoning_effort="a lot"),
+        dict(payload, reasoning_effort=2),
         dict(payload, response_format={"type": "grammar"}),
         dict(payload, response_format=json_format({"type": "text"})),
         dict(payload, response_format=json_format({"minimum": "3"})),

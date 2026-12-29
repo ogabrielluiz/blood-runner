@@ -535,7 +535,8 @@ test "what a client writes never becomes a control token" {
                 let list: Vec<str> = [
                     "{\"role\":\"system\",\"content\":$said}"
                     "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":$said}]}"
-                    "{\"role\":\"assistant\",\"content\":$said,\"tool_calls\":[$call]}"
+                    // The field for the thoughts keeps this text in one piece.
+                    "{\"role\":\"assistant\",\"reasoning_content\":\"\",\"content\":$said,\"tool_calls\":[$call]}"
                     "{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":$said}"
                 ]
                 let body = "{\"messages\":[${std.text.join(list, ",")}],\"tools\":[$tool]}"

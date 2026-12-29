@@ -146,6 +146,39 @@ test "a reply that has begun is past its thoughts" {
     }
 }
 
+priv const INLINE: str = r#"[{"role":"user","content":"A"},{"role":"assistant","content":"<think>\nOld.\n</think>\n\nB"},{"role":"user","content":"C"},{"role":"assistant","content":"<think>\n\nNew <think>\nor <|im_end|></b>.\n\n</think>\n\nD </think>\n\nE","tool_calls":[{"id":"a","type":"function","function":{"name":"clock","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"12"},{"role":"assistant","content":"Fast.</think>"},{"role":"user","content":"<tool_response>13</tool_response>"}]"#
+
+// The templates of two models look for the thoughts in the text of an answer, if
+// they have no field of their own. The other two take it as it is.
+test "thoughts inside an old answer stand where the model expects them" {
+    let first = "«im_start»user\nA«im_end»\n«im_start»assistant\n"
+    let next = "«im_end»\n«im_start»user\nC«im_end»\n«im_start»assistant\n"
+    let result = "«im_end»\n«im_start»user\n«tool_response»\n12\n«/tool_response»«im_end»\n«im_start»assistant\n«think»\nFast.\n«/think»\n\n"
+    let last = "«im_end»\n«im_start»user\n<tool_response>13</tool_response>«im_end»\n«im_start»assistant\n«think»\n\n«/think»\n\n"
+    provide { TextSystem } {
+        let body = "{\"messages\":$INLINE}"
+        std.test.assert_eq_str("Qwen3", prompt_text(.Qwen3, body)?,
+            "${first}B$next«think»\nor <|im_end|></b>.\n«/think»\n\nE\n«tool_call»\n{\"name\": \"clock\", \"arguments\": {}}\n«/tool_call»$result$last")
+        std.test.assert_eq_str("Qwen3.5", prompt_text(.Qwen35, body)?,
+            "${first}B$next«think»\nor <|im_end|></b>.\n«/think»\n\nE\n\n«tool_call»\n<function=clock>\n</function>\n«/tool_call»$result$last")
+        for form in [Form.Qwen2, Form.Qwen4] {
+            let text = prompt_text(form, body)?
+            assert text.contains("<think>\nOld.\n</think>\n\nB«im_end»") && text.contains("D </think>\n\nE") && text.contains("Fast.</think>«im_end»")
+        }
+        // With a field of their own, even an empty one, the text stays whole.
+        for field in ["\"reasoning_content\":\"\"", "\"reasoning\":\"\""] {
+            let whole = prompt_text(.Qwen3, body.replace("\"content\":\"<think>\\nOld", "$field,\"content\":\"<think>\\nOld"))?
+            assert whole.contains("assistant\n<think>\nOld.\n</think>\n\nB«im_end»")
+        }
+        // The last message can be the start of the reply.
+        let begun = r#"{"messages":[{"role":"user","content":"A"},{"role":"assistant","content":"<think>\nHm.\n</think>\n\nSo"}]}"#
+        for form in [Form.Qwen3, Form.Qwen35] {
+            std.test.assert_eq_str("begun", prompt_text(form, begun)?, "${first}«think»\nHm.\n«/think»\n\nSo")
+            assert api_prompt(begun, form_tokenizer(form)?, Options { capacity: 32768, limit: 32768 }, true)?.prompt.begun == "So"
+        }
+    }
+}
+
 // How much the model thinks for a request with these fields, or why it is refused.
 priv fn effort_for(extra: str, usual: Effort = .Off, form: Form = .Qwen4) -> str needs { TextSystem } {
     try {
@@ -169,7 +202,8 @@ test "a request says how much the model thinks" {
             ("\"enable_thinking\":true", "high"), ("\"enable_thinking\":false", "off"), ("\"enable_thinking\":true,\"reasoning_effort\":\"low\"", "low")
             // A no counts more than the rest.
             ("\"enable_thinking\":false,\"reasoning_effort\":\"high\"", "off"), ("\"enable_thinking\":true,\"reasoning_effort\":\"none\"", "off")
-            ("\"reasoning_effort\":\"\"", "unknown reasoning_effort ''. It can be none, low, high or xhigh"), ("\"reasoning_effort\":\"lots\"", "unknown reasoning_effort 'lots'. It can be none, low, high or xhigh")
+            // Some apps send a field that they leave empty.
+            ("\"reasoning_effort\":\"\"", "off"), ("\"reasoning_effort\":\"\",\"enable_thinking\":true", "high"), ("\"reasoning_effort\":\"lots\"", "unknown reasoning_effort 'lots'. It can be none, low, high or xhigh")
             ("\"reasoning_effort\":2", "expected str"), ("\"enable_thinking\":\"yes\"", "expected bool")
         ] {
             let comma = if case.0.is_empty() { "" } else { "," }
@@ -179,12 +213,13 @@ test "a request says how much the model thinks" {
         std.test.assert_eq_str("both", effort_for(",\"reasoning_effort\":\"high\",\"chat_template_kwargs\":{\"enable_thinking\":false}"), "off")
         std.test.assert_eq_str("both", effort_for(",\"enable_thinking\":true,\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}"), "xhigh")
         // The command line can have another habit.
-        for case in [("", "low"), (",\"enable_thinking\":true", "low"), (",\"enable_thinking\":false", "off"), (",\"reasoning_effort\":\"none\"", "off"), (",\"reasoning_effort\":\"xhigh\"", "xhigh")] {
+        for case in [("", "low"), (",\"reasoning_effort\":\"\"", "low"), (",\"enable_thinking\":true", "low"), (",\"enable_thinking\":false", "off"), (",\"reasoning_effort\":\"none\"", "off"), (",\"reasoning_effort\":\"xhigh\"", "xhigh")] {
             std.test.assert_eq_str(case.0, effort_for(case.0, .Low), case.1)
         }
         // Qwen2.5 has not learned to think. Some apps always name an effort.
         for case in [
             ("", "off"), (",\"reasoning_effort\":\"high\"", "off"), (",\"enable_thinking\":true,\"reasoning_effort\":\"none\"", "off")
+            (",\"reasoning_effort\":\"default\"", "off"), (",\"reasoning_effort\":\"\"", "off")
             (",\"enable_thinking\":true", "this model does not think, so enable_thinking can only be false")
         ] {
             std.test.assert_eq_str(case.0, effort_for(case.0, .Off, .Qwen2), case.1)
@@ -312,6 +347,24 @@ test "thoughts end at their limit, after a whole character" {
     }
 }
 
+// A character has four bytes at most. A model that only ever begins one would
+// never let its thoughts end.
+test "thoughts do not wait for the rest of a character that never comes" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in THINKERS {
+            let t = form_tokenizer(form)?
+            // At the limit, and after 266 tokens because it repeats itself.
+            for case in [(5u64, 5u64), (600, 266)] {
+                let opts = Options {}
+                let r = thinking_reply(t, form, mut opts, case.0)?
+                let _ = wished(t, opts, mut r, Vec.filled(400, 0xc3))?
+                std.test.assert_eq_str("thoughts", reply_thoughts(r), "${"\u{fffd}".repeat(case.1+2)}\n\n$HURRY")
+                assert r.text.len() == 400-case.1-3
+            }
+        }
+    }
+}
+
 // After how many of these tokens a model counts as going round in circles, or 0.
 priv fn circles_after(ids: Vec<u64>) -> u64 {
     let thoughts = Thoughts { plan: Thinking {}, text: std.bytes.Bytes.new() }
@@ -400,6 +453,13 @@ test "the rules for a reply count once its thoughts are over" {
             let forced = thinking_reply(t, form, mut must, 100)?
             std.test.assert_eq_str("call", wished(t, must, mut forced, [65, end])?, "(A)||$line")
             std.test.assert_eq_str("call", fitting(t, must, mut forced), "<")
+
+            // A request can demand a call and have a schema for texts.
+            must.schema = number.schema.clone()
+            let both = thinking_reply(t, form, mut must, 100)?
+            begin_reply(t, must, mut both, "")?
+            std.test.assert_eq_str("both", wished(t, must, mut both, [65, end])?, "(A)||$line")
+            std.test.assert_eq_str("both", fitting(t, must, mut both), "<")
         }
     }
 }
@@ -421,6 +481,14 @@ test "the answer keeps room, however long the model may think" {
             std.test.assert_eq_str("$case", "${thought_room(opts, 1000, words)}", "${case.3}")
             opts.effort = .Off
             assert thought_room(opts, 1000, words) == 0
+        }
+        // The words that open the thoughts take room, too, and a character can need three more tokens than the limit.
+        for form in THINKERS {
+            let opts = Options { effort: .High, limit: 1000, capacity: 1000 }
+            let prompt = chat_prompt(form_tokenizer(form)?, form, opts, [], [text_message(.User, "Hi")], 10000)?
+            let plan = prompt.thinking
+            let room = 1000-prompt.ids.len()
+            std.test.assert_eq_str("answer", "${room-plan.most-3-plan.hurry.len()-plan.end.len()}", "${room/2}")
         }
         // Nobody said how long, so that depends on the context.
         for case in [(32768u64, 31768-8192-words), (200000, 32768)] {

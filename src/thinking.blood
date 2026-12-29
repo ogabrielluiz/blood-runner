@@ -39,8 +39,12 @@ priv fn read_thinking(mut opts: Options, places: Vec<std.json.Cursor>, able: boo
         if place.opt_field("enable_thinking")? is .Some(wanted) { if wanted.as_bool()? { yes = true } else { no = true } }
         if place.opt_field("reasoning_effort")? is .Some(wanted) {
             let word = wanted.as_str()?
-            let .Some(effort) = effort_of(word) else { fail Problem { message: "unknown reasoning_effort '$word'. It can be none, low, high or xhigh" } }
-            if effort == .Off { no = true } else { named = .Some(effort) }
+            match effort_of(word) {
+                .Some(.Off) => { no = true }
+                .Some(effort) => { named = .Some(effort) }
+                // Some apps leave the field empty. A model that does not think takes any word.
+                .None => { if able && !word.is_empty() { fail Problem { message: "unknown reasoning_effort '$word'. It can be none, low, high or xhigh" } } }
+            }
         }
         for name in THOUGHT_LIMITS {
             let .Some(most) = open_number(place, name)? else { continue }
@@ -64,12 +68,25 @@ priv fn advise(mut opts: Options, form: Form) {
     if form == .Qwen35 && !opts.given.contains("presence_penalty") { opts.presence_penalty = 1.5 }
 }
 
-// What the model thought before a message.
-priv fn read_thoughts(message: std.json.Cursor) -> str fails { std.json.Bad } {
+// What the model thought before a message, if that has a field of its own.
+priv fn read_thoughts(message: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
     for name in ["reasoning_content", "reasoning"] {
-        if message.opt_field(name)? is .Some(text) { if text.kind()? is .Str { return trimmed(text.as_str()?) } }
+        if message.opt_field(name)? is .Some(text) { if text.kind()? is .Str { return .Some(trimmed(text.as_str()?)) } }
     }
-    ""
+    .None
+}
+
+/// Take the thoughts out of the text of an answer. Some servers leave them there,
+/// and the templates of Qwen3 and Qwen3.5 look for them.
+priv fn split_thoughts(mut m: Message) {
+    let ends = std.text.split(message_words(m), "</think>")
+    if ends.len() == 1 { return }
+    let starts = std.text.split(ends[0], "<think>")
+    m.thoughts = trimmed(starts[starts.len()-1])
+    let answer = ends[ends.len()-1]
+    let from: u64 = 0
+    while answer[from..answer.len()].starts_with("\n") { from += 1 }
+    m.parts = [.Text { text: answer[from..answer.len()].clone() }]
 }
 
 /// Whether the thoughts before a message stand in the prompt. The models have
@@ -85,7 +102,7 @@ priv fn thoughts_shown(form: Form, opts: Options, m: Message, recent: bool) -> O
 }
 
 priv fn write_thoughts(t: Tokenizer, form: Form, mut w: Writer, thoughts: str) needs { TextSystem } fails { Problem } {
-    open_thoughts(t, form, mut w)?
+    write(t, mut w, opening(form))?
     w.text.push(thoughts)
     write(t, mut w, if form == .Qwen4 { "</think>" } else { "\n</think>\n\n" })?
 }
@@ -106,15 +123,21 @@ priv const OUT_OF_TIME: str = "\n\nConsidering the limited time by the user, I h
 priv fn closing(t: Tokenizer, form: Form) -> Thinking needs { TextSystem } fails { Problem } {
     let breaks = form != .Qwen4
     let hurry = encode(t, "$OUT_OF_TIME${if breaks { "\n" } else { "" }}", false)?
+    Thinking { hurry: move hurry, end: template_tokens(t, if breaks { "</think>\n\n" } else { "</think>" })? }
+}
+
+priv fn template_tokens(t: Tokenizer, text: str) -> Vec<u64> needs { TextSystem } fails { Problem } {
     let w = Writer { room: std.u64.MAX }
-    write(t, mut w, if breaks { "</think>\n\n" } else { "</think>" })?
+    write(t, mut w, text)?
     cut(t, mut w)?
-    Thinking { hurry: move hurry, end: move w.ids }
+    move w.ids
 }
 
 // Shorter thoughts are not worth it, and longer ones have lost their way.
 priv const LEAST_THOUGHTS: u64 = 128
 priv const MOST_THOUGHTS: u64 = 32768
+// How many tokens a character can still need when the thoughts have to end.
+priv const REST_OF_CHARACTER: u64 = 3
 
 // The most tokens for the thoughts after a prompt of this length, if it takes so
 // many to end them. The answer keeps half of the room, or 8,192 tokens of it.
@@ -129,7 +152,8 @@ priv fn thought_room(opts: Options, prompt: u64, ending: u64) -> u64 {
 
 priv fn thinking_after(t: Tokenizer, form: Form, opts: Options, prompt: u64) -> Thinking needs { TextSystem } fails { Problem } {
     let plan = closing(t, form)?
-    plan.most = thought_room(opts, prompt, plan.hurry.len()+plan.end.len())
+    let begun = prompt+template_tokens(t, opening(form))?.len()
+    plan.most = thought_room(opts, begun, REST_OF_CHARACTER+plan.hurry.len()+plan.end.len())
     move plan
 }
 
@@ -142,6 +166,8 @@ priv struct Thoughts {
     priv sent: u64 = 0
     // How long the model has only repeated itself.
     priv circles: u64 = 0
+    // How many tokens a character that has begun has held up the end.
+    priv late: u64 = 0
     priv over: bool = false
 }
 
@@ -177,10 +203,15 @@ priv fn take_thought(mut r: Reply, id: u64, piece: [u8]) {
         r.thoughts.ids.push(id)
         let enough = circling(mut r.thoughts) || r.thoughts.ids.len() >= r.thoughts.plan.most
         for b in piece { if !r.thoughts.text.is_empty() || !std.bytes.is_space(b) { r.thoughts.text.push_byte(b) } }
-        let size = r.thoughts.text.len()
-        if r.due.is_empty() && enough && std.bytes.utf8_safe_prefix_len(r.thoughts.text, size) == size {
-            r.due = r.thoughts.plan.hurry.clone()
-            r.due.append_copy(r.thoughts.plan.end)
+        if r.due.is_empty() && enough {
+            let size = r.thoughts.text.len()
+            let whole = std.bytes.utf8_safe_prefix_len(r.thoughts.text, size)
+            if whole == size || r.thoughts.late == REST_OF_CHARACTER {
+                r.thoughts.text.truncate(whole)
+                r.due = r.thoughts.plan.hurry.clone()
+                r.due.append_copy(r.thoughts.plan.end)
+            }
+            r.thoughts.late += 1
         }
     }
     if r.thoughts.over && r.due.is_empty() { r.stage = .Text }
@@ -191,6 +222,4 @@ priv fn thoughts_end(r: Reply) -> u64 { std.bytes.utf8_safe_prefix_len(r.thought
 
 priv fn reply_thoughts(r: Reply) -> str { std.text.from_utf8_lossy(r.thoughts.text.view_of()[0..thoughts_end(r)]) }
 
-priv fn open_thoughts(t: Tokenizer, form: Form, mut w: Writer) needs { TextSystem } fails { Problem } {
-    write(t, mut w, if form == .Qwen4 { "<think>" } else { "<think>\n" })?
-}
+priv fn opening(form: Form) -> str { if form == .Qwen4 { "<think>" } else { "<think>\n" } }

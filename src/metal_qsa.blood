@@ -117,7 +117,8 @@ priv fn qsa_choose(e: GpuObject, g: GpuSession, q: GpuQwen4, a: SparseAttention,
     Metal.bind(e, s.query, 0, 0)
     Metal.bind(e, s.pooled, ordinal*stride*128*4, 1)
     Metal.bind(e, s.scores, 0, 2)
-    dispatch(e, s.score, args, (count+3)/4, n, 128)
+    if exact { dispatch(e, s.score, args, (count+3)/4, n, 128) }
+    else { dispatch(e, q.prompt.kernel.score, Args { a: n.to_u32(), b: stride.to_u32() }, (count+31)/32, 1, 128) }
     Metal.bind(e, s.scores, 0, 0)
     Metal.bind(e, a.selected, 0, 1)
     Metal.bind(e, a.chosen, 0, 2)

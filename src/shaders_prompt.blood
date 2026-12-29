@@ -216,6 +216,35 @@ kernel void prompt_queries(device const float4 *both [[buffer(0)]], device const
     out[32] = b;
 }
 
+// Score 32 pools for all p[0] tokens, as qsa_score does for one. The product
+// for each of the four heads leaves its values in the same places, so that a
+// thread can add them up without the others.
+kernel void prompt_score(device float *q [[buffer(0)]], device const float4 *pools [[buffer(1)]],
+                         device float *score [[buffer(2)]], constant uint *p [[buffer(5)]],
+                         uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half4 keys[32][32];
+    const uint count = p[0], stride = p[1], first = group*32;
+    for (uint i = sg; i < 32; i += 4) keys[i][lane] = first+i < stride ? half4(pools[(first+i)*32+lane]) : half4(0.0h);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    typedef tensor<device float, extents<int, 128, 32>, tensor_inline> Queries;
+    typedef tensor<threadgroup half, extents<int, 128, 32>, tensor_inline> Keys;
+    constexpr auto dots = matmul2d_descriptor(32, 32, 128, false, true, true, Mode::multiply);
+    matmul2d<dots, execution_simdgroup> op;
+    Keys key(reinterpret_cast<threadgroup half *>(keys), extents<int, 128, 32>());
+    for (uint token = sg*32; token < count; token += 128) {
+        auto sum = op.get_destination_cooperative_tensor<Queries, Keys, float>();
+        CLEAR(sum)
+        for (uint h = 0; h < 4; ++h) {
+            Queries query(q+(token*4+h)*128, extents<int, 128, 32>(), array<int, 2>{1, 512});
+            auto one = op.get_destination_cooperative_tensor<Queries, Keys, float>();
+            op.run(query, key, one);
+            UNROLL for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] += max(one[i], 0.0f);
+        }
+        sum.store(Rows(score+token*stride+first, dextents<int, 2>(min(32, int(stride-first)), min(32, int(count-token))), array<int, 2>{1, int(stride)}));
+    }
+}
+
 // The recurrent memory of 32 value heads. Each SIMD group carries eight of
 // its 4096 columns through the prompt in registers.
 kernel void prompt_scan(device const float4 *qkv [[buffer(0)]], device const float *decay [[buffer(1)]],

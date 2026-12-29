@@ -302,6 +302,67 @@ test "Qwen4 prompt queries are normalized, rotated and grouped by key head" {
     }
 }
 
+// Neither the tokens nor the pools fill their last tile. What follows the last
+// token is not a number.
+priv fn prompt_scores(b: Bench, queries: [f32], keys: [f32], n: u64, room: u64, pos: u64) -> Vec<f32>
+    needs { Metal, TextSystem } fails { Problem } {
+    let rows: Vec<f32> = Vec.filled((n+31)/32*32*512, std.f32.NAN)
+    for i in 0..n*512 { rows[i] = queries[i] }
+    let blank: Vec<f32> = Vec.filled((n+1)*room, -1.0)
+    let out = gpu_floats(b.d, blank)?
+    run_kernel(b, "prompt_score", [(0, gpu_floats(b.d, rows)?), (1, gpu_floats(b.d, keys)?), (2, out)],
+        Args { a: n.to_u32(), b: room.to_u32() }, ((pos+n)/4+31)/32, 1, 128)?
+    floats_of(out, (n+1)*room)
+}
+
+// Half floats hold these values exactly, and 32 bits hold their sums.
+test "every token of a prompt scores all pools behind it" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let n: u64 = 37
+        let room: u64 = 683
+        let pos: u64 = 2695
+        let queries = noises(n*512, 0.5)
+        let keys = noises(room*128)
+        let scores = prompt_scores(b, queries, keys, n, room, pos)?
+        for t in 0..n {
+            for p in 0..(pos+t+1)/4 {
+                let sum: f32 = 0.0
+                for h in 0..4 {
+                    let score = dot_of(keys.view_of()[p*128..p*128+128], queries, (t*4+h)*128).0
+                    if score > 0.0 { sum += score }
+                }
+                std.test.assert_eq("token $t, pool $p", scores[t*room+p], sum)
+            }
+        }
+        for p in 0..room { assert scores[n*room+p] == -1.0 }
+    }
+}
+
+test "a token gives the pools the same scores wherever a prompt is cut" {
+    provide { Metal, TextSystem } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let n: u64 = 37
+        let room: u64 = 700
+        let pos: u64 = 2695
+        let queries = noises(n*512, 0.0137)
+        let keys = noises(room*128, 0.713)
+        let whole = prompt_scores(b, queries, keys, n, room, pos)?
+        let start: u64 = 0
+        for size in [20u64, 2, 15] {
+            let part = prompt_scores(b, queries.view_of()[start*512..], keys, size, room, pos+start)?
+            for t in 0..size {
+                for p in 0..(pos+start+t+1)/4 { assert part[t*room+p].to_bits() == whole[(start+t)*room+p].to_bits() }
+            }
+            start += size
+        }
+    }
+}
+
 // Past 2,051 visible keys a token only sees the chosen pools and the last
 // incomplete one. Nobody chooses from the third block of 128 keys, so it is
 // not even read, or from the last block, whose incomplete pool still counts.

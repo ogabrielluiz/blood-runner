@@ -396,7 +396,8 @@ priv fn with_small(work: (Engine, Engine, mut Session) -> () fails E, guess: boo
 }
 
 // Keys, values and the index of two layers with attention. All share the
-// angles, the scores of a step and what it chose.
+// angles, the scores of a step and what it chose. The driver also takes a few
+// MiB for itself, which depend on what ran before.
 test "a token of context takes few bytes" {
     provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe } {
         let sizes: Vec<u64> = []
@@ -408,7 +409,8 @@ test "a token of context takes few bytes" {
             }, true, true, 2, capacity)?
         }
         let bytes = (sizes[1]-sizes[0])/16384
-        std.test.assert_eq("$bytes bytes for each token", bytes, 2*(4096+128)+256+256+8)
+        let expected: u64 = 2*(4096+128)+256+256+8
+        std.test.assert_msg(bytes > expected-256 && bytes < expected+256, "$bytes bytes for each token")
     }
 }
 

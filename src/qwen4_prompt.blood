@@ -8,6 +8,7 @@ priv const Q4_BATCH: u64 = 1024
 priv struct PromptKernels {
     priv conv: GpuObject
     priv scan: GpuObject
+    priv score: GpuObject
     priv queries: GpuObject
     priv attend: GpuObject
     priv group: GpuObject
@@ -41,6 +42,7 @@ priv fn prompt_kernels(d: GpuObject, lib: GpuObject) -> PromptKernels needs { Me
     PromptKernels {
         conv: gpu_pipeline(d, lib, "prompt_conv")?
         scan: gpu_pipeline(d, lib, "prompt_scan")?
+        score: gpu_pipeline(d, lib, "prompt_score")?
         queries: gpu_pipeline(d, lib, "prompt_queries")?
         attend: gpu_pipeline(d, lib, "prompt_attend")?
         group: gpu_pipeline(d, lib, "prompt_group")?

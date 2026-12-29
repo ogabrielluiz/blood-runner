@@ -33,23 +33,64 @@ priv fn sample(logits: [f32], opts: Options, mut rng: std.rand.Rng, fits: u64 ->
     let weights: Vec<f32> = []
     for token in tokens { weights.push((logits[token] - logits[tokens[0]]) / opts.temperature) }
     softmax(mut weights, tokens.len())
-    let draw = rng.unit_f32()
-    for i in 0..tokens.len() {
+    // The best token always stays.
+    let kept: u64 = 1
+    let sum = weights[0]
+    while kept < tokens.len() && sum < opts.top_p && weights[kept] >= opts.min_p*weights[0] {
+        sum += weights[kept]
+        kept += 1
+    }
+    let draw = rng.unit_f32()*sum
+    for i in 0..kept {
         if draw < weights[i] { return tokens[i] }
         draw -= weights[i]
     }
-    tokens[tokens.len()-1]
+    tokens[kept-1]
+}
+
+// The same seed repeats the random choices. Without one they differ each time.
+priv fn dice(opts: Options) -> std.rand.Rng { std.rand.seeded(opts.seed ?? std.perf.now_ns()) }
+
+priv fn is_penalized(opts: Options) -> bool { opts.presence_penalty != 0.0 || opts.frequency_penalty != 0.0 || opts.repetition_penalty != 1.0 }
+
+// How often the reply has had each token. Those of the prompt are only there
+// for the repetition penalty.
+priv fn used_tokens(opts: Options, prompt: [u64]) -> std.Map<u64, u64> {
+    let used: std.Map<u64, u64> = std.Map.new()
+    if opts.repetition_penalty != 1.0 { for id in prompt { let _ = used.ensure(plain(id), 0) } }
+    move used
+}
+
+priv fn use_token(mut used: std.Map<u64, u64>, id: u64) {
+    let at = used.ensure(id, 0)
+    used.with_value_mut(at) { mut count => count += 1 }
+}
+
+// The scores with the penalties as in vLLM, which Qwen's advice is for.
+priv fn penalized(scores: [f32], opts: Options, used: std.Map<u64, u64>) -> Vec<f32> {
+    let changed = scores.to_vec()
+    for i in 0..used.len() {
+        let id = used.keys_view()[i]
+        let count = used.values_view()[i]
+        let x = changed[id]
+        x = if x > 0.0 { x/opts.repetition_penalty } else { x*opts.repetition_penalty }
+        if count > 0 { x -= opts.presence_penalty + opts.frequency_penalty*count.to_f32() }
+        changed[id] = x
+    }
+    move changed
 }
 
 priv fn is_end(t: Tokenizer, id: u64) -> bool { id == t.end_msg || id == t.end_text }
 
-priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, mut rng: std.rand.Rng, mut r: Reply) -> u64
+priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, used: std.Map<u64, u64>, mut rng: std.rand.Rng, mut r: Reply) -> u64
     needs { Metal, std.Unsafe } fails { Problem } {
     if state.best is .Some(best) {
         if reply_fits(t, opts, mut r, best.token) { return best.token }
         fetch_scores(mut state)
     }
-    sample(state.logits, opts, mut rng, { id => reply_fits(t, opts, mut r, id) })?
+    let changed: Vec<f32> = if is_penalized(opts) { penalized(state.logits, opts, used) } else { [] }
+    let scores = if changed.is_empty() { state.logits.view_of() } else { changed.view_of() }
+    sample(scores, opts, mut rng, { id => reply_fits(t, opts, mut r, id) })?
 }
 
 @derive(std.Json)
@@ -83,7 +124,7 @@ priv fn restart(mut chat: Conversation, opts: Options) {
     chat.said.clear()
     chat.pictures.clear()
     chat.shown.clear()
-    chat.rng = std.rand.seeded(opts.seed)
+    chat.rng = dice(opts)
 }
 
 /// Show the model a picture with the next message.
@@ -138,7 +179,8 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
     prompt: Prompt, pictures: Vec<Picture>, started: u64, load_ms: f64, emit: Vec<Output> -> () fails E
 ) -> Completion needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, E } {
     state.timing = GpuTiming {}
-    state.greedy = is_greedy(opts)
+    // The GPU knows nothing of penalties.
+    state.greedy = is_greedy(opts) && !is_penalized(opts)
     if prompt.ids.len() >= state.capacity {
         fail Problem { message: "the prompt does not fit the context of ${state.capacity} tokens. Shorten it or raise --ctx. In a chat, /reset makes room" }
     }
@@ -154,8 +196,9 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
     let last: u64 = 0
     let step: Vec<u64> = [0]
     let r = new_reply(opts, started)
+    let used = used_tokens(opts, prompt.ids)
     for i in 0..budget {
-        let id = next_token(t, opts, mut state, mut rng, mut r) catch {
+        let id = next_token(t, opts, mut state, used, mut rng, mut r) catch {
             // After scores that are no numbers, nothing in the state is sound.
             Problem { message } => { forget(mut state); fail Problem { message } }
         }
@@ -166,6 +209,7 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
             break
         }
         reply_take(t, opts, mut r, id)?
+        use_token(mut used, id)
         output.push(id)
         emit(reply_news(mut r, opts, false))?
         if r.done { break }

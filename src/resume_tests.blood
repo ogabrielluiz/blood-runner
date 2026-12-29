@@ -195,13 +195,17 @@ priv fn spoil_state(mut r: Recurrent) {
 priv fn check_reply(engine: Engine, request: ApiPrompt, reply: Completion, mut fresh: Session, gap: f32) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
     assert reply.cached_tokens+reply.input_ids.len() == request.prompt.ids.len()
     let most = if is_greedy(request.options) { 1 } else { request.options.top_k }
+    let used = used_tokens(request.options, request.prompt.ids)
     forget(mut fresh)
     forward(engine, mut fresh, request.prompt.ids)?
     for i in 0..reply.output_ids.len() {
         if i > 0 { forward(engine, mut fresh, reply.output_ids.view_of()[i-1..i])? }
+        let id = reply.output_ids[i]
+        let scores = penalized(fresh.logits, request.options, used)
         let better: u64 = 0
-        for x in fresh.logits { if x > fresh.logits[reply.output_ids[i]]+2.0*gap { better += 1 } }
+        for x in scores { if x > scores[id]+2.0*gap { better += 1 } }
         assert better < most
+        use_token(mut used, id)
     }
 }
 
@@ -246,6 +250,19 @@ priv fn compare_talk(engine: Engine, mut s: Session, mut fresh: Session, kind: u
         check_reply(engine, request, live, mut fresh, gap)?
         fetch_scores(mut s)
         assert max_difference(s.logits, fresh.logits) < gap
+    }
+    // Penalties turn the best token down when it has come before.
+    let plain = ask(engine, t, mut s, talk(edited))?
+    for extra in [",\"presence_penalty\":2", ",\"frequency_penalty\":0.5,\"repetition_penalty\":1.5", "$sampled,\"presence_penalty\":2,\"top_p\":0.9"] {
+        let live = ask(engine, t, mut s, talk(edited, extra))?
+        let request = api_prompt(talk(edited, extra), t, Options { capacity: s.capacity }, engine.model.config.qk_norm)?
+        std.test.assert_msg(live.output_ids != plain.output_ids, extra)
+        check_reply(engine, request, live, mut fresh, gap)?
+    }
+    // Random choices come back with the same seed, and only then.
+    for seeded in [true, false] {
+        let body = talk(edited, if seeded { ",\"temperature\":5,\"seed\":7" } else { ",\"temperature\":5" })
+        assert (ask(engine, t, mut s, body)?.output_ids == ask(engine, t, mut s, body)?.output_ids) == seeded
     }
 }
 

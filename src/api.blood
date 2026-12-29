@@ -18,37 +18,28 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     if !cursor.at_end() { fail Problem { message: "unexpected text after request" } }
     let model = j.str_or("model", base.names[0])?
     if !base.names.contains(model) { fail Problem { message: "use model '${base.names[0]}'" } }
-    let supported: Vec<str> = [
-        "model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_k",
-        "stream", "stream_options", "seed", "n", "user", "top_p", "frequency_penalty", "presence_penalty", "cache_prompt",
-        "response_format", "reasoning_effort", "stop", "tools", "tool_choice", "parallel_tool_calls",
-    ]
-    let fields = j
-    while true {
-        let .Some(entry) = fields.next_field()? else { break }
-        let name = entry.key_str()?
-        if !supported.contains(name) && !is_off(entry.value)? {
-            fail Problem { message: "unsupported request field '$name'" }
-        }
-    }
-    if j.u64_or("n", 1)? != 1 || j.f64_or("top_p", 1.0)? != 1.0 ||
-        j.f64_or("presence_penalty", 0.0)? != 0.0 || j.f64_or("frequency_penalty", 0.0)? != 0.0 ||
-        j.str_or("reasoning_effort", "none")? != "none" {
-        fail Problem { message: "only n=1, top_p=1, zero penalties and reasoning_effort 'none' are supported" }
+    check_fields(j, "", [
+        "model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_k", "top_p", "min_p",
+        "presence_penalty", "frequency_penalty", "repetition_penalty", "stream", "stream_options", "seed", "n", "user", "cache_prompt",
+        "response_format", "reasoning_effort", "enable_thinking", "chat_template_kwargs", "stop", "tools", "tool_choice", "parallel_tool_calls",
+    ])?
+    if j.u64_or("n", 1)? != 1 { fail Problem { message: "a request gets one reply, so n can only be 1" } }
+    check_thinking(j)?
+    if j.opt_field("chat_template_kwargs")? is .Some(form) {
+        check_fields(form, "chat_template_kwargs.", ["enable_thinking", "reasoning_effort", "preserve_thinking"])?
+        check_thinking(form)?
     }
     let opts = base.clone()
     let limit = j.opt_u64("max_tokens")?
     let cap = j.opt_u64("max_completion_tokens")?
     if limit.is_some() && cap.is_some() { fail Problem { message: "supply only one output limit" } }
     opts.limit = limit ?? (cap ?? base.limit)
-    opts.seed = j.u64_or("seed", base.seed)?
+    if j.opt_u64("seed")? is .Some(seed) { opts.seed = .Some(seed) }
     opts.top_k = j.u64_or("top_k", base.top_k)?
-    let temp = j.f64_or("temperature", base.temperature.to_f64())?
-    if !std.f64.is_finite(temp) || temp < 0.0 || temp > 5.0 || opts.top_k == 0 || opts.top_k > 256 ||
-        opts.limit == 0 {
-        fail Problem { message: "expected temperature in [0, 5], top_k in [1, 256], output limit of at least 1" }
+    if opts.top_k == 0 || opts.top_k > 256 || opts.limit == 0 {
+        fail Problem { message: "expected top_k in [1, 256], output limit of at least 1" }
     }
-    opts.temperature = temp.to_f32()
+    for rule in DRAWING { if j.opt_field(rule.0)? is .Some(value) { set_drawing(mut opts, rule.0, value.as_f64()?, rule.0)? } }
     let stream = j.bool_or("stream", false)?
     let usage = if j.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
     if j.opt_field("response_format")? is .Some(format) { opts.schema = read_format(format)? }
@@ -78,6 +69,23 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
         stream
         include_usage: usage
     }
+}
+
+priv fn check_fields(settings: std.json.Cursor, place: str, known: Vec<str>) fails { Problem, std.json.Bad } {
+    let left = settings
+    while left.next_field()? is .Some(entry) {
+        let name = entry.key_str()?
+        if !known.contains(name) && !is_off(entry.value)? { fail Problem { message: "unsupported request field '$place$name'" } }
+    }
+}
+
+// The models answer without a thinking phase, and a request can say so.
+priv fn check_thinking(settings: std.json.Cursor) fails { Problem, std.json.Bad } {
+    let effort = settings.str_or("reasoning_effort", "none")?
+    let wrong = if settings.bool_or("enable_thinking", false)? { "enable_thinking can only be false" }
+        else if effort != "none" && effort != "off" { "reasoning_effort can only be 'none'" }
+        else { return }
+    fail Problem { message: "the models answer without a thinking phase here, so $wrong" }
 }
 
 // Some clients send every setting that they know, also those they do not use.
@@ -199,7 +207,7 @@ priv fn open_new(mut request: ApiPrompt, s: Session) fails { Problem } {
 priv fn api_reply(engine: Engine, t: Tokenizer, request: ApiPrompt, mut s: Session, started: u64, emit: Vec<Output> -> () fails E) -> Completion
     needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, E } {
     if request.fresh { forget(mut s) }
-    let rng = std.rand.seeded(request.options.seed)
+    let rng = dice(request.options)
     generate(engine, t, request.options, mut s, mut rng, request.prompt, request.pictures, started, 0.0, emit)?
 }
 

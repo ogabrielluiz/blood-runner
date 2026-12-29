@@ -244,10 +244,12 @@ def check_api(port, chat):
         dict(payload, n=2),
         dict(payload, temperature=-0.1),
         dict(payload, top_k=0),
+        dict(payload, top_p=1.1),
         dict(payload, max_tokens=0),
         dict(payload, max_completion_tokens=4),
         dict(payload, messages=[{"role": "user", "content": " x" * 9000}]),
         dict(payload, reasoning_effort="high"),
+        dict(payload, chat_template_kwargs={"enable_thinking": True}),
         dict(payload, response_format={"type": "grammar"}),
         dict(payload, response_format=json_format({"type": "text"})),
         dict(payload, response_format=json_format({"minimum": "3"})),
@@ -272,6 +274,32 @@ def check_api(port, chat):
     )
     assert request(port, other)["choices"] == result["choices"]
     print("Passed request validation, disconnect and recovery")
+
+
+def check_draws(port):
+    # What Qwen recommends for replies without a thinking phase.
+    advice = {
+        "temperature": 0.7,
+        "top_p": 0.8,
+        "top_k": 20,
+        "min_p": 0,
+        "presence_penalty": 1.5,
+        "repetition_penalty": 1.0,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+    def say(content, **extra):
+        ask = {"messages": [{"role": "user", "content": content}], "max_tokens": 48}
+        return request(port, ask | extra)["choices"][0]["message"]["content"]
+
+    # Random choices come back with the same seed, and only then.
+    story = "Tell me a story."
+    assert say(story, seed=1, **advice) == say(story, seed=1, **advice)
+    assert len({say(story, **advice) for _ in range(4)}) > 1
+    # A list of numbers cannot go on for long without the same signs.
+    count = "Count from 1 to 30."
+    assert say(count, frequency_penalty=2) != say(count)
+    print("Passed random choices, their seeds and penalties")
 
 
 def check_stops(port):
@@ -512,6 +540,7 @@ def check_cli(exe):
         ["--tokenize-chat", "--raw", "hi"],
         ["--tokenize-chat", "--tokenize", "hi"],
         ["--top-k", "257", "hi"],
+        ["--top-p", "1.1", "hi"],
         ["--seed"],
         ["--alias", "a", "hi"],
         ["--serve", "0", "--schema", "a.json"],
@@ -655,6 +684,7 @@ if __name__ == "__main__":
     with server(exe) as (port, _):
         check_api(port, turns)
         check_json(port)
+        check_draws(port)
         check_stops(port)
         check_tools(port)
         check_pictures(port, blind)

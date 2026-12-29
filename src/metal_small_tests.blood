@@ -287,7 +287,7 @@ test "replies are the same without steps that start early" {
                 forward(engine, mut s, prompt.ids)?
                 for i in 0..reply.output_ids.len() {
                     if i > 0 { forward(engine, mut s, reply.output_ids.view_of()[i-1..i])? }
-                    let id = next_token(t, opts, mut s, mut again, mut said)?
+                    let id = next_token(t, opts, mut s, std.Map.new(), mut again, mut said)?
                     assert id == reply.output_ids[i] && s.lead.next.is_none()
                     reply_take(t, opts, mut said, id)?
                 }

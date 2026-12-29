@@ -58,9 +58,43 @@ test "a request can ask for more than fits, by any of the server's names" {
         for item in limits {
             assert api_prompt(talk([("user", "Hi")], "", item.0), byte_tokenizer()?, base, false)?.options.limit == item.1
         }
-        assert request_error(",\"reasoning_effort\":\"none\"").is_empty() && !request_error(",\"reasoning_effort\":\"low\"").is_empty()
         // Clients look for these words.
         assert request_error("", Options { capacity: 40 }).contains("maximum context length of 40 tokens")
+    }
+}
+
+test "a request can say how tokens are drawn, and that the model does not think" {
+    provide { TextSystem } {
+        // What Qwen recommends for replies without a thinking phase.
+        let opts = api_request(",\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.0,\"presence_penalty\":1.5,\"frequency_penalty\":-0.5,\"repetition_penalty\":1.05")?.options
+        assert opts.temperature == 0.7 && opts.top_p == 0.8 && opts.top_k == 20 && opts.min_p == 0.0
+        assert opts.presence_penalty == 1.5 && opts.frequency_penalty == -0.5 && opts.repetition_penalty == 1.05
+        // Without them, the command line's count.
+        let base = Options { temperature: 0.5, top_p: 0.9, presence_penalty: 1.0 }
+        for extra in ["", ",\"temperature\":null,\"top_p\":null,\"presence_penalty\":null"] {
+            let own = api_request(extra, base)?.options
+            assert own.temperature == 0.5 && own.top_p == 0.9 && own.presence_penalty == 1.0
+        }
+        let refused: Vec<(str, str)> = [
+            ("\"temperature\":5.1", "temperature must be between 0.0 and 5.0")
+            ("\"top_p\":-0.1", "top_p must be between 0.0 and 1.0")
+            ("\"min_p\":1.1", "min_p must be between 0.0 and 1.0")
+            ("\"presence_penalty\":-2.1", "presence_penalty must be between -2.0 and 2.0")
+            ("\"frequency_penalty\":2.1", "frequency_penalty must be between -2.0 and 2.0")
+            ("\"repetition_penalty\":0", "repetition_penalty must be between 0.1 and 2.0")
+            ("\"chat_template_kwargs\":{\"custom\":1}", "unsupported request field 'chat_template_kwargs.custom'")
+            ("\"n\":2", "a request gets one reply, so n can only be 1")
+        ]
+        for case in refused { std.test.assert_eq_str(case.0, request_error(",${case.0}"), case.1) }
+        for on in [("reasoning_effort", "\"low\"", "'none'"), ("enable_thinking", "true", "false")] {
+            for place in ["\"${on.0}\":${on.1}", "\"chat_template_kwargs\":{\"${on.0}\":${on.1}}"] {
+                std.test.assert_eq_str(place, request_error(",$place"), "the models answer without a thinking phase here, so ${on.0} can only be ${on.2}")
+            }
+        }
+        // Qwen's own ways to say it.
+        for off in ["\"reasoning_effort\":\"none\"", "\"reasoning_effort\":\"off\"", "\"reasoning_effort\":null,\"enable_thinking\":null", "\"enable_thinking\":false", "\"chat_template_kwargs\":{\"enable_thinking\":false,\"preserve_thinking\":true}", "\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}"] {
+            std.test.assert_eq_str(off, request_error(",$off"), "")
+        }
     }
 }
 

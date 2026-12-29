@@ -37,7 +37,15 @@ Blood Runner • Local Qwen inference
   --ctx N            Total session capacity in tokens (default 2048)
   --temperature T    0 for greedy, up to 5 for sampling (default 0)
   --top-k N          Sample among the top 1 to 256 tokens (default 40)
-  --seed N           Random seed for sampling (default 42)
+  --top-p P          Of these, only the best ones that together have this chance,
+                     0 to 1 (default 1)
+  --min-p P          Only tokens with at least this share of the chance of the
+                     best one, 0 to 1 (default 0)
+  --presence-penalty X, --frequency-penalty X, --repetition-penalty X
+                     Make tokens less likely that came before, as in vLLM: -2 to 2
+                     (default 0), -2 to 2 (default 0) and 0.1 to 2 (default 1)
+  --seed N           Repeat the random choices that this number stands for. Without
+                     it, they differ each time
   --metal            Run on the Apple GPU with packed weights
   --resident-layers N  Memory for Qwen4 experts, as a number of layers (0 to 40)
                      of 428 MiB each, at least 600 MiB. Defaults to what fits
@@ -85,12 +93,44 @@ priv struct Options {
     priv draft: bool = true
     priv temperature: f32 = 0.0
     priv top_k: u64 = 40
-    priv seed: u64 = 42
+    priv top_p: f32 = 1.0
+    priv min_p: f32 = 0.0
+    priv presence_penalty: f32 = 0.0
+    priv frequency_penalty: f32 = 0.0
+    priv repetition_penalty: f32 = 1.0
+    priv seed: Option<u64> = .None
 }
 
 priv fn number(flag: str, value: str) -> u64 fails { Problem } {
     std.num.parse_u64(value) catch {
         std.Malformed { .. } | std.Overflow { .. } => { fail Problem { message: "$flag expects an unsigned integer" } }
+    }
+}
+
+/// The numbers that decide how a token is drawn, each with its least and its
+/// most. Requests use the same names.
+priv const DRAWING: Vec<(str, f64, f64)> = [
+    ("temperature", 0.0, 5.0)
+    ("top_p", 0.0, 1.0)
+    ("min_p", 0.0, 1.0)
+    ("presence_penalty", -2.0, 2.0)
+    ("frequency_penalty", -2.0, 2.0)
+    ("repetition_penalty", 0.1, 2.0)
+]
+
+/// Set one of them. Messages call it what the caller calls it.
+priv fn set_drawing(mut opts: Options, name: str, value: f64, shown: str) fails { Problem } {
+    for rule in DRAWING {
+        if rule.0 == name && !(value >= rule.1 && value <= rule.2) { fail Problem { message: "$shown must be between ${rule.1} and ${rule.2}" } }
+    }
+    let x = value.to_f32()
+    match name {
+        "temperature" => { opts.temperature = x }
+        "top_p" => { opts.top_p = x }
+        "min_p" => { opts.min_p = x }
+        "presence_penalty" => { opts.presence_penalty = x }
+        "frequency_penalty" => { opts.frequency_penalty = x }
+        _ => { opts.repetition_penalty = x }
     }
 }
 
@@ -127,7 +167,8 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
             "--no-draft" => { opts.draft = false }
             "--stats" => { opts.stats = true }
             "--json" => { opts.json = true }
-            "--model" | "--serve" | "--alias" | "--schema" | "--stop" | "--image" | "--image-tokens" | "--mmproj" | "--resident-layers" | "--system" | "--temperature" | "--ctx" | "--max-tokens" | "-n" | "--top-k" | "--seed" => {
+            "--model" | "--serve" | "--alias" | "--schema" | "--stop" | "--image" | "--image-tokens" | "--mmproj" | "--resident-layers" | "--system" | "--ctx" | "--max-tokens" | "-n" | "--top-k" | "--seed" |
+            "--temperature" | "--top-p" | "--min-p" | "--presence-penalty" | "--frequency-penalty" | "--repetition-penalty" => {
                 if i == args.len() { fail Problem { message: "$flag requires a value" } }
                 let arg = args[i]
                 i += 1
@@ -170,14 +211,11 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
                     }
                     "--model" => { opts.dir = arg.clone() }
                     "--system" => { opts.system = .Some(arg.clone()) }
-                    "--temperature" => {
+                    "--temperature" | "--top-p" | "--min-p" | "--presence-penalty" | "--frequency-penalty" | "--repetition-penalty" => {
                         let value = std.num.parse_f64(arg) catch {
-                            std.Malformed { .. } => { fail Problem { message: "invalid temperature" } }
+                            std.Malformed { .. } => { fail Problem { message: "$flag expects a number" } }
                         }
-                        if !std.f64.is_finite(value) || value < 0.0 || value > 5.0 {
-                            fail Problem { message: "temperature must be in [0, 5]" }
-                        }
-                        opts.temperature = value.to_f32()
+                        set_drawing(mut opts, flag.replace("--", "").replace("-", "_"), value, flag)?
                     }
                     "--resident-layers" => {
                         let count = number(flag, arg)?
@@ -186,7 +224,7 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
                     }
                     "--ctx" => { opts.capacity = number(flag, arg)? }
                     "--top-k" => { opts.top_k = number(flag, arg)? }
-                    "--seed" => { opts.seed = number(flag, arg)? }
+                    "--seed" => { opts.seed = .Some(number(flag, arg)?) }
                     _ => { limit = .Some(number(flag, arg)?) }
                 }
             }

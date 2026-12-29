@@ -169,7 +169,7 @@ priv fn run(move opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, 
     let vision = find_vision(dir, c, mut opts)?
     // Only a conversation can go back to a copy of the recurrent state.
     let state = session(c, opts.capacity, opts.metal, if opts.chat || opts.port.is_some() { COPIES } else { 0 })?
-    let chat = Conversation { state: move state, rng: std.rand.seeded(opts.seed) }
+    let chat = Conversation { state: move state, rng: dice(opts) }
     show_files(mut chat, opts)?
     if c.qwen4 {
         let weights = std.sys.Fs.open_os(std.path.OsPath.from_str(dir), .Read)?

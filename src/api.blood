@@ -27,7 +27,7 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     let rules = drawings()
     for rule in rules { known.push(rule.name.clone()) }
     check_fields(j, "", known)?
-    if j.u64_or("n", 1)? != 1 { fail Problem { message: "a request gets one reply, so n can only be 1" } }
+    if (open_number(j, "n")? ?? 1) != 1 { fail Problem { message: "a request gets one reply, so n can only be 1" } }
     if j.opt_field("modalities")? is .Some(kinds) {
         for kind in read_strings(kinds)? { if kind != "text" { fail Problem { message: "a reply can only be a text, so modalities can only be [\"text\"]" } } }
     }
@@ -67,8 +67,6 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     opts.calls = move tools.rules
     sort_results(mut messages)
     let prompt = chat_prompt(t, form, tools.shown, add_system(opts, form, move messages), opts.capacity)?
-    // Better now than after the prompt was read.
-    begin_reply(opts, mut new_reply(opts, 0), prompt.begun)?
     ApiPrompt {
         model
         options: move opts
@@ -88,19 +86,21 @@ priv fn check_fields(settings: std.json.Cursor, place: str, known: Vec<str>) fai
     }
 }
 
-// The models answer without a thinking phase, and a request can say so.
+// The models answer without a thinking phase, and a request can say so. The
+// effort that it wants changes nothing, because some apps always name one.
 priv fn check_thinking(settings: std.json.Cursor) fails { Problem, std.json.Bad } {
-    let effort = settings.str_or("reasoning_effort", "none")?
-    let wrong = if settings.bool_or("enable_thinking", false)? { "enable_thinking can only be false" }
-        else if effort != "none" && effort != "off" { "reasoning_effort can only be 'none'" }
-        else { return }
-    fail Problem { message: "the models answer without a thinking phase here, so $wrong" }
+    if settings.bool_or("enable_thinking", false)? { fail Problem { message: "the models answer without a thinking phase here, so enable_thinking can only be false" } }
 }
 
-// A number that a client can leave open, for which other servers take -1.
-priv fn open_number(j: std.json.Cursor, name: str) -> Option<u64> fails { std.json.Bad } {
-    if j.opt_field(name)? is .Some(value) { if (try value.as_i64()) is .Ok(number) { if number == -1 { return .None } } }
-    j.opt_u64(name)?
+// A whole number that a client can leave open, for which other servers take -1.
+priv fn open_number(j: std.json.Cursor, name: str) -> Option<u64> fails { Problem, std.json.Bad } {
+    let .Some(value) = j.opt_field(name)? else { return .None }
+    if (try value.as_u64()) is .Ok(number) { return .Some(number) }
+    if (try value.as_f64()) is .Ok(number) {
+        if number == -1.0 { return .None }
+        if number >= 0.0 && number == number.floor() { return .Some(if number < 1.8e19 { number.to_u64() } else { std.u64.MAX }) }
+    }
+    fail Problem { message: "$name must be a whole number" }
 }
 
 // Some clients send every setting that they know, also those they do not use.
@@ -207,19 +207,23 @@ priv fn read_format(format: std.json.Cursor) -> Option<Schema> fails { Problem, 
     .Some(any_object()?)
 }
 
-/// Open the pictures of a request that the model has not seen yet. A file that
-/// is broken shows it here at the latest, before the reply begins.
-priv fn open_new(mut request: ApiPrompt, s: Session) fails { Problem } {
+/// Start the reply to a request that came at this time, and open the pictures
+/// that the model has not seen yet. If one is broken, or if the reply cannot go
+/// on from its start, this shows here, before any part of it is sent.
+priv fn start_reply(mut request: ApiPrompt, s: Session, started: u64) -> Reply fails { Problem } {
     let from = if request.fresh { 0 } else { known_tokens(s, request.prompt.ids) }
     open_pictures(mut request.pictures, request.prompt.pictures, from)?
+    let r = new_reply(request.options, started)
+    begin_reply(request.options, mut r, request.prompt.begun)?
+    move r
 }
 
 /// Answer a request. Its settings and its seed count for this reply only.
-priv fn api_reply(engine: Engine, t: Tokenizer, request: ApiPrompt, mut s: Session, started: u64, emit: Vec<Output> -> () fails E) -> Completion
+priv fn api_reply(engine: Engine, t: Tokenizer, request: ApiPrompt, move r: Reply, mut s: Session, emit: Vec<Output> -> () fails E) -> Completion
     needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, E } {
     if request.fresh { forget(mut s) }
     let rng = dice(request.options)
-    generate(engine, t, request.options, mut s, mut rng, request.prompt, request.pictures, started, 0.0, emit)?
+    generate(engine, t, request.options, mut s, mut rng, request.prompt, request.pictures, move r, 0.0, emit)?
 }
 
 priv fn api_usage(reply: Completion) -> str {

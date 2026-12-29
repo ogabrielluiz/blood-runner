@@ -4,8 +4,9 @@ priv fn posted(body: str, lines: str = "") -> str {
     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${lines}Content-Length: ${body.len()}\r\n\r\n$body"
 }
 
-// Send a request over a real connection and return the whole answer.
-priv fn served(engine: Engine, t: Tokenizer, opts: Options, mut s: Session, request: str) -> str
+// Send a request over a real connection and return the whole answer. A client
+// that `ends` closes its sending side after that.
+priv fn served(engine: Engine, t: Tokenizer, opts: Options, mut s: Session, request: str, ends: bool = false) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError } {
     let listener = http.listen(0)?
     defer std.sys.Net.close_quiet(move listener)
@@ -13,10 +14,12 @@ priv fn served(engine: Engine, t: Tokenizer, opts: Options, mut s: Session, requ
     let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move client)
     send_bytes(client, request)?
+    if ends { std.sys.Net.shutdown_write(client)? }
     {
         let fd = std.sys.Net.accept_nonblocking(listener)?
         defer std.sys.Net.close_quiet(move fd)
-        handle_one(fd, listener, port, engine, t, opts, mut s)?
+        let data = std.bytes.Bytes.new()
+        if hear(fd, listener, model_list(opts.names, opts.capacity), mut data)? is .Some(chat) { answer(Client { fd, page: chat.page }, data.view_span(chat.body), engine, t, opts, mut s)? }
     }
     let answer = std.bytes.Bytes.new()
     while std.sys.Net.recv(client, mut answer)? > 0 {}
@@ -115,7 +118,169 @@ test "apps learn that a conversation is too long" {
             assert got.starts_with("HTTP/1.1 400 ") && got.contains("\"code\":\"context_length_exceeded\"")
             assert got.contains("This model's maximum context length is 64 tokens")
         }
+        // This counts more than what else is wrong with it.
+        let begun = served(engine, byte_tokenizer()?, Options { capacity: 64 }, mut s, posted(json_request([("user", FIRST), ("assistant", "Here it is:")], "{\"type\":\"object\"}")))?
+        assert begun.starts_with("HTTP/1.1 400 ") && begun.contains("\"code\":\"context_length_exceeded\"")
         let other = served(engine, byte_tokenizer()?, Options { capacity: 64 }, mut s, posted("{}"))?
         assert other.starts_with("HTTP/1.1 400 ") && other.contains("\"code\":null")
+    }
+}
+
+test "a client that has gone before its turn costs no work" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let c = talk_config(0)
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let s = session(c, 512)?
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for leaves in [true, false] {
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move client)
+            send_bytes(client, posted(talk([("user", "Hi")])))?
+            let fd = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            let data = std.bytes.Bytes.new()
+            let .Some(chat) = hear(fd, listener, "", mut data)? else { std.test.fail_msg("no request"); return }
+            if leaves { std.sys.Net.shutdown_write(client)? }
+            let got: Option<()> = try answer(Client { fd }, data.view_span(chat.body), engine, byte_tokenizer()?, Options { capacity: 512 }, mut s)
+            assert got.is_none() == leaves && (s.pos == 0) == leaves
+        }
+    }
+}
+
+// A body in pieces of this size, each with its length before it.
+priv fn in_chunks(body: str, size: u64) -> str {
+    let bytes = std.bytes.of_str(body)
+    let all = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at+size, bytes.len())
+        http.encode_chunk(mut all, bytes.view_of()[at..end])
+        at = end
+    }
+    http.encode_final_chunk(mut all)
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+test "the body of a request can come in chunks" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let c = talk_config(0)
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let s = session(c, 512)?
+        let body = talk([("user", "Hi")])
+        let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+        let sized = served(engine, byte_tokenizer()?, Options { capacity: 512 }, mut s, posted(body))?
+        let said = std.json.Cursor.new(sized.split("\r\n\r\n")[1]).field("choices")?.raw()?.to_vec()
+        for size in [1u64, 7, 1000] {
+            let got = served(engine, byte_tokenizer()?, Options { capacity: 512 }, mut s, "$head${in_chunks(body, size)}")?
+            assert got.starts_with("HTTP/1.1 200 ") && std.json.Cursor.new(got.split("\r\n\r\n")[1]).field("choices")?.raw()?.to_vec() == said
+        }
+        // Its size is refused before it is there.
+        for case in [("5\r\n{}", "400"), ("zz\r\n", "400"), ("fffffff0\r\n{", "413")] {
+            let got = served(engine, byte_tokenizer()?, Options { capacity: 512 }, mut s, "$head${case.0}\r\n\r\n")?
+            std.test.assert_msg(got.starts_with("HTTP/1.1 ${case.1} "), "${case.0}: $got")
+        }
+        // Nothing is answered before the last one, not even with an error.
+        let most = in_chunks(body, 7).replace("\r\n0\r\n\r\n", "\r\n")
+        std.test.assert_eq_str("cut", served(engine, byte_tokenizer()?, Options { capacity: 512 }, mut s, "$head$most", true)?, "")
+    }
+}
+
+priv fn send_slowly(port: u16) needs { std.sys.Net, std.sys.Clock } {
+    let _: Option<()> = try {
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        send_bytes(client, posted("{}").replace("\r\n\r\n{}", "\r\n\r\n"))?
+        let other = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move other)
+        std.sys.Clock.sleep(std.time.millis(1200))
+        send_bytes(client, "{}")?
+        // Stay until the other side has finished.
+        let rest = std.bytes.Bytes.new()
+        while std.sys.Net.recv(client, mut rest)? > 0 {}
+    }
+}
+
+priv fn heard_out(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock, Idle } fails { std.sys.IoError } {
+    while !is_ready(listener.borrow().raw_fd(), 100) {}
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    hear(fd, listener, "", mut data)?.is_some()
+}
+
+test "a client may pause for a second before the body" {
+    provide { std.sys.Host, std.sys.Threads.Live, Idle } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        // The client, and somebody else who waits after it.
+        let slow = std.sys.Thread.spawn(port, std.sys.Thread.Options {}, { move port => send_slowly(port) })
+        let heard: Option<bool> = try heard_out(listener)
+        match move slow {
+            .Ok(sender) => { std.sys.Thread.join(move sender) }
+            .Err(_) => { std.test.fail_msg("no thread") }
+        }
+        assert heard == .Some(true)
+    }
+}
+
+test "a page hears why its request took too long" {
+    provide { std.sys.Host, Idle } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        // The body never comes, and somebody else waits.
+        let begun = std.perf.now_ns()
+        send_bytes(client, posted("{}", "Origin: http://localhost:3000\r\n").replace("\r\n\r\n{}", "\r\n\r\n{"))?
+        let other = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move other)
+        {
+            let fd = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            let data = std.bytes.Bytes.new()
+            assert hear(fd, listener, "", mut data)?.is_none()
+        }
+        assert std.perf.now_ns()-begun < 5000000000
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv(client, mut got)? > 0 {}
+        let text = std.text.from_utf8_lossy(got.view_of())
+        assert text.starts_with("HTTP/1.1 408 ") && text.contains("\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\n")
+    }
+}
+
+test "a server that cannot start its second thread says so" {
+    provide { std.sys.Host, std.sys.Threads.Denied, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let c = talk_config(0)
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let s = session(c, 64)?
+        let reason = try { serve(0, engine, byte_tokenizer()?, Options {}, mut s)?; "" } catch { Problem { message } => message }
+        std.test.assert_eq_str("denied", reason, "cannot start a second thread")
+    }
+}
+
+test "an error looks the same in every reply" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let c = talk_config(0)
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let s = session(c, 512)?
+        // No text of two characters matches this pattern.
+        let stuck = r#"{"type":"string","pattern":"^abc$","maxLength":2}"#
+        let object = "{\"error\":{\"type\":\"server_error\",\"code\":null,\"message\":\"the reply cannot go on, because no token fits the schema here\"}}"
+        let whole = served(engine, byte_tokenizer()?, Options { capacity: 512 }, mut s, posted(json_request([("user", "Hi")], stuck)))?
+        assert whole.starts_with("HTTP/1.1 500 ") && whole.ends_with("\r\n\r\n$object")
+        let parts = served(engine, byte_tokenizer()?, Options { capacity: 512 }, mut s, posted(json_request([("user", "Hi")], stuck, ",\"stream\":true")))?
+        assert parts.starts_with("HTTP/1.1 200 ") && parts.ends_with("\n\ndata: $object\n\ndata: [DONE]\n\n")
     }
 }

@@ -23,7 +23,7 @@ test "a line ends at its break or with the input, and may not be endless" {
 }
 
 test "a batch goes on after a line that has no reply" {
-    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         provide { std.sys.Stdio.Capture } {
             let c = talk_config(0)
             let f = talk_fixture(c)?

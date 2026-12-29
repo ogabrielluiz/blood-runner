@@ -48,17 +48,41 @@ test "a request can bring a schema for its reply" {
     }
 }
 
+// Why the reply cannot go on from the last message, or nothing.
+priv fn start_problem(start: str, schema: str, extra: str = "") -> str needs { TextSystem } {
+    let body = json_request([("user", "Is it?"), ("assistant", start.clone())], schema, extra)
+    try {
+        let request = api_prompt(body, form_tokenizer(.Qwen3)?, Options {}, true)?
+        begin_reply(request.options, mut new_reply(request.options, 0), request.prompt.begun)?
+        ""
+    } catch {
+        Problem { message } => message
+        std.json.Bad { at, expected, .. } => "expected $expected near byte $at"
+    }
+}
+
 test "a reply under a schema goes on from its start, if that fits" {
     provide { TextSystem } {
         let schema = r#"{"type":"object","properties":{"answer":{"enum":["yes","no"]}},"required":["answer"]}"#
         for case in [
             ("{\"answer\": \"y", true), (" \n{", true), ("{\"answer\":\"no\"}", true), ("", true), (" ", true)
-            ("Here it is: ", false), ("{\"other\":", false), ("[", false), ("{\"answer\":\"no\"} That is it.", false)
+            // White space is free here, but only JSON's own.
+            ("{\r\n\t \"answer\" \n:   \"no\"  \r\n", true), ("{\"answer\":\"no\"  }  \n\n\n", true), ("\u{c}{", false), ("{\u{a0}", false)
+            ("Here it is: ", false), ("{\"other\":", false), ("[", false), ("{\"answer\":\"no\"} That is it.", false), ("{\"answer\":\"no\" \"yes", false)
         ] {
-            let body = json_request([("user", "Is it?"), ("assistant", case.0.clone())], schema)
-            let reason = try { let _ = api_prompt(body, byte_tokenizer()?, Options {}, false)?; "" } catch { Problem { message } => message, _ => ? }
-            std.test.assert_eq_str(case.0, reason, if case.1 { "" } else { "the reply goes on from the last message, but that is not the start of a value that fits the schema" })
+            std.test.assert_eq_str(case.0, start_problem(case.0, schema), if case.1 { "" } else { "the last message is the start of the reply, but no reply under the schema starts like that. Fields come in the order of the schema" })
         }
+        // A number is over after white space.
+        assert start_problem("[1 , 2", r#"{"type":"array","items":{"type":"integer"}}"#) == "" && start_problem("[1 2", r#"{"type":"array","items":{"type":"integer"}}"#) != ""
+        // The rest of a sign can come later.
+        assert start_problem("\"a\\", r#"{"type":"string","pattern":"^a.b$"}"#) == ""
+        // It is too late for a call then.
+        let extra = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\"}}],\"tool_choice\":"
+        for choice in ["\"required\"", r#"{"type":"function","function":{"name":"a"}}"#] {
+            std.test.assert_eq_str(choice, start_problem("{\"answer\":", schema, "$extra$choice"), "the last message is the start of a reply under the schema, so this reply cannot be a call of a tool, as tool_choice demands")
+            assert start_problem("\n", schema, "$extra$choice") == ""
+        }
+        assert start_problem("{\"answer\":", schema, "$extra\"auto\"") == ""
     }
 }
 
@@ -98,10 +122,12 @@ test "a request can say how tokens are drawn, and that the model does not think"
             ("\"n\":2", "a request gets one reply, so n can only be 1")
         ]
         for case in refused { std.test.assert_eq_str(case.0, request_error(",${case.0}"), case.1) }
-        for on in [("reasoning_effort", "\"low\"", "'none'"), ("enable_thinking", "true", "false")] {
-            for place in ["\"${on.0}\":${on.1}", "\"chat_template_kwargs\":{\"${on.0}\":${on.1}}"] {
-                std.test.assert_eq_str(place, request_error(",$place"), "the models answer without a thinking phase here, so ${on.0} can only be ${on.2}")
-            }
+        for place in ["\"enable_thinking\":true", "\"chat_template_kwargs\":{\"enable_thinking\":true}"] {
+            std.test.assert_eq_str(place, request_error(",$place"), "the models answer without a thinking phase here, so enable_thinking can only be false")
+        }
+        // Some apps always send how much effort they want.
+        for effort in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+            for place in ["\"reasoning_effort\":\"$effort\"", "\"chat_template_kwargs\":{\"reasoning_effort\":\"$effort\"}"] { std.test.assert_eq_str(place, request_error(",$place"), "") }
         }
         // Qwen's own ways to say it.
         for off in ["\"reasoning_effort\":\"none\"", "\"reasoning_effort\":\"off\"", "\"reasoning_effort\":null,\"enable_thinking\":null", "\"enable_thinking\":false", "\"chat_template_kwargs\":{\"enable_thinking\":false,\"preserve_thinking\":true}", "\"chat_template_kwargs\":{\"reasoning_effort\":\"off\"}"] {
@@ -148,20 +174,25 @@ test "a request can leave a number open" {
             let opts = api_prompt(talk([("user", "Hi")], "", field), byte_tokenizer()?, base, false)?.options
             assert opts.limit == 100 && opts.seed == .Some(5)
         }
-        assert api_request(",\"seed\":7", base)?.options.seed == .Some(7)
-        assert !request_error(",\"seed\":-2").is_empty()
+        for seed in [7u64, 9007199254740993, std.u64.MAX] { assert api_request(",\"seed\":$seed", base)?.options.seed == .Some(seed) }
+        assert api_prompt(talk([("user", "Hi")], "", "\"max_tokens\":8.0,"), byte_tokenizer()?, base, false)?.options.limit == 8
+        for wrong in ["-2", "2.5", "\"5\"", "true"] {
+            std.test.assert_eq_str(wrong, request_error(",\"seed\":$wrong"), "seed must be a whole number")
+            std.test.assert_eq_str(wrong, request_error(",\"top_k\":$wrong"), "top_k must be a whole number")
+        }
         // No token beyond the best 256 is ever drawn.
-        for case in [("20", 20u64), ("256", 256), ("1000", 256), ("9223372036854775808", 256), ("0", 256), ("-1", 256), ("null", 40)] {
+        for case in [("20", 20u64), ("256", 256), ("1000", 256), ("9223372036854775808", 256), ("18446744073709551616", 256), ("0", 256), ("-0", 256), ("-1", 256), ("40.0", 40), ("null", 40)] {
             std.test.assert_msg(api_request(",\"top_k\":${case.0}")?.options.top_k == case.1, case.0)
         }
-        assert !request_error(",\"top_k\":-2").is_empty() && !request_error(",\"top_k\":2.5").is_empty()
     }
 }
 
 test "the server takes this Mac's own names only, and lists its models" {
-    for host in ["127.0.0.1", "localhost:80", "host.docker.internal", "host.docker.internal:80"] { assert is_local(host, 80) }
-    for host in ["", "example.com", "localhost:81", "host.docker.internal.example.com", "127.0.0.1.example.com:80"] { assert !is_local(host, 80) }
-    let list = model_list(["a", "b\"c"])
+    // A tunnel can have another port at its other end.
+    for host in ["127.0.0.1", "localhost", "localhost:80", "0.0.0.0:80", "[::1]", "[::1]:80", "host.docker.internal", "host.docker.internal:80", "host.containers.internal:80"] { std.test.assert_msg(is_local(host), host) }
+    for host in ["", "example.com", "example.com:80", "localhost.example.com", "localhost:80.example.com", "localhost:80a", "host.docker.internal.example.com", "127.0.0.1.example.com:80", "127.0.0.2", "wiki.internal"] { std.test.assert_msg(!is_local(host), host) }
+    let list = model_list(["a", "b\"c"], 4096)
     let at = std.json.Cursor.new(list).field("data")?
     assert at.index(0)?.field("id")?.as_str()? == "a" && at.index(1)?.field("id")?.as_str()? == "b\"c"
+    assert at.index(1)?.field("limit")?.field("context")?.as_u64()? == 4096
 }

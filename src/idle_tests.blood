@@ -1,22 +1,16 @@
 namespace brunner
 
-test "an idle session asks for its memory, then hands it back once" {
-    provide { std.sys.Host, Idle } {
-        let listener = http.listen(0)?
-        defer std.sys.Net.close_quiet(move listener)
-        let fd = listener.borrow().raw_fd()
-        let asked: u64 = 0
-        let until: Option<u64> = .Some(std.perf.now_ns()+600000000)
-        assert hold_until_input(fd, mut until, || { asked += 1 }) && asked > 0 && until.is_none()
-        // More waiting without work in between, as after a health check.
-        let before = asked
-        assert !hold_until_input(fd, mut until, || { asked += 1 }) && asked == before
-        // Input ends the wait at once, but every wait asks at least once.
-        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
-        defer std.sys.Net.close_quiet(move client)
-        until = .Some(std.perf.now_ns()+KEEP_NS)
-        for i in 1..=3 {
-            assert !hold_until_input(fd, mut until, || { asked += 1 }) && asked == before+i && until.is_some()
-        }
+@tag("slow")
+test "an idle session holds its memory for a while, then hands it back once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            forward(engine, mut s, small_tokens(60, 21))?
+            for _ in 0..3 { assert hold_model(mut s) == .Some(ASK_MS) && s.hold_until.is_some() && !s.experts.resting }
+            s.hold_until = .Some(std.perf.now_ns())
+            assert hold_model(mut s).is_none() && s.hold_until.is_none() && s.experts.resting
+            // More waiting without work in between.
+            s.experts.resting = false
+            assert hold_model(mut s).is_none() && !s.experts.resting
+        })?
     }
 }

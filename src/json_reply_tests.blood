@@ -43,6 +43,8 @@ priv fn check_json_talk(engine: Engine, mut s: Session) needs { std.test.Asserts
         let whole = "$start${reply.text}".trim()
         std.test.assert_eq_str(start, judged(person, whole)?, whole)
         assert reply.finish_reason == "stop"
+        // There is nothing to add to a whole value, so no token runs.
+        assert (sampled_count(reply) == 0) == (start == texts[1])
     }
 
     // The caller hears of every token, even within a character. That is how the
@@ -133,7 +135,7 @@ test "guesses change nothing in a small Qwen4's reply under a schema" {
                     forget(mut s)
                     s.ahead.rest = rest
                     let rng = std.rand.seeded(run)
-                    let reply = generate(engine, t, opts, mut s, mut rng, prompt, [], 0, 0.0, { _ => })?
+                    let reply = generate(engine, t, opts, mut s, mut rng, prompt, [], new_reply(opts, 0), 0.0, { _ => })?
                     assert reply.finish_reason == "stop" && (s.timing.guesses > 0) == (rest == 0)
                     std.test.assert_eq_str("run $run", judged(person, reply.text)?, reply.text)
                     texts.push(reply.text.clone())

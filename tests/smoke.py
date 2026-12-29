@@ -246,7 +246,6 @@ def check_api(port, chat):
         dict(payload, top_p=1.1),
         dict(payload, max_tokens=0),
         dict(payload, max_completion_tokens=4),
-        dict(payload, reasoning_effort="high"),
         dict(payload, chat_template_kwargs={"enable_thinking": True}),
         dict(payload, response_format={"type": "grammar"}),
         dict(payload, response_format=json_format({"type": "text"})),
@@ -262,6 +261,9 @@ def check_api(port, chat):
     request(port, path="/unknown", status=404)
     request(port, payload, status=415, headers={"Content-Type": "text/plain"})
     request(port, payload, status=403, headers={"Host": "example.invalid"})
+    # A tunnel can have another port at its other end.
+    models = request(port, path="/v1/models", headers={"Host": "localhost:1"})
+    assert models["data"][0]["limit"]["context"] > 0
     with (
         contextlib.closing(connect(port, stream)) as conn,
         conn.getresponse() as response,
@@ -279,6 +281,7 @@ def check_api(port, chat):
         store=True,
         top_k=-1,
         seed=-1,
+        reasoning_effort="medium",
     )
     assert request(port, other)["choices"] == result["choices"]
     # A reply goes on from its beginning.
@@ -509,7 +512,40 @@ def check_connections(port):
             assert code == status and (
                 status == 200 or "larger" in reply["error"]["message"]
             )
+    # Others send it in chunks and do not say how long it is.
+    with contextlib.closing(
+        http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    ) as pieces:
+        pieces.request(
+            "POST",
+            "/v1/chat/completions",
+            iter([body[:9], body[9:2000000], body[2000000:]]),
+            {"Content-Type": "application/json"},
+        )
+        assert json.load(pieces.getresponse())["choices"]
     print("Passed broken, silent and slow connections, and a long request")
+
+
+def check_busy(port):
+    """While a reply runs, others hear that the server is there, or wait their turn."""
+    ask = {"messages": [{"role": "user", "content": QUESTION}], "max_tokens": CAP}
+    alone = request(port, ask)["choices"]
+    long = json_format({"type": "string", "minLength": 2000})
+    with contextlib.closing(
+        connect(
+            port, ask | {"response_format": long, "max_tokens": 300, "stream": True}
+        )
+    ) as busy:
+        reply = busy.getresponse()
+        assert reply.readline().startswith(b"data: ")
+        with contextlib.closing(connect(port, ask)) as waiting:
+            for path in ("/health", "/v1/models"):
+                assert request(port, path=path)
+            told = time.monotonic()
+            assert reply.read().endswith(b"data: [DONE]\n\n")
+            assert time.monotonic() - told > 0.1, "the answers waited for the reply"
+            assert json.load(waiting.getresponse())["choices"] == alone
+    print("Passed small questions while a reply runs")
 
 
 def json_format(schema):
@@ -529,12 +565,17 @@ def check_json(port):
         frames = request(port, ask | extra | {"stream": True})
         assert streamed(frames) == (choice["message"]["content"], "stop")
     # A value goes on from its beginning, if it fits so far.
-    begun = [*ask["messages"], {"role": "assistant", "content": '{"city": "Rec'}]
-    rest = request(port, dict(ask, messages=begun))["choices"][0]["message"]
-    check_place(begun[-1]["content"] + rest["content"])
+    begun = [*ask["messages"], choice["message"]]
+    whole = request(port, dict(ask, messages=begun))
+    assert whole["choices"][0]["message"]["content"] == ""
+    assert whole["usage"]["completion_tokens"] == 0
+    for start in ('{"city": "Rec', '{\r\n    "city" :  "Rec'):
+        begun[-1] = {"role": "assistant", "content": start}
+        rest = request(port, dict(ask, messages=begun))["choices"][0]["message"]
+        check_place(start + rest["content"])
     begun[-1] = {"role": "assistant", "content": "Here it is:"}
     refused = request(port, dict(ask, messages=begun), status=400)["error"]
-    assert "not the start of a value" in refused["message"]
+    assert "no reply under the schema starts like that" in refused["message"]
     # The same conversation goes on without a schema.
     turns = [*ask["messages"], choice["message"], {"role": "user", "content": "Why?"}]
     assert request(port, {"messages": turns, "max_tokens": 4})["choices"]
@@ -758,6 +799,7 @@ if __name__ == "__main__":
         check_stops(port)
         check_tools(port)
         check_pictures(port, blind)
+        check_busy(port)
         check_connections(port)
     with server(exe, "--alias", "small,default_model", "--stats") as (port, log):
         check_names(port, log)

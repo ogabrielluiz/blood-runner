@@ -341,8 +341,8 @@ test "a request about a picture opens it once and is answered from what the mode
 
             let first = api_prompt(about_picture(url, [], 1), t, opts, true)?
             assert first.pictures.len() == 1 && first.pictures[0].pixels.is_empty()
-            open_new(mut first, s)?
-            let reply = api_reply(engine, t, first, mut s, 0, { _ => })?
+            let started = start_reply(mut first, s, 0)?
+            let reply = api_reply(engine, t, first, move started, mut s, { _ => })?
             assert reply.cached_tokens == 0 && reply.output_ids.len() == 1
             // Nobody else has to know how the session tells pictures apart.
             for id in reply.input_ids { assert id < engine.model.config.vocab }
@@ -352,25 +352,25 @@ test "a request about a picture opens it once and is answered from what the mode
 
             // The next question, for which the model remembers the picture.
             let next = api_prompt(about_picture(url, [("assistant", "A cat."), ("user", "Are you sure?")], 1), t, opts, true)?
-            open_new(mut next, s)?
+            started = start_reply(mut next, s, 0)?
             assert next.pictures.len() == 1 && next.pictures[0].pixels.is_empty()
-            let more = api_reply(engine, t, next, mut s, 0, { _ => })?
+            let more = api_reply(engine, t, next, move started, mut s, { _ => })?
             assert more.cached_tokens > next.pictures[0].rows*next.pictures[0].cols
             fetch_scores(mut s)
             assert max_difference(s.logits, plain_read(engine.model, next.prompt, [move rows])?) < UNITS_GAP
 
             // A client can ask to read everything again.
             let again = api_prompt(about_picture(url, [], 1).replace("{\"max_tokens\"", "{\"cache_prompt\":false,\"max_tokens\""), t, opts, true)?
-            open_new(mut again, s)?
+            started = start_reply(mut again, s, 0)?
             assert !again.pictures[0].pixels.is_empty()
-            assert api_reply(engine, t, again, mut s, 0, { _ => })?.cached_tokens == 0
+            assert api_reply(engine, t, again, move started, mut s, { _ => })?.cached_tokens == 0
 
             // The damage is in the middle, so only opening the file shows it.
             let pos = s.pos
             let bytes = png.view_of().to_vec()
             bytes[bytes.len()/2] ^= 255
             let broken = api_prompt(about_picture("data:image/png;base64,${std.enc.base64_str(bytes, .Standard)}", [], 1), t, opts, true)?
-            let reason = try { open_new(mut broken, s)?; "" } catch { Problem { message } => message }
+            let reason = try { let _ = start_reply(mut broken, s, 0)?; "" } catch { Problem { message } => message }
             std.test.assert_eq_str("broken", reason, "a picture cannot be read. It must be a PNG, JPEG, WebP, GIF or BMP file")
             assert s.pos == pos
         })?
@@ -394,7 +394,7 @@ priv fn lines_read(t: Tokenizer) -> Vec<(str, u64)> needs { std.sys.Stdio.Captur
 }
 
 test "the command line shows pictures with a prompt, in a chat and with every prompt of a batch" {
-    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         if !can_see() { std.test.skip("no GPU with matrix units") }
         provide { std.sys.Stdio.Capture } { with_seer({ engine, t, f, dir =>
             std.sys.Fs.write_atomic("$dir/one two.png", image.png_encode(test_picture(300, 200, false))?.view_of())?

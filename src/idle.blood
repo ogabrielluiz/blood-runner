@@ -1,36 +1,31 @@
 namespace brunner
 
-priv extern service Idle {
+priv shareable extern service Idle {
     priv fn poll(mut input: std.os.PollFd, count: u32, timeout_ms: i32) -> i32 = "poll";
 }
 
 // macOS drops the model from memory a few seconds after its last command, and
-// the next answer then waits while it comes back. So wait for input while
-// asking for the memory over and over. Like llama.cpp, stop three minutes after
-// the last use, and hand the memory back. Most of it holds experts, which are
-// in the file as well.
+// the next answer then waits while it comes back. So ask for the memory over
+// and over while there is nothing to do. Like llama.cpp, stop three minutes
+// after the last use, and hand the memory back. Most of it holds experts, which
+// are in the file as well.
 priv const KEEP_NS: u64 = 180000000000
-priv const ASK_MS: i32 = 500
+priv const ASK_MS: u64 = 500
 
-priv fn await_input(fd: i32, mut state: Session) needs { Idle, Metal } {
-    let .Some(gpu) = state.gpu else { return }
-    let .Some(set) = gpu.held else { return }
-    if hold_until_input(fd, mut state.hold_until, || { Metal.wire(set) }) {
-        Metal.unwire(set)
-        expert_rest(mut state.experts)
+/// Hold the model in memory before a wait. Return for how long to wait at most
+/// before the next call, or nothing if none is needed.
+priv fn hold_model(mut state: Session) -> Option<u64> needs { Metal } {
+    let .Some(gpu) = state.gpu else { return .None }
+    let .Some(set) = gpu.held else { return .None }
+    let .Some(end) = state.hold_until else { return .None }
+    if std.perf.now_ns() < end {
+        Metal.wire(set)
+        return .Some(ASK_MS)
     }
-}
-
-// Return whether the time is over. That happens once.
-priv fn hold_until_input(fd: i32, mut until: Option<u64>, ask: || -> ()) -> bool needs { Idle } {
-    let .Some(end) = until else { return false }
-    while std.perf.now_ns() < end {
-        // Ask first. Input that is always ready must not starve the hold.
-        ask()
-        if is_ready(fd, ASK_MS) { return false }
-    }
-    until = .None
-    true
+    Metal.unwire(set)
+    expert_rest(mut state.experts)
+    state.hold_until = .None
+    .None
 }
 
 // Whether there is something to read, or a client to accept, within this time.

@@ -137,8 +137,9 @@ priv fn talk(messages: [(str, str)], extra: str = "", limit: str = "\"max_tokens
 priv fn ask(engine: Engine, t: Tokenizer, mut s: Session, body: str, parts: u64 = 1000) -> Completion
     needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
     let request = api_prompt(body, t, Options { capacity: s.capacity }, engine.model.config.qk_norm)?
+    let r = start_reply(mut request, s, std.perf.now_ns())?
     let sent: u64 = 0
-    api_reply(engine, t, request, mut s, 0, { _ =>
+    api_reply(engine, t, request, move r, mut s, { _ =>
         sent += 1
         if sent > parts { fail Problem { message: "the client is gone" } }
     })?

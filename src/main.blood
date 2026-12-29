@@ -12,7 +12,7 @@ priv fn next_line(mut reader: LineReader, mut state: Session) -> Option<str> nee
         if reader.offset == reader.chunk.len() {
             reader.chunk.clear()
             reader.offset = 0
-            await_input(0, mut state)
+            while hold_model(mut state) is .Some(ms) { if is_ready(0, ms.to_i32()) { break } }
             if std.sys.Stdio.read_in(mut reader.chunk)? == 0 {
                 if line.is_empty() { return .None }
                 break
@@ -158,7 +158,7 @@ priv fn load_schema(path: str) -> Schema needs { std.sys.Fs } fails { Problem, s
     }
 }
 
-priv fn run(move opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, blas.Blas, std.Unsafe, Disk, Reader, Metal, Idle, TextSystem } fails { Problem, std.json.Bad, std.sys.IoError, std.os.Errno, std.Malformed, blas.Error } {
+priv fn run(move opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Threads, blas.Blas, std.Unsafe, Disk, Reader, Metal, Idle, TextSystem } fails { Problem, std.json.Bad, std.sys.IoError, std.os.Errno, std.Malformed, blas.Error } {
     if opts.help { std.sys.Stdio.write_out(HELP)?; return }
     if opts.list {
         let models = installed_models()?
@@ -235,7 +235,7 @@ priv fn run(move opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, 
 }
 
 priv fn execute(engine: Engine, move chat: Conversation, tok: Tokenizer, opts: Options, text: str, started: u64)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Threads, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem }
     fails { Problem, std.sys.IoError, std.Malformed, blas.Error } {
     let backend = if opts.metal { "Metal" } else { "CPU" }
     let ms = (std.perf.now_ns()-started).to_f64() / 1000000.0
@@ -247,7 +247,7 @@ priv fn execute(engine: Engine, move chat: Conversation, tok: Tokenizer, opts: O
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, TextSystem, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live, TextSystem, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, blas.cblas.Sys, blas.cblas.Live } {
         try {
             let opts = parse_options(std.os.args())?
             if opts.schema_file is .Some(path) && !opts.help { opts.schema = .Some(load_schema(path)?) }

@@ -256,11 +256,15 @@ priv fn sort_results(mut messages: Vec<Message>) {
 priv fn add_system(opts: Options, form: Form, move messages: Vec<Message>) -> Vec<Message> {
     if !messages.is_empty() && messages[0].role is .System {
         if form == .Qwen35 {
-            while messages.len() > 1 && messages[1].role is .System {
-                let next = messages.remove(1) catch { std.NotFound {} => { break } }
+            let last: u64 = 0
+            while last+1 < messages.len() && messages[last+1].role is .System {
+                last += 1
+                let more = std.mem.take(mut messages[last].parts)
                 messages[0].parts.push(.Text { text: "\n\n" })
-                messages[0].parts.append_move(move next.parts)
+                messages[0].parts.append_move(move more)
             }
+            messages.swap(0, last)
+            messages.drop_front(last)
         }
         return move messages
     }

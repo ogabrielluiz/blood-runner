@@ -9,8 +9,8 @@ priv struct Reply {
     priv guide: Guide
     priv calls: Vec<Call> = []
     priv stage: Stage = .Text
-    // The IDs of its calls start with this number.
-    priv number: u64
+    // When its request came. The IDs of its calls start with this number.
+    priv started: u64
     // Whether it is over without a token for the end.
     priv done: bool = false
 }
@@ -30,21 +30,25 @@ priv enum Output {
     Arguments { index: u64, text: str }
 }
 
-priv fn new_reply(opts: Options, number: u64) -> Reply {
+priv fn new_reply(opts: Options, started: u64) -> Reply {
     let stops: Vec<Stop> = []
     for text in opts.stop { if !text.is_empty() { stops.push(stop_at(text)) } }
-    Reply { text: std.bytes.Bytes.new(), stops: move stops, guide: guide(if opts.schema is .Some(s) { s.root } else { ANYTHING }), number }
+    Reply { text: std.bytes.Bytes.new(), stops: move stops, guide: guide(if opts.schema is .Some(s) { s.root } else { ANYTHING }), started }
 }
 
 /// Go on from the text that the reply begins with. The caller has it already.
 priv fn begin_reply(opts: Options, mut r: Reply, text: str) fails { Problem } {
     let .Some(s) = opts.schema else { return }
-    let value = std.text.trim_start(text)
-    if value.is_empty() { return }
-    if !guide_fits(s, mut r.guide, value) {
-        fail Problem { message: "the reply goes on from the last message, but that is not the start of a value that fits the schema" }
+    guide_take(s, mut r.guide, text, true)?
+    if r.guide.open.is_empty() {
+        fail Problem { message: "the last message is the start of the reply, but no reply under the schema starts like that. Fields come in the order of the schema" }
     }
-    guide_take(s, mut r.guide, value)?
+    if opts.calls is .Some(rules) {
+        if rules.must && !may_call(opts, rules, r) {
+            fail Problem { message: "the last message is the start of a reply under the schema, so this reply cannot be a call of a tool, as tool_choice demands" }
+        }
+    }
+    r.done = guide_closed(r.guide)
 }
 
 priv fn reply_text(r: Reply) -> str { std.text.from_utf8_lossy(r.text) }
@@ -80,7 +84,7 @@ priv fn reply_fits(t: Tokenizer, opts: Options, mut r: Reply, id: u64) -> bool {
 // A text that has to fit a schema would be cut short by a call.
 priv fn may_call(opts: Options, rules: CallRules, r: Reply) -> bool {
     rules.schema.is_some() && match r.stage {
-        .Text => opts.schema.is_none() || r.guide.said.is_empty()
+        .Text => opts.schema.is_none() || guide_waits(r.guide)
         .Call => false
         .Called { .. } => true
     }
@@ -118,7 +122,7 @@ priv fn take_call(s: Schema, rules: CallRules, mut r: Reply, id: u64, piece: [u8
     if id == rules.open {
         // The models have learned to start a new line before a call.
         r.text.truncate(text_end(r.text))
-        r.calls.push(new_call(s, "call_${r.number}_${r.calls.len()}"))
+        r.calls.push(new_call(s, "call_${r.started}_${r.calls.len()}"))
         r.stage = .Call
         return true
     }

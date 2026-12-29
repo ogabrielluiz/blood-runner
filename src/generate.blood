@@ -151,7 +151,7 @@ priv fn turn(engine: Engine, t: Tokenizer, opts: Options, mut chat: Conversation
     errdefer chat.pictures.truncate(chat.pictures.len()-shown.len())
     let prompt = user_prompt(t, opts, chat.said, text, engine.model.config.qk_norm, shown)?
     if prompt.ids.len() < chat.state.capacity { open_pictures(mut chat.pictures, prompt.pictures, known_tokens(chat.state, prompt.ids))? }
-    let reply = generate(engine, t, opts, mut chat.state, mut chat.rng, prompt, chat.pictures, started, load_ms, { news =>
+    let reply = generate(engine, t, opts, mut chat.state, mut chat.rng, prompt, chat.pictures, new_reply(opts, started), load_ms, { news =>
         for part in news { if part is .Text { text: more } { if !opts.json { std.sys.Stdio.write_out(more)? } } }
     })?
     if opts.json { std.sys.Stdio.write_out(std.json.encode(reply))? }
@@ -174,9 +174,9 @@ priv fn print_stats(reply: Completion, state: Session) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("${reply.input_ids.len()} input, ${reply.cached_tokens} cached, ${sampled_count(reply)} sampled • ${reply.ttft_ms.to_u64()} ms first token • $speed tok/s • ${reply.finish_reason}")
 }
 
-// Every token hands its news to emit. There can be none.
+/// Write a reply to the end. Every token hands its news to emit. There can be none.
 priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session, mut rng: std.rand.Rng,
-    prompt: Prompt, pictures: Vec<Picture>, started: u64, load_ms: f64, emit: Vec<Output> -> () fails E
+    prompt: Prompt, pictures: Vec<Picture>, move r: Reply, load_ms: f64, emit: Vec<Output> -> () fails E
 ) -> Completion needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, E } {
     state.timing = GpuTiming {}
     // The GPU knows nothing of penalties.
@@ -192,13 +192,13 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
     state.timing = GpuTiming {}
     let output: Vec<u64> = []
     let stop_id: Option<u64> = .None
-    let first: u64 = 0
-    let last: u64 = 0
-    let step: Vec<u64> = [0]
-    let r = new_reply(opts, started)
-    begin_reply(opts, mut r, prompt.begun)?
+    let first = std.perf.now_ns()
+    let last = first
     let used = used_tokens(opts, prompt.ids)
     for i in 0..budget {
+        // The start of a reply, which the request can bring, may be all of it.
+        if r.done { break }
+        if i > 0 { forward(engine, mut state, output.view_of()[i-1..i])? }
         let id = next_token(t, opts, mut state, used, mut rng, mut r) catch {
             // After scores that are no numbers, nothing in the state is sound.
             Problem { message } => { forget(mut state); fail Problem { message } }
@@ -213,11 +213,6 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
         if is_penalized(opts) { use_token(mut used, id) }
         output.push(id)
         emit(reply_news(mut r, opts, false))?
-        if r.done { break }
-        if i+1 < budget {
-            step[0] = id
-            forward(engine, mut state, step)?
-        }
     }
     let rest = reply_news(mut r, opts, true)
     if !rest.is_empty() { emit(rest)? }
@@ -225,7 +220,7 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
     let finish = if stopped || r.done { if r.calls.is_empty() { "stop" } else { "tool_calls" } } else if budget < opts.limit { "context" } else { "length" }
     let count = output.len() + if stopped { 1 } else { 0 }
     let elapsed = last - first
-    let ttft_ms = (first-started).to_f64() / 1000000.0
+    let ttft_ms = (first-r.started).to_f64() / 1000000.0
     let tps: f64 = if elapsed == 0 || count < 2 { 0.0 } else { (count-1).to_f64() * 1000000000.0 / elapsed.to_f64() }
     Completion {
         text: reply_text(r)

@@ -1,7 +1,9 @@
 namespace brunner
 
-// A single session owns the working set. Use nonblocking client sockets
-// with bounded waits so abandoned local connections do not lock it up.
+// Two threads share the work. The doorman hears the clients, and answers at
+// once what needs no model. The other one has the model with its single session,
+// and writes the replies one after the other. Clients can keep neither of them
+// waiting for long: their sockets do not block, and every wait has an end.
 priv fn send_bytes(fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let tx = std.bytes.Bytes.new()
     tx.push_str(text)
@@ -38,9 +40,12 @@ priv fn send_json(to: Client, status: str, body: str) needs { std.sys.Net, std.s
     send_head(to, status, "Content-Type: application/json; charset=utf-8\r\nContent-Length: ${body.len()}\r\n", body)?
 }
 
+priv fn error_body(kind: str, reason: str, code: str = "null") -> str {
+    "{\"error\":{\"type\":\"$kind\",\"code\":$code,\"message\":${std.json.encode(reason)}}}"
+}
+
 priv fn reject(to: Client, status: str, reason: str, code: str = "null") needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let kind = if status.starts_with("5") { "server_error" } else { "invalid_request_error" }
-    send_json(to, status, "{\"error\":{\"type\":\"$kind\",\"code\":$code,\"message\":${std.json.encode(reason)}}}")?
+    send_json(to, status, error_body("invalid_request_error", reason, code))?
 }
 
 priv fn chunk(fd: std.os.Fd, meta: str, delta: str, finish: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
@@ -62,24 +67,25 @@ priv fn check_client(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoErro
 priv fn break_off(to: Client, opts: Options, stream: bool, reason: str)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     if opts.stats { std.sys.Stdio.eprintln("generation interrupted: $reason") }
-    if stream {
-        send_bytes(to.fd, "data: {\"error\":{\"message\":${std.json.encode(reason)}}}\n\ndata: [DONE]\n\n")?
-    } else { reject(to, "500 Internal Server Error", reason)? }
+    let body = error_body("server_error", reason)
+    if stream { send_bytes(to.fd, "data: $body\n\ndata: [DONE]\n\n")? } else { send_json(to, "500 Internal Server Error", body)? }
 }
 
 priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { std.sys.IoError } {
     let start = std.perf.now_ns()
-    let request = try {
+    // Some leave before it is their turn.
+    check_client(to.fd)?
+    let (request, begun) = try {
         let asked = api_prompt(body, t, opts, engine.model.config.qk_norm)?
         if asked.prompt.ids.len() >= opts.capacity {
             // Apps look for this code or for OpenAI's words, and shorten the conversation then.
-            let reason = "This model's maximum context length is ${opts.capacity} tokens, and the messages do not fit. Shorten them, or start the server with a larger --ctx"
+            let reason = "This model's maximum context length is ${opts.capacity} tokens, and the messages with their tools do not fit. Shorten them, or start the server with a larger --ctx"
             reject(to, "400 Bad Request", reason, "\"context_length_exceeded\"")?
             return
         }
-        open_new(mut asked, s)?
-        move asked
+        let r = start_reply(mut asked, s, start)?
+        (move asked, move r)
     } catch {
         Problem { message } => { reject(to, "400 Bad Request", message)?; return }
         std.json.Bad { at, expected, .. } => { reject(to, "400 Bad Request", "expected $expected near byte $at")?; return }
@@ -93,15 +99,12 @@ priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Optio
         send_head(to, "200 OK", "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n")?
         chunk(to.fd, meta, r#"{"role":"assistant","content":""}"#, "null")?
     }
-    let reply = api_reply(engine, t, request, mut s, start, { news =>
+    let reply = api_reply(engine, t, request, move begun, mut s, { news =>
         // Text can wait for a long time until it is clear what it belongs to.
         if !stream || news.is_empty() { check_client(to.fd)? } else { for part in news { chunk(to.fd, meta, api_delta(part), "null")? } }
     }) catch {
         Problem { message } => { break_off(to, opts, stream, message)?; return }
-        std.sys.IoError { .. } => {
-            if opts.stats { std.sys.Stdio.eprintln("the client left") }
-            return
-        }
+        std.sys.IoError { kind, path } => { fail std.sys.IoError { kind, path } }
         _ => { break_off(to, opts, stream, "inference failed")?; return }
     }
     let finish = if reply.finish_reason == "context" { "\"length\"" } else { "\"${reply.finish_reason}\"" }
@@ -117,12 +120,14 @@ priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Optio
     }
 }
 
-// Containers reach this Mac as host.docker.internal.
-priv fn is_local(host: str, port: u16) -> bool {
-    for name in ["127.0.0.1", "localhost", "host.docker.internal"] {
-        if host == name || host == "$name:$port" { return true }
-    }
-    false
+// Whether an address is one of this Mac. Containers and virtual machines use the
+// last four. A tunnel can have any port at its other end.
+priv fn is_local(place: str) -> bool {
+    let end = place.len()
+    while end > 0 && std.text.is_ascii_digit(place.byte(end-1)) { end -= 1 }
+    let name = if end > 0 && place.byte(end-1) == ':' { place[0..end-1] } else { place }
+    let known: Vec<str> = ["localhost", "127.0.0.1", "[::1]", "0.0.0.0", "host.docker.internal", "host.containers.internal", "host.lima.internal", "host.orb.internal"]
+    known.contains(name)
 }
 
 // Web sites must not use the model behind the back of the person who visits
@@ -130,29 +135,19 @@ priv fn is_local(host: str, port: u16) -> bool {
 // The addresses of those do not start with http.
 priv fn may_ask(origin: str) -> bool {
     let at = std.text.find(origin, "://") catch { std.NotFound {} => { return false } }
-    if origin[0..at] != "http" && origin[0..at] != "https" { return at > 0 }
-    let place = origin[at+3..origin.len()]
-    for name in ["localhost", "127.0.0.1", "[::1]"] {
-        if place == name { return true }
-        if place.starts_with("$name:") { return std.text.find_byte_from(place, name.len()+1, { b => !std.text.is_ascii_digit(b) }).is_none() }
-    }
-    false
+    if origin[0..at] == "http" || origin[0..at] == "https" { is_local(origin[at+3..origin.len()]) } else { at > 0 }
 }
 
-priv fn model_list(names: Vec<str>) -> str {
-    let models: Vec<str> = []
-    for name in names { models.push("{\"id\":${std.json.encode(name)},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\"}") }
+// Goose finds the size of the context here. Where llama.cpp has it, Hermes Agent
+// would find it too, and not start with less than 64,000 tokens.
+priv fn model_list(names: Vec<str>, context: u64) -> str {
+    let models: Vec<str> = names.map({ name => "{\"id\":${std.json.encode(name)},\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"limit\":{\"context\":$context}}" })
     "{\"object\":\"list\",\"data\":[${std.text.join(models, ",")}]}"
 }
 
-priv fn waits_for_word(data: [u8], head: http.RequestHead) -> bool {
-    let word = http.header(data, head, "expect") catch { std.NotFound {} => { return false } }
-    word.len == 12 && std.bytes.eq_ignore_ascii_case(data, word.off.to_u64(), word.off.to_u64()+12, "100-continue")
-}
-
 // Other programs do not say where they are from, but every page does.
-priv fn admit(fd: std.os.Fd, data: [u8], req: http.WireRequest, port: u16) -> Client fails { Problem } {
-    if !is_local(std.text.ascii_lower_str(http.request_header(req, data, "host") ?? ""), port) {
+priv fn admit(fd: std.os.Fd, data: [u8], req: http.WireRequest) -> Client fails { Problem } {
+    if !is_local(std.text.ascii_lower_str(http.request_header(req, data, "host") ?? "")) {
         fail Problem { message: "this server only answers to names of this Mac, such as localhost" }
     }
     let page = http.request_header(req, data, "origin")
@@ -162,105 +157,191 @@ priv fn admit(fd: std.os.Fd, data: [u8], req: http.WireRequest, port: u16) -> Cl
 
 // Refuse a request before all of it is there. A page can read why, if its
 // header is.
-priv fn cut_off(fd: std.os.Fd, data: [u8], port: u16, status: str, reason: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+priv fn cut_off(fd: std.os.Fd, data: [u8], status: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let scanned: u64 = 0
     let to = Client { fd }
-    if http.next_head(data, mut scanned, http.ConnLimits { max_head: MOST_HEAD, max_body: std.u64.MAX }) is .Whole { head, .. } {
-        to = admit(fd, data, http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, port) catch { Problem { .. } => Client { fd } }
+    if http.next_head(data, mut scanned, http.ConnLimits { max_head: MOST_HEAD }) is .Whole { head, .. } {
+        to = admit(fd, data, http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }) catch { Problem { .. } => Client { fd } }
     }
-    reject(to, status, reason)?
+    let (words, reason) = match status {
+        408 => ("Request Timeout", "request timed out")
+        413 => ("Content Too Large", "the request is larger than ${MOST_REQUEST/1048576} MiB")
+        _ => ("Request Rejected", "unsupported or malformed HTTP request")
+    }
+    reject(to, "$status $words", reason)?
 }
 
-priv fn respond(fd: std.os.Fd, data: [u8], req: http.WireRequest, port: u16, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { std.sys.IoError } {
-    let to = admit(fd, data, req, port) catch {
-        Problem { message } => { reject(Client { fd }, "403 Forbidden", message)?; return }
+/// A request for a reply: the page that asks, if one does, and where its body
+/// is in what the client sent.
+priv struct Chat {
+    priv page: Option<str>
+    priv body: std.bytes.Span
+}
+
+// Answer a request, unless it is for the model.
+priv fn respond(fd: std.os.Fd, data: [u8], req: http.WireRequest, models: str) -> Option<Chat>
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let to = admit(fd, data, req) catch {
+        Problem { message } => { reject(Client { fd }, "403 Forbidden", message)?; return .None }
     }
     let path = http.path(data, req.head)
     match req.head.method {
         // This is how a browser finds out whether a page may ask.
         .Options => {
-            let names = http.request_header(req, data, "access-control-request-headers") ?? ""
-            send_head(to, "204 No Content", "Access-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: $names\r\nAccess-Control-Max-Age: 7200\r\n")?
+            let lines = http.request_header(req, data, "access-control-request-headers") ?? ""
+            send_head(to, "204 No Content", "Access-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: $lines\r\nAccess-Control-Max-Age: 7200\r\n")?
         }
         .Get if path == "/health" => { send_json(to, "200 OK", r#"{"status":"ok"}"#)? }
-        .Get if path == "/v1/models" => { send_json(to, "200 OK", model_list(opts.names))? }
+        .Get if path == "/v1/models" => { send_json(to, "200 OK", models)? }
         .Post if path == "/v1/chat/completions" => {
             let mime = std.text.ascii_lower_str(http.request_header(req, data, "content-type") ?? "")
-            if mime != "application/json" && !mime.starts_with("application/json;") {
-                reject(to, "415 Unsupported Media Type", "send an application/json request")?
-                return
-            }
-            answer(to, data[req.body.off..req.body.off+req.body.len], engine, t, opts, mut s)?
+            if mime == "application/json" || mime.starts_with("application/json;") { return .Some(Chat { page: to.page, body: req.body }) }
+            reject(to, "415 Unsupported Media Type", "send an application/json request")?
         }
-        _ => { reject(to, "404 Not Found", "unknown route")? }
+        _ => { reject(to, "404 Not Found", "unknown route. This server has /v1/chat/completions, /v1/models and /health")? }
     }
+    .None
 }
 
 priv const MOST_HEAD: u64 = 16384
 // A request brings all pictures of its conversation.
 priv const MOST_REQUEST: u64 = 268435456
 
-priv fn handle_one(fd: std.os.Fd, listener: std.os.Fd, port: u16, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError } {
-    let rx = std.bytes.Bytes.new()
+// Hear out a client. Only a request for the model is left without an answer.
+priv fn hear(fd: std.os.Fd, listener: std.os.Fd, models: str, mut rx: std.bytes.Bytes) -> Option<Chat>
+    needs { std.sys.Net, std.sys.Clock, Idle } fails { std.sys.IoError } {
     let scanned: u64 = 0
-    let greeted = false
+    let head: Option<http.RequestHead> = .None
+    // Where the body starts, and how much of it is known.
+    let start: u64 = 0
+    let size: u64 = 0
+    let chunks = http.ChunkedDecoder.new()
     let opened = std.sys.Clock.now()
     let heard = opened
-    let limits = http.ConnLimits { max_head: MOST_HEAD, max_body: MOST_REQUEST }
     while true {
         let now = std.sys.Clock.now()
         // A request has ten seconds to arrive. While others wait, its client
         // may not be silent for longer than two. Some stop for one second
         // between the header and the body.
         if now >= opened + 10000000000 || now >= heard + 2000000000 && is_ready(listener.borrow().raw_fd(), 0) {
-            cut_off(fd, rx.view_of(), port, "408 Request Timeout", "request timed out")?
-            return
+            cut_off(fd, rx, 408)?
+            return .None
         }
         let received = std.sys.Net.recv_upto(fd, mut rx, 1048576) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => { let _ = is_ready(fd.borrow().raw_fd(), 100); continue }
             _ => ?
         }
-        if received == 0 { return }
+        if received == 0 { return .None }
         heard = std.sys.Clock.now()
-        let data = rx.view_of()
-        match http.next_request_with_limits(data, mut scanned, limits) {
-            .More => {
-                if !greeted && http.next_head(data, mut scanned, limits) is .Whole { head, .. } {
-                    greeted = true
+        if head.is_none() {
+            match http.next_head(rx, mut scanned, http.ConnLimits { max_head: MOST_HEAD }) {
+                .More => { continue }
+                .Refused { status, .. } => { cut_off(fd, rx, status)?; return .None }
+                .Whole { head: found, end } => {
+                    if found.content_length > MOST_REQUEST { cut_off(fd, rx, 413)?; return .None }
                     // Before a long body, curl waits for this word, or else for a second.
-                    if waits_for_word(data, head) { send_bytes(fd, "HTTP/1.1 100 Continue\r\n\r\n")? }
+                    if found.expect_continue && rx.len() == end { send_bytes(fd, "HTTP/1.1 100 Continue\r\n\r\n")? }
+                    head = .Some(found)
+                    start = end
+                    size = found.content_length
                 }
-                continue
             }
-            .Refused { status, .. } => {
-                let reason = if status == 413 { "the request is larger than ${MOST_REQUEST/1048576} MiB" } else { "unsupported or malformed HTTP request" }
-                cut_off(fd, data, port, "$status Request Rejected", reason)?
-                return
-            }
-            .Whole { req } => { respond(fd, data, req, port, engine, t, opts, mut s)?; return }
         }
+        let .Some(found) = head else { continue }
+        let whole = rx.len() >= start+size
+        if found.chunked {
+            // This closes the gaps between the chunks.
+            let _ = http.ChunkedDecoder.feed_in_place(mut chunks, mut rx, start, mut size, MOST_REQUEST, 2*MOST_REQUEST) catch {
+                http.BadReply { .. } => { cut_off(fd, rx, 400)?; return .None }
+                http.BodyTooLarge { .. } => { cut_off(fd, rx, 413)?; return .None }
+            }
+            whole = chunks.is_done()
+        }
+        if whole { return respond(fd, rx, http.WireRequest { head: found, body: std.bytes.Span { off: start.to_u32(), len: size.to_u32() } }, models)? }
     }
+    .None
 }
 
-priv fn serve(port: u16, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { Problem, std.sys.IoError } {
-    let listener = http.listen(port) catch {
-        std.sys.IoError { .. } => { fail Problem { message: "cannot listen on port $port. Is it in use? Try another one, or --serve 0 for a free one" } }
-    }
-    defer std.sys.Net.close_quiet(move listener)
-    let bound = std.sys.Net.local_port(listener)?
-    std.sys.Stdio.eprintln("Blood Runner listening on http://127.0.0.1:$bound/v1")
+// Who waits for the model, with all that the client sent.
+priv linear struct Guest {
+    priv fd: std.os.Fd
+    priv data: std.bytes.Bytes
+    priv chat: Chat
+}
+
+priv linear struct Door {
+    priv listener: std.os.Fd
+    // The answer to who asks for the models.
+    priv models: str
+    priv guests: std.sync.Sink<Guest>
+}
+
+// How many requests can wait for the model. The doorman hears nobody else until
+// there is room again.
+priv const MOST_GUESTS: u64 = 64
+
+priv fn mind_door(move door: Door) needs { std.sys.Net, std.sys.Clock, Idle } {
+    let Door { listener, models, guests } = move door
     while true {
-        await_input(listener.borrow().raw_fd(), mut s)
-        // This also fails for a client that has gone before its turn came.
+        // This also fails for a client that has gone already.
         let fd = std.sys.Net.accept_nonblocking(listener) catch {
             std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(2)); continue }
         }
-        defer std.sys.Net.close_quiet(move fd)
-        handle_one(fd, listener, bound, engine, t, opts, mut s) catch {
-            std.sys.IoError { .. } => { continue }
+        let data = std.bytes.Bytes.new()
+        let heard = hear(fd, listener, models, mut data) catch { std.sys.IoError { .. } => .None }
+        let .Some(chat) = heard else { std.sys.Net.close_quiet(move fd); continue }
+        match guests.send(Guest { fd: move fd, data: move data, chat: move chat }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => { turn_away(move item) }
         }
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Sink.release(move guests)
+}
+
+priv fn turn_away(move guest: Guest) needs { std.sys.Net } {
+    let Guest { fd, .. } = move guest
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve(port: u16, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Threads, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { Problem } {
+    let listener = http.listen(port) catch {
+        std.sys.IoError { .. } => { fail Problem { message: "cannot listen on port $port. Is it in use? Try another one, or --serve 0 for a free one" } }
+    }
+    let bound = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => port }
+    let guests: std.sync.Channel<Guest> = std.sync.Channel.new(MOST_GUESTS)
+    let door = Door { listener: move listener, models: model_list(opts.names, opts.capacity), guests: guests.sink() }
+    match std.sys.Thread.spawn(move door, std.sys.Thread.Options {}, { move door => mind_door(move door) }) {
+        .Ok(doorman) => {
+            std.sys.Stdio.eprintln("Blood Runner listening on http://127.0.0.1:$bound/v1")
+            while true { serve_next(guests, engine, t, opts, mut s) }
+            std.sys.Thread.join(move doorman)
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Door { listener, guests: sink, .. } = move arg
+            std.sys.Net.close_quiet(move listener)
+            std.sync.Sink.release(move sink)
+        }
+    }
+    std.sync.Channel.close_drain(move guests, { move guest => turn_away(move guest) })
+    fail Problem { message: "cannot start a second thread" }
+}
+
+// Wait for a request to the model, and answer it. After a while without one,
+// look after the model's memory and come back.
+priv fn serve_next(guests: std.sync.Channel<Guest>, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } {
+    let ms = hold_model(mut s) ?? 60000
+    match guests.recv_timeout(ms*1000000) {
+        .Ok(guest) => {
+            let Guest { fd, data, chat } = move guest
+            answer(Client { fd, page: chat.page }, data.view_span(chat.body), engine, t, opts, mut s) catch {
+                std.sys.IoError { .. } => { if opts.stats { std.sys.Stdio.eprintln("the client left") } }
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => {}
     }
 }

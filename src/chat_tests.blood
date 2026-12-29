@@ -441,10 +441,10 @@ D
 }
 
 test "system messages can stand anywhere" {
-    let messages = r#"[{"role":"system","content":"Be brief."},{"role":"developer","content":"Today is Monday."},{"role":"user","content":"Hi"},{"role":"system","content":"Be kind."}]"#
-    let apart = "«im_start»system\nBe brief.«im_end»\n«im_start»system\nToday is Monday.«im_end»\n"
+    let messages = r#"[{"role":"system","content":"Be brief."},{"role":"developer","content":"Today is Monday."},{"role":"system","content":"It rains."},{"role":"user","content":"Hi"},{"role":"system","content":"Be kind."}]"#
+    let apart = "«im_start»system\nBe brief.«im_end»\n«im_start»system\nToday is Monday.«im_end»\n«im_start»system\nIt rains.«im_end»\n"
     // Qwen3.5 has only learned to see one of them at the start.
-    let joined = "«im_start»system\nBe brief.\n\nToday is Monday.«im_end»\n"
+    let joined = "«im_start»system\nBe brief.\n\nToday is Monday.\n\nIt rains.«im_end»\n"
     let rest = "«im_start»user\nHi«im_end»\n«im_start»system\nBe kind.«im_end»\n«im_start»assistant\n"
     let expected: Vec<(Form, str)> = [
         (.Qwen2, "$apart$rest")
@@ -455,7 +455,7 @@ test "system messages can stand anywhere" {
     provide { TextSystem } {
         for item in expected { std.test.assert_eq_str("messages", prompt_text(item.0, "{\"messages\":$messages}")?, item.1) }
         let tools = prompt_text(.Qwen35, "{\"messages\":$messages,\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\"}}]}")?
-        assert tools.contains("\n\nBe brief.\n\nToday is Monday.«im_end»\n«im_start»user\nHi") && tools.starts_with("«im_start»system\n# Tools\n")
+        assert tools.contains("\n\nBe brief.\n\nToday is Monday.\n\nIt rains.«im_end»\n«im_start»user\nHi") && tools.starts_with("«im_start»system\n# Tools\n")
     }
 }
 

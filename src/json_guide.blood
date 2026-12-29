@@ -93,6 +93,9 @@ priv fn guide(shape: u64) -> Guide {
 
 priv fn moved(r: Reading, place: Place) -> Reading { Reading { place, ..r.clone() } }
 
+/// Whether nothing but white space has come.
+priv fn guide_waits(g: Guide) -> bool { std.Vec.any(g.open, { r => r.place is .Start }) }
+
 /// Whether the reply is a whole value as it stands.
 priv fn guide_done(g: Guide) -> bool {
     for r in g.open { if r.place is .End { return true } }
@@ -117,9 +120,11 @@ priv fn guide_fits(s: Schema, mut g: Guide, piece: [u8]) -> bool {
     (g.starts[i] ?? false) && guide_tries(s, mut g, piece, true)
 }
 
-/// Go on with a token that fits.
-priv fn guide_take(s: Schema, mut g: Guide, piece: [u8]) fails { Problem } {
-    if read_piece(s, mut g, piece) is .Crowded {
+/// Go on with a token that fits, or with the start of a reply that a request
+/// brought. That can have any white space of JSON. If it does not fit, there is
+/// no way left to read the reply.
+priv fn guide_take(s: Schema, mut g: Guide, piece: [u8], given: bool = false) fails { Problem } {
+    if read_piece(s, mut g, piece, given) is .Crowded {
         fail Problem { message: "the schema leaves more than $MOST_READINGS ways to read the reply" }
     }
     std.mem.swap(mut g.open, mut g.trial)
@@ -153,19 +158,19 @@ priv fn cuts_pattern(s: Schema, r: Reading) -> bool {
     !patterns.is_empty() && !(letters.letter is .Whole)
 }
 
-priv fn read_piece(s: Schema, mut g: Guide, piece: [u8]) -> Outcome {
+priv fn read_piece(s: Schema, mut g: Guide, piece: [u8], given: bool = false) -> Outcome {
     g.crowded = false
     g.trial.clear()
     g.trial.append_cloned(g.open)
     for b in piece {
         g.said.push(b)
         g.next.clear()
-        let blank = b == ' ' || b == '\n' || b == '\t'
-        let gap = next_gap(g.gap, b)
+        let blank = b == ' ' || b == '\n' || b == '\t' || given && b == '\r'
+        let gap: Option<u64> = if given { .Some(0) } else { next_gap(g.gap, b) }
         g.gap = 0
         for i in 0..g.trial.len() {
             let r = g.trial[i]
-            let waiting = if blank { in_gap(s, r) } else { Option.None<Reading> }
+            let waiting = if blank { in_gap(s, r, given) } else { Option.None<Reading> }
             if waiting is .Some(w) {
                 if gap is .Some(n) {
                     g.gap = n
@@ -187,8 +192,9 @@ priv fn next_gap(gap: u64, b: u8) -> Option<u64> {
 }
 
 // Where a reading stands after white space, if some can come here.
-priv fn in_gap(s: Schema, r: Reading) -> Option<Reading> {
+priv fn in_gap(s: Schema, r: Reading, given: bool) -> Option<Reading> {
     match r.place {
+        .Start | .Colon { .. } | .After { .. } if given => .Some(r.clone())
         .Open | .Comma { .. } | .Value { .. } | .Closing => .Some(r.clone())
         .After { next } => if may_close(s.shapes[r.shape], next) { .Some(moved(r, .Closing)) } else { .None }
         // After a call comes a token of its own.

@@ -120,9 +120,32 @@ test "a conversation that is too long is counted to its end" {
     provide { TextSystem } {
         // Every byte is a token here, and what the template adds takes 97. The second text is as long as a large file.
         for size in [1000u64, 1200000] {
-            let count = api_prompt(talk([("user", std.text.repeat("a", size))]), byte_tokenizer()?, Options { capacity: 64 }, false)?.prompt.ids.len()
-            std.test.assert_msg(count == size+97, "$count of ${size+97}")
+            let prompt = api_prompt(talk([("user", std.text.repeat("a", size))]), byte_tokenizer()?, Options { capacity: size }, false)?.prompt
+            std.test.assert_msg(prompt.ids.len() == size+97, "${prompt.ids.len()} of ${size+97}")
+            assert (too_long(prompt, size+97) ?? "").contains("maximum context length is ${size+97} tokens. However, your messages and tools resulted in ${size+97} tokens")
+            assert too_long(prompt, size+98).is_none()
         }
+        // Nothing that fits has more than 4000 bytes here, in one text or in several. So the rest is not counted.
+        let part = std.text.repeat("a", 3000)
+        let long: Vec<Vec<(str, str)>> = [[("user", "$part$part")], [("user", "Hi"), ("tool", part.clone()), ("tool", part.clone())]]
+        for said in long {
+            let prompt = api_prompt(talk(said), byte_tokenizer()?, Options { capacity: 1000 }, false)?.prompt
+            let count = prompt.ids.len()
+            std.test.assert_msg(count >= 4000 && count < 4020, "$count tokens")
+            assert (too_long(prompt, 1000) ?? "").contains("resulted in ~$count tokens or more, so the prompt is too long")
+            assert too_long(prompt, std.u64.MAX).is_some()
+        }
+    }
+}
+
+test "a prompt that fits is read to its end, however long its text is" {
+    // The iota with three signs has seven bytes when all of them stand apart, and two when they are joined. No other
+    // character becomes that much shorter. Sixteen in a row are the longest entry of this vocabulary.
+    let t = gg_tokenizer(words_file("qwen2"), 264)?
+    provide { TextSystem } {
+        let prompt = api_prompt(talk([("user", std.text.repeat("\u{1fbe}\u{308}\u{301}", 16*900))]), t, Options { capacity: 1000 }, false)?.prompt
+        std.test.assert_msg(prompt.ids.len() == 900+97, "${prompt.ids.len()} tokens")
+        assert too_long(prompt, 1000).is_none()
     }
 }
 

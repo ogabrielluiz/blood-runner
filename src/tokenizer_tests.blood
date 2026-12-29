@@ -13,6 +13,57 @@ test "Qwen split preserves spaces, unicode, contractions, digit boundaries" {
     assert start == text.len()
 }
 
+// The head of a GGUF file. Its vocabulary has the bytes, an iota with three signs, two, four, eight and sixteen of
+// them, and the control tokens.
+priv fn words_file(pre: str) -> GgufHead {
+    let words: Vec<str> = Vec.filled(256, "")
+    let bytes = byte_alphabet()
+    for code in 0..bytes.len() { if bytes[code] < 256 { words[bytes[code]] = std.text.from_scalar(code.to_u32()) } }
+    let pairs: Vec<str> = ["${words[0xce]} ${words[0x90]}"]
+    words.push("${words[0xce]}${words[0x90]}")
+    for i in 256..260 {
+        pairs.push("${words[i]} ${words[i]}")
+        words.push("${words[i]}${words[i]}")
+    }
+    for name in ["<|endoftext|>", "<|im_start|>", "<|im_end|>"] { words.push(name.clone()) }
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(5)
+    for pair in [("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", pre.clone())] {
+        push_text(mut b, pair.0)
+        b.push_u32_le(8)
+        push_text(mut b, pair.1)
+    }
+    push_text(mut b, "tokenizer.ggml.token_type")
+    b.push_u32_le(9)
+    b.push_u32_le(5)
+    b.push_u64_le(words.len())
+    for i in 0..words.len() { b.push_u32_le(if i < 261 { 1 } else { 3 }) }
+    for list in [("tokenizer.ggml.tokens", move words), ("tokenizer.ggml.merges", move pairs)] {
+        push_text(mut b, list.0)
+        b.push_u32_le(9)
+        b.push_u32_le(8)
+        b.push_u64_le(list.1.len())
+        for text in list.1 { push_text(mut b, text) }
+    }
+    while b.len()%32 != 0 { b.push_byte(0) }
+    let size = b.len()
+    GgufHead { bytes: b.view_of().to_vec(), size }
+}
+
+test "the tokenizers before Qwen4 join letters with their accents, also from a GGUF file" {
+    provide { TextSystem } {
+        for case in [("qwen2", "\u{e9}"), ("qwen4", "e\u{301}")] {
+            let t = gg_tokenizer(words_file(case.0), 264)?
+            let bytes = encode(t, "e\u{301}", false)?.map({ id => id.to_u8() })
+            std.test.assert_eq_str(case.0, std.text.from_utf8_lossy(bytes), case.1)
+            assert t.longest == 32
+        }
+    }
+}
+
 test "GPT byte alphabet is a bijection including spaces and newlines" {
     let a = byte_alphabet()
     let seen: Vec<bool> = Vec.filled(256, false)

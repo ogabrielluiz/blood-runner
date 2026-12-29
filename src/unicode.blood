@@ -1,7 +1,7 @@
 namespace brunner
 
-// The Hugging Face tokenizer requests NFC, while GGUF's Qwen splitter
-// sees the original byte stream.
+// The tokenizers before Qwen4 want text in Unicode's form C (NFC), where a letter
+// and its accent are one character.
 @repr(transparent) @derive(Copy)
 priv struct CfString { priv raw: u64 }
 
@@ -17,10 +17,26 @@ priv extern service TextSystem {
     priv fn release(text: CfString) = "CFRelease";
 }
 
-priv fn nfc(text: str) -> str needs { TextSystem } fails { Problem } {
-    if text.is_empty() || std.text.is_ascii(text) { return text.clone() }
+/// Join letters with the accents that follow them. The system does that well, but
+/// moves the rest of the text each time. So it gets one piece after the other, and
+/// each ends where a letter with all its accents ends.
+priv fn nfc(text: str, piece: u64 = 4096) -> str needs { TextSystem } fails { Problem } {
+    let joined = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.text.floor_char_boundary(text, from+piece)
+        if end < text.len() { end = std.text.next_grapheme(text, end) }
+        joined.push(compose(text[from..end].clone())?)
+        from = end
+    }
+    move joined
+}
+
+priv fn compose(text: str) -> str needs { TextSystem } fails { Problem } {
+    if std.text.is_ascii(text) { return text.clone() }
     let utf8: u32 = 0x08000100
-    let .Some(raw) = TextSystem.create(.None, text, utf8, 0) else {
+    // The system drops the mark U+FEFF at the start of a text, so a NUL goes first.
+    let .Some(raw) = TextSystem.create(.None, "\u{0}$text", utf8, 0) else {
         fail Problem { message: "cannot read Unicode input" }
     }
     defer TextSystem.release(raw)
@@ -29,7 +45,8 @@ priv fn nfc(text: str) -> str needs { TextSystem } fails { Problem } {
     }
     defer TextSystem.release(value)
     TextSystem.normalize(value, 2)
-    cf_text(value)?
+    let joined = cf_text(value)?
+    joined[1..joined.len()].clone()
 }
 
 priv fn cf_text(value: CfString) -> str needs { TextSystem } fails { Problem } {
@@ -49,5 +66,25 @@ test "NFC keeps emoji and NULs and composes Portuguese accents" {
     provide { TextSystem } {
         assert nfc("café com açúcar 🌎")? == "café com açúcar 🌎"
         assert nfc("a\u{0}b")? == "a\u{0}b"
+        // Some programs put this mark at the start of a file.
+        assert nfc("\u{feff}é")? == "\u{feff}é"
+    }
+}
+
+test "a text is composed in pieces, which changes nothing but the time" {
+    // Accents, also in the wrong order, then Korean and Japanese.
+    let apart = "c\u{327}a\u{303}o s\u{307}\u{323} q\u{307}\u{323}\u{e9}\u{301} \u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}, \u{304b}\u{3099}\u{30cf}\u{309a}\u{feff}🌎\n"
+    let whole = "\u{e7}\u{e3}o \u{1e69} q\u{323}\u{307}\u{e9}\u{301} \u{d55c}\u{ae00}, \u{304c}\u{30d1}\u{feff}🌎\n"
+    provide { TextSystem } {
+        for size in 1..apart.len()+2 {
+            std.test.assert_eq_str("pieces of $size bytes", nfc("$apart$apart", size)?, "$whole$whole")
+        }
+        // In one piece, each of these texts takes seconds. The second has no space or line break.
+        for case in [("e\u{301}", "\u{e9}"), ("\u{304b}\u{3099}。", "\u{304c}。")] {
+            let start = std.perf.now_ns()
+            assert nfc(std.text.repeat(case.0, 400000))? == std.text.repeat(case.1, 400000)
+            let took = (std.perf.now_ns()-start)/1000000
+            std.test.assert_msg(took < 1000, "$took ms for ${case.1}")
+        }
     }
 }

@@ -10,9 +10,15 @@ priv struct ApiPrompt {
     priv include_usage: bool
 }
 
-// A conversation that is too long is counted to its end, so that apps and people
-// learn how much too long it is. Beyond this many tokens that no longer matters.
-priv const MOST_COUNTED: u64 = 4000000
+/// What a client hears if the prompt does not fit. LangChain looks for "prompt is
+/// too long", Crush for both numbers, and others for the first words, which are
+/// OpenAI's.
+priv fn too_long(prompt: Prompt, capacity: u64) -> Option<str> {
+    let size = prompt.ids.len()
+    if size < capacity && !prompt.more { return .None }
+    let count = if prompt.more { "~$size tokens or more" } else { "$size tokens" }
+    .Some("This model's maximum context length is $capacity tokens. However, your messages and tools resulted in $count, so the prompt is too long. Shorten them, or start the server with a larger --ctx")
+}
 
 /// HTTP requests always bring all their history. The session finds out which
 /// part of it the model has already read.
@@ -70,7 +76,11 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     let tools = read_tools(t, form, j)?
     opts.calls = move tools.rules
     sort_results(mut messages)
-    let prompt = chat_prompt(t, form, tools.shown, add_system(opts, form, move messages), MOST_COUNTED)?
+    // A conversation that is too long is counted, so that apps and people learn how much too long it is.
+    // But no prompt that fits has more text than this: joining letters with their accents makes a text
+    // less than four times shorter.
+    let room = 4*t.longest*base.capacity
+    let prompt = chat_prompt(t, form, tools.shown, add_system(opts, form, move messages), room)?
     ApiPrompt {
         model
         options: move opts

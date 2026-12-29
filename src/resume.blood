@@ -12,6 +12,9 @@ priv const TAIL: u64 = 256
 /// from it, in ascending order.
 priv struct Prompt {
     priv ids: Vec<u64>
+    // The prompt is too long in any case. Something was left out, so its number of
+    // tokens is only roughly known.
+    priv more: bool = false
     priv marks: Vec<u64> = []
     // Where the reply starts, with the tokens that introduce it.
     priv reply: u64 = 0

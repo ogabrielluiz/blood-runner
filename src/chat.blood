@@ -116,14 +116,20 @@ priv struct Writer {
     priv ids: Vec<u64> = []
     priv text: str = ""
     priv pictures: Vec<Shown> = []
-    // With this many tokens the prompt is too long, and the rest does not matter.
-    priv most: u64
+    // How many more bytes of text to read. The token of a picture counts as one.
+    // If there are more than that, the prompt is too long, and the rest does not
+    // matter.
+    priv room: u64
+    priv more: bool = false
 }
 
 priv fn cut(t: Tokenizer, mut w: Writer) needs { TextSystem } fails { Problem } {
-    if w.text.is_empty() { return }
-    if w.ids.len() < w.most { w.ids.append_copy(encode(t, w.text, false)?) }
-    w.text = ""
+    let text = std.mem.take(mut w.text)
+    if text.is_empty() || w.more { return }
+    let end = std.text.floor_char_boundary(text, w.room)
+    w.ids.append_copy(encode(t, text[0..end].clone(), false)?)
+    w.more = end < text.len()
+    w.room -= end
 }
 
 priv fn put(t: Tokenizer, mut w: Writer, id: u64) needs { TextSystem } fails { Problem } {
@@ -155,12 +161,16 @@ priv fn write_parts(t: Tokenizer, form: Form, mut w: Writer, parts: Vec<Content>
 
 priv fn write_picture(t: Tokenizer, mut w: Writer, shown: Shown) needs { TextSystem } fails { Problem } {
     let .Some(token) = next_special(t, "<|image_pad|>", 0) else { fail Problem { message: "this model has no tokens for pictures" } }
-    if w.ids.len() >= w.most { return }
+    let size = shown.rows*shown.cols
+    cut(t, mut w)?
+    w.more = w.more || size > w.room
+    if w.more { return }
+    w.room -= size
     write(t, mut w, "<|vision_start|>")?
     let place = shown
     place.at = w.ids.len()
     w.pictures.push(place)
-    for _ in 0..shown.rows*shown.cols { w.ids.push(picture_token(token.1, shown.tag)) }
+    for _ in 0..size { w.ids.push(picture_token(token.1, shown.tag)) }
     write(t, mut w, "<|vision_end|>")?
 }
 
@@ -176,10 +186,10 @@ priv fn end_message(t: Tokenizer, mut w: Writer) needs { TextSystem } fails { Pr
     cut(t, mut w)?
 }
 
-/// Turn a conversation into tokens, up to the start of the reply. This stops as
-/// soon as there are too many.
-priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Message>, most: u64) -> Prompt needs { TextSystem } fails { Problem } {
-    let w = Writer { most }
+/// Turn a conversation into tokens, up to the start of the reply. This reads at
+/// most `room` bytes of text.
+priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Message>, room: u64) -> Prompt needs { TextSystem } fails { Problem } {
+    let w = Writer { room }
     let first = write_rules(t, form, tools, messages, mut w)?
     let asked = last_question(messages)
     let system = w.ids.len()
@@ -190,7 +200,7 @@ priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Mes
     for i in first..whole {
         let m = messages[i]
         let at = w.ids.len()
-        if at >= most { break }
+        if w.more { break }
         if asked == .Some(i) { user = at }
         if m.role is .Tool && form != .Qwen4 { write_result(t, form, messages, i, mut w)? } else {
             // Only in its work on the last question, Qwen3.5 still sees that it did not think.
@@ -208,7 +218,7 @@ priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Mes
     cut(t, mut w)?
     let seen: u64 = 0
     for shown in w.pictures { seen = shown.at+shown.rows*shown.cols }
-    Prompt { ids: move w.ids, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, begun: move begun, pictures: move w.pictures }
+    Prompt { ids: move w.ids, more: w.more, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, begun: move begun, pictures: move w.pictures }
 }
 
 // The last message that the user wrote. Some clients send the results of tools

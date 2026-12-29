@@ -577,36 +577,59 @@ test "a conversation that is too long is not read to its end" {
     let words: Vec<Content> = []
     let said: Vec<Message> = []
     let calls: Vec<ToolCall> = []
-    let views: Vec<Content> = []
+    let results: Vec<Message> = []
     let tools: Vec<str> = []
+    let views: Vec<Content> = []
     for i in 0..200 {
-        words.push(.Text { text: "These are the words of one part of the message." })
-        said.push(text_message(.User, "These are the words of one message."))
-        calls.push(ToolCall { id: "$i", name: "look", arguments: "{\"place\":\"over there\"}" })
-        views.push(.Picture { shown: Shown { index: i, rows: 8, cols: 8, tag: i+1 } })
-        tools.push("{\"name\":\"tool $i\",\"description\":\"This does something.\"}")
+        words.push(.Text { text: "これは一つの部分です。" })
+        said.push(text_message(.User, "これは一つの文章です。"))
+        calls.push(ToolCall { id: "$i", name: "look", arguments: "{\"place\":\"あそこ\"}" })
+        results.push(text_message(.Tool, "これは一つの結果です。"))
+        tools.push("{\"name\":\"tool $i\",\"description\":\"これは道具です。\"}")
+        views.push(.Text { text: "これは一つの絵です。" })
+        views.push(.Picture { shown: Shown { index: i, rows: 8, cols: 8-i%3*3, tag: i+1 } })
     }
     let short = text_message(.User, "Hi")
     let long: Vec<(str, Vec<str>, Vec<Message>)> = [
         ("parts", [], [Message { role: .User, parts: move words }]),
         ("messages", [], move said),
         ("calls", [], [short.clone(), Message { role: .Assistant, parts: [], calls: move calls }, short.clone()]),
-        ("pictures", [], [Message { role: .User, parts: move views }]),
+        ("results", [], move results),
         ("tools", move tools, [short.clone()]),
+        ("pictures", [], [Message { role: .User, parts: move views }]),
     ]
     provide { TextSystem } {
         for form in FORMS {
             let t = form_tokenizer(form)?
+            let .Some(start) = next_special(t, "<|vision_start|>", 0) else { fail Problem { message: "no token before a picture" } }
             for item in long {
-                // For the other models these are one text, and that has a limit of its own.
-                if form != .Qwen4 && (item.0 == "parts" || item.0 == "tools") { continue }
-                let whole = chat_prompt(t, form, item.1, item.2, 1000000)?.ids.len()
-                let read = chat_prompt(t, form, item.1, item.2, 1000)?.ids.len()
-                let early = whole > 5000 && read >= 1000 && read < 2000
-                std.test.assert_eq_str("what is read of the ${item.0}", if early { "a part" } else { "$read of $whole" }, "a part")
+                let whole = chat_prompt(t, form, item.1, item.2, 1000000)?
+                assert !whole.more
+                let all = content(whole.ids)
+                // A character has three bytes and a picture up to 64 tokens, and none of them is read in part.
+                let most = if item.0 == "pictures" { 64 } else { 3 }
+                for step in 0..20 {
+                    let room = 3000+7*step
+                    let part = chat_prompt(t, form, item.1, item.2, room)?
+                    let read = content(part.ids)
+                    let label = "$room bytes of the ${item.0}, ${read.len()} read"
+                    std.test.assert_msg(part.more && read.len() <= room && read.len()+most > room, label)
+                    std.test.assert_msg(read == all.slice(0, read.len()), label)
+                    // The other messages would bring at least two control tokens each.
+                    if item.2.len() == 200 { std.test.assert_msg(part.ids.len() < room+200, "$label, ${part.ids.len()} tokens") }
+                    let starts = part.ids.filter({ id => id == start.1 }).len()
+                    std.test.assert_msg(starts == part.pictures.len(), "$label, $starts starts of ${part.pictures.len()} pictures")
+                }
             }
         }
     }
+}
+
+// The tokens of texts, where every byte is one, and of pictures, without the control tokens between them.
+priv fn content(ids: Vec<u64>) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for id in ids { if id < 256 || id != plain(id) { kept.push(id) } }
+    move kept
 }
 
 test "pictures stand in a conversation where the model expects them" {

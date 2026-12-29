@@ -78,11 +78,8 @@ priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Optio
     check_client(to.fd)?
     let (request, begun) = try {
         let asked = api_prompt(body, t, opts, engine.model.config.qk_norm)?
-        let size = asked.prompt.ids.len()
-        if size >= opts.capacity {
-            // Apps look for this code, for OpenAI's words or for "prompt is too long", and shorten
-            // the conversation then.
-            let reason = "This model's maximum context length is ${opts.capacity} tokens. However, your messages and tools resulted in $size tokens, so the prompt is too long. Shorten them, or start the server with a larger --ctx"
+        if too_long(asked.prompt, opts.capacity) is .Some(reason) {
+            // Many apps look for this code, and then shorten the conversation.
             reject(to, "400 Bad Request", reason, "\"context_length_exceeded\"")?
             return
         }

@@ -58,7 +58,7 @@ printf 'Reply with OK only.\nWhat is 2 + 2?\n' | ./blood-runner --metal --batch 
 
 - In `--chat`, a line is a message. `/image FILE` shows a picture with the next one, `/reset` forgets the conversation and `/exit` closes it. For a prompt with several lines use `--stdin`. `--batch` answers each line on its own, with one JSON object per line, and skips empty ones. A line that has no reply, for example because it is too long, gives an object with an `error`, and the others go on.
 - The most likely token wins by default. `--temperature` turns on random choices. They differ each time, unless you give a `--seed`. `--top-k`, `--top-p` and `--min-p` leave out unlikely tokens, and `--presence-penalty`, `--frequency-penalty` and `--repetition-penalty` can make a model repeat itself less. Qwen recommends `--temperature 0.7 --top-p 0.8 --top-k 20 --presence-penalty 1.5` for Qwen4 without thinking, and `--temperature 1 --top-k 20 --presence-penalty 2` for Qwen3.5.
-- A reply can take the rest of the context. With `--raw` and no schema, it ends after 128 tokens. `-n` sets another limit.
+- A reply can take the rest of the context, or with `--raw` and no schema up to 128 tokens of it. `-n` sets another limit.
 - `--stop TEXT` ends a reply before this text. It can be given several times.
 - `--stats` writes timings to stderr, and `--json` puts them next to the text and the token IDs. The time to the first token includes reading the prompt, but not loading the model.
 - `./blood-runner --help` lists all options.

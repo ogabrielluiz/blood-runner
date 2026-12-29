@@ -185,5 +185,6 @@ priv fn gg_tokenizer(head: GgufHead, size: u64) -> Tokenizer fails { Problem } {
         let pair = gg_next_string(data, mut pos)?
         register_merge(mut v, split_merge(pair)?)?
     }
-    finish_tokenizer(move v, false, pre == "qwen4", pre == "qwen4")?
+    // The file does not say that the older tokenizers want text in Unicode's form C (NFC).
+    finish_tokenizer(move v, pre == "qwen2", pre == "qwen4", pre == "qwen4")?
 }

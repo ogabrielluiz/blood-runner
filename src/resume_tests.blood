@@ -101,7 +101,7 @@ priv fn byte_tokenizer() -> Tokenizer fails { Problem } {
     }
     for name in ["<|endoftext|>", "<|im_start|>", "<|im_end|>"] { pieces.push(std.bytes.of_str(name)) }
     Tokenizer {
-        normalize_input: false, trim_chat: false
+        normalize_input: false, trim_chat: false, longest: 1
         pieces: move pieces, single: move single, merges: Map.new(), scanner: splitter()?
         special: [256, 257, 258], end_text: 256, start_msg: 257, end_msg: 258
     }

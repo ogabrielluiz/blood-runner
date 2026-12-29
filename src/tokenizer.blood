@@ -45,6 +45,8 @@ priv struct Merge { priv rank: u64, priv id: u64 }
 
 priv struct Tokenizer {
     priv normalize_input: bool
+    // The most bytes that a token stands for.
+    priv longest: u64
     priv trim_chat: bool
     priv qwen4: bool = false
     priv whole: Map<str, u64> = Map.new()
@@ -140,8 +142,11 @@ priv fn finish_tokenizer(move v: Vocabulary, normalize_input: bool, combining: b
             whole.insert(move word, i)
         }
     }
+    let longest: u64 = 0
+    for piece in v.pieces { longest = std.num.max(longest, piece.len()) }
     Tokenizer {
         normalize_input
+        longest
         qwen4
         whole: move whole
         pieces: move v.pieces
@@ -272,7 +277,6 @@ priv fn ordinary(t: Tokenizer, bytes: [u8], mut work: Work, mut out: Vec<u64>) f
 }
 
 priv fn encode(t: Tokenizer, text: str, allow_special: bool) -> Vec<u64> needs { TextSystem } fails { Problem } {
-    if text.len() > 16777216 { fail Problem { message: "a text of the prompt exceeds 16 MiB" } }
     if t.normalize_input && !std.text.is_ascii(text) {
         let normalized = nfc(text)?
         return encode_bytes(t, normalized, allow_special)?

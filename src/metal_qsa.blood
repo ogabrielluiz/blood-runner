@@ -39,6 +39,9 @@ priv fn qsa_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, c
     }
 }
 
+// The kernel that can choose among 32 pools for each of so many words.
+priv fn select_kernel(words: u64) -> str { if words > 256 { "qsa_select_long" } else { "qsa_select" } }
+
 priv fn qsa_index_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, cap: u64, batch: u64) -> SparseIndex
     needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
     let weights: Vec<GpuIndexer> = []
@@ -59,7 +62,7 @@ priv fn qsa_index_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u
         scores: gpu_buffer(d, batch*(cap/4))?
         pool: gpu_pipeline(d, lib, "qsa_pool")?
         score: gpu_pipeline(d, lib, "qsa_score")?
-        select: gpu_pipeline(d, lib, "qsa_select")?
+        select: gpu_pipeline(d, lib, select_kernel((cap+127)/128))?
     }
 }
 

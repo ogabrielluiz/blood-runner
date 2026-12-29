@@ -54,7 +54,8 @@ inline uint sum_before(uint value, threadgroup uint *totals, uint sg, uint lane)
 // scores have the same ordering as unsigned integers. Compact in time
 // order and resolve ties by earliest position; never admit a future key.
 // Leave the result as a list of pools and as one bit for each pool. A thread
-// owns a radix bucket, then a word for 32 pools, so there can be 8,192.
+// owns a radix bucket, then a run of words for 32 pools each.
+template <uint WORDS>
 kernel void qsa_select(device const uint *all [[buffer(0)]], device uint *selected [[buffer(1)]],
                        device uint *chosen [[buffer(2)]], constant uint *p [[buffer(5)]],
                        uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -62,7 +63,7 @@ kernel void qsa_select(device const uint *all [[buffer(0)]], device uint *select
     if (count <= 512) return;
     device const uint *scores = all + t*p[1];
     threadgroup atomic_uint buckets[256];
-    threadgroup uint cutoff, needed, totals[8], above[256], equal[256];
+    threadgroup uint cutoff, needed, totals[8], above[WORDS], equal[WORDS];
     if (tid == 0) { cutoff = 0; needed = 512; }
     uint mask = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -90,12 +91,25 @@ kernel void qsa_select(device const uint *all [[buffer(0)]], device uint *select
         if (lane == 0) { above[w] = more; equal[w] = same; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint ties = tid < words ? equal[tid] : 0, left = popcount(ties);
-    const uint earlier = sum_before(left, totals, sg, lane);
-    for (const uint keep = needed-min(needed, earlier); left > keep; --left) ties &= ~(1u << (31-clz(ties)));
-    uint word = (tid < words ? above[tid] : 0) | ties;
-    device uint *out = selected + t*512 + sum_before(popcount(word), totals, sg, lane);
-    if (tid < words) chosen[t*p[2]+tid] = word;
-    for (; word; word &= word-1) *out++ = tid*32+ctz(word);
+    const uint run = (words+255)/256, first = min(tid*run, words), end = min(first+run, words);
+    uint left = 0, taken = 0;
+    for (uint w = first; w < end; ++w) left += popcount(equal[w]);
+    uint keep = needed-min(needed, sum_before(left, totals, sg, lane));
+    for (uint w = first; w < end; ++w) {
+        uint ties = equal[w], n = popcount(ties);
+        for (; n > keep; --n) ties &= ~(1u << (31-clz(ties)));
+        keep -= n;
+        above[w] |= ties;
+        taken += popcount(above[w]);
+    }
+    device uint *out = selected + t*512 + sum_before(taken, totals, sg, lane);
+    for (uint w = first; w < end; ++w) {
+        chosen[t*p[2]+w] = above[w];
+        for (uint word = above[w]; word; word &= word-1) *out++ = w*32+ctz(word);
+    }
 }
+// For contexts of 32,768 and 262,144 tokens. A group that needs less memory
+// leaves room for others.
+template [[host_name("qsa_select")]] kernel void qsa_select<256>(device const uint *, device uint *, device uint *, constant uint *, uint, uint);
+template [[host_name("qsa_select_long")]] kernel void qsa_select<2048>(device const uint *, device uint *, device uint *, constant uint *, uint, uint);
 """

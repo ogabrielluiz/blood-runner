@@ -101,6 +101,9 @@ priv struct Options {
     priv frequency_penalty: f32 = 0.0
     priv repetition_penalty: f32 = 1.0
     priv seed: Option<u64> = .None
+    priv effort: Effort = .Off
+    // Whether Qwen4 sees what it thought before the last question.
+    priv old_thoughts: bool = true
 }
 
 // The value after the flag that was just read.

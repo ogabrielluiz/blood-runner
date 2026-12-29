@@ -21,6 +21,8 @@ priv struct Prompt {
     // The text that the reply begins with, if the request brought one.
     priv begun: str = ""
     priv pictures: Vec<Shown> = []
+    // Whether it ends where the model starts to think.
+    priv thinks: bool = false
 }
 
 // Leave a copy of the state after this many tokens of the sequence.

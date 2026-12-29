@@ -1,0 +1,194 @@
+namespace brunner
+
+// The expected prompts come from the same templates as those of the other
+// conversations.
+
+priv const THOUGHTFUL: str = r#"[{"role":"user","content":"A"},{"role":"assistant","reasoning_content":"\nOld <tool_call>.\n","content":"B"},{"role":"user","content":"C"},{"role":"assistant","reasoning_content":"New é.\n\nMore.","content":null,"tool_calls":[{"id":"a","type":"function","function":{"name":"clock","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"12"},{"role":"assistant","content":"Again.","tool_calls":[{"id":"b","type":"function","function":{"name":"clock","arguments":"{}"}}]},{"role":"tool","tool_call_id":"b","content":"13"}]"#
+
+test "earlier thoughts stand where the model expects them" {
+    let expected: Vec<(Form, str)> = [
+        (.Qwen3, r#"«im_start»user
+A«im_end»
+«im_start»assistant
+B«im_end»
+«im_start»user
+C«im_end»
+«im_start»assistant
+«think»
+New é.
+
+More.
+«/think»
+
+«tool_call»
+{"name": "clock", "arguments": {}}
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+12
+«/tool_response»«im_end»
+«im_start»assistant
+Again.
+«tool_call»
+{"name": "clock", "arguments": {}}
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+13
+«/tool_response»«im_end»
+«im_start»assistant
+«think»
+"#)
+        (.Qwen35, r#"«im_start»user
+A«im_end»
+«im_start»assistant
+B«im_end»
+«im_start»user
+C«im_end»
+«im_start»assistant
+«think»
+New é.
+
+More.
+«/think»
+
+«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+12
+«/tool_response»«im_end»
+«im_start»assistant
+«think»
+
+«/think»
+
+Again.
+
+«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»user
+«tool_response»
+13
+«/tool_response»«im_end»
+«im_start»assistant
+«think»
+"#)
+        (.Qwen4, r#"«im_start»system
+Reasoning effort is set to high.«im_end»
+«im_start»user
+A«im_end»
+«im_start»assistant
+«think»Old <tool_call>.«/think»B«im_end»
+«im_start»user
+C«im_end»
+«im_start»assistant
+«think»New é.
+
+More.«/think»«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»tool
+12
+«im_end»
+«im_start»assistant
+«think»«/think»Again.«tool_call»
+<function=clock>
+</function>
+«/tool_call»«im_end»
+«im_start»tool
+13
+«im_end»
+«im_start»assistant
+«think»"#)
+    ]
+    provide { TextSystem } {
+        let effort = ",\"reasoning_effort\":"
+        for item in expected {
+            let form = item.0
+            let high = item.1.clone()
+            std.test.assert_eq_str("high", prompt_text(form, "{\"messages\":$THOUGHTFUL$effort\"high\"}")?, high)
+            // Without a thinking phase, only the ends of the prompt differ.
+            let off = high.replace("set to high", "set to off")
+            off.push(if form == .Qwen4 { "«/think»" } else { "\n«/think»\n\n" })
+            std.test.assert_eq_str("off", prompt_text(form, "{\"messages\":$THOUGHTFUL}")?, off)
+            // Other servers have another name for the same field.
+            std.test.assert_eq_str("name", prompt_text(form, "{\"messages\":${THOUGHTFUL.replace("reasoning_content", "reasoning")}}")?, off)
+        }
+        // Qwen4 can do without the thoughts from before the last question.
+        let short = expected[2].1.replace("Old <tool_call>.", "")
+        for place in [",\"preserve_thinking\":false", ",\"chat_template_kwargs\":{\"preserve_thinking\":false}"] {
+            std.test.assert_eq_str(place, prompt_text(.Qwen4, "{\"messages\":$THOUGHTFUL$effort\"high\"$place}")?, short)
+        }
+        for level in [("low", "low"), ("xhigh", "xhigh"), ("medium", "high"), ("max", "xhigh")] {
+            std.test.assert_eq_str(level.0, prompt_text(.Qwen4, "{\"messages\":$THOUGHTFUL$effort\"${level.0}\"}")?, expected[2].1.replace("set to high", "set to ${level.1}"))
+        }
+    }
+}
+
+test "a reply that has begun is past its thoughts" {
+    provide { TextSystem } {
+        for thoughts in ["", "Hm."] {
+            let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"A\"},{\"role\":\"assistant\",\"reasoning_content\":\"$thoughts\",\"content\":\"So\"}],\"reasoning_effort\":\"low\"}"
+            for form in [Form.Qwen3, Form.Qwen35] {
+                std.test.assert_eq_str(thoughts, prompt_text(form, body)?, "«im_start»user\nA«im_end»\n«im_start»assistant\n«think»\n$thoughts\n«/think»\n\nSo")
+            }
+            std.test.assert_eq_str(thoughts, prompt_text(.Qwen4, body)?, "«im_start»system\nReasoning effort is set to low.«im_end»\n«im_start»user\nA«im_end»\n«im_start»assistant\n«think»$thoughts«/think»So")
+        }
+    }
+}
+
+// How much the model thinks for a request with these fields, or why it is refused.
+priv fn effort_for(extra: str, usual: Effort = .Off, form: Form = .Qwen4) -> str needs { TextSystem } {
+    try {
+        let t = form_tokenizer(form)?
+        let request = api_prompt(talk([("user", "Hi")], extra), t, Options { effort: usual }, form != .Qwen2)?
+        assert request.prompt.thinks == (request.options.effort != .Off)
+        effort_name(request.options.effort)
+    } catch {
+        Problem { message } => message
+        std.json.Bad { expected, .. } => "expected $expected"
+    }
+}
+
+test "a request says how much the model thinks" {
+    provide { TextSystem } {
+        for case in [
+            ("", "off"), ("\"reasoning_effort\":null,\"enable_thinking\":null", "off")
+            ("\"reasoning_effort\":\"none\"", "off"), ("\"reasoning_effort\":\"off\"", "off"), ("\"reasoning_effort\":\"minimal\"", "low")
+            ("\"reasoning_effort\":\"low\"", "low"), ("\"reasoning_effort\":\"medium\"", "high"), ("\"reasoning_effort\":\"high\"", "high")
+            ("\"reasoning_effort\":\"xhigh\"", "xhigh"), ("\"reasoning_effort\":\"max\"", "xhigh"), ("\"reasoning_effort\":\"ultra\"", "xhigh")
+            ("\"enable_thinking\":true", "high"), ("\"enable_thinking\":false", "off"), ("\"enable_thinking\":true,\"reasoning_effort\":\"low\"", "low")
+            // A no counts more than the rest.
+            ("\"enable_thinking\":false,\"reasoning_effort\":\"high\"", "off"), ("\"enable_thinking\":true,\"reasoning_effort\":\"none\"", "off")
+            ("\"reasoning_effort\":\"\"", "unknown reasoning_effort ''. It can be none, low, high or xhigh"), ("\"reasoning_effort\":\"lots\"", "unknown reasoning_effort 'lots'. It can be none, low, high or xhigh")
+            ("\"reasoning_effort\":2", "expected str"), ("\"enable_thinking\":\"yes\"", "expected bool")
+        ] {
+            let comma = if case.0.is_empty() { "" } else { "," }
+            std.test.assert_eq_str(case.0, effort_for("$comma${case.0}"), case.1)
+            std.test.assert_eq_str(case.0, effort_for(",\"chat_template_kwargs\":{${case.0}}"), case.1)
+        }
+        std.test.assert_eq_str("both", effort_for(",\"reasoning_effort\":\"high\",\"chat_template_kwargs\":{\"enable_thinking\":false}"), "off")
+        std.test.assert_eq_str("both", effort_for(",\"enable_thinking\":true,\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}"), "xhigh")
+        // The command line can have another habit.
+        for case in [("", "low"), (",\"enable_thinking\":true", "low"), (",\"enable_thinking\":false", "off"), (",\"reasoning_effort\":\"none\"", "off"), (",\"reasoning_effort\":\"xhigh\"", "xhigh")] {
+            std.test.assert_eq_str(case.0, effort_for(case.0, .Low), case.1)
+        }
+        // Qwen2.5 has not learned to think. Some apps always name an effort.
+        for case in [("", "off"), (",\"reasoning_effort\":\"high\"", "off"), (",\"enable_thinking\":true", "this model does not think, so enable_thinking can only be false")] {
+            std.test.assert_eq_str(case.0, effort_for(case.0, .Off, .Qwen2), case.1)
+        }
+        // A limit of none is a no, too.
+        for name in ["thinking_budget", "thinking_token_budget", "thinking_budget_tokens", "reasoning_budget_tokens"] {
+            std.test.assert_eq_str(name, effort_for(",\"reasoning_effort\":\"low\",\"$name\":0"), "off")
+            std.test.assert_eq_str(name, effort_for(",\"reasoning_effort\":\"low\",\"$name\":100"), "low")
+            std.test.assert_eq_str(name, effort_for(",\"$name\":100"), "off")
+            std.test.assert_eq_str(name, effort_for(",\"$name\":\"a\""), "$name must be a whole number")
+        }
+    }
+}

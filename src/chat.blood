@@ -20,6 +20,8 @@ priv enum Content {
 priv struct Message {
     priv role: Role
     priv parts: Vec<Content>
+    // What the model thought before it.
+    priv thoughts: str = ""
     priv calls: Vec<ToolCall> = []
     // The ID of the call that this is the result of.
     priv call: str = ""
@@ -40,7 +42,6 @@ priv fn message_words(m: Message) -> str {
     std.text.join(m.parts.map({ part => match part { .Text { text } => text.clone(), .Picture { .. } => "\u{fffc}" } }), "")
 }
 
-priv const QWEN4_EFFORT: str = "Reasoning effort is set to off."
 priv const DEFAULT_SYSTEM: str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
 
 // What the models read around the list of tools.
@@ -188,9 +189,9 @@ priv fn end_message(t: Tokenizer, mut w: Writer) needs { TextSystem } fails { Pr
 
 /// Turn a conversation into tokens, up to the start of the reply. This reads at
 /// most `room` bytes of text.
-priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Message>, room: u64) -> Prompt needs { TextSystem } fails { Problem } {
+priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, messages: Vec<Message>, room: u64) -> Prompt needs { TextSystem } fails { Problem } {
     let w = Writer { room }
-    let first = write_rules(t, form, tools, messages, mut w)?
+    let first = write_rules(t, form, opts.effort, tools, messages, mut w)?
     let asked = last_question(messages)
     let system = w.ids.len()
     let user: u64 = 0
@@ -202,23 +203,27 @@ priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Mes
         let at = w.ids.len()
         if w.more { break }
         if asked == .Some(i) { user = at }
-        if m.role is .Tool && form != .Qwen4 { write_result(t, form, messages, i, mut w)? } else {
-            // Only in its work on the last question, Qwen3.5 still sees that it did not think.
-            write_message(t, form, m, form == .Qwen35 && i >= (asked ?? 0), mut w)?
-        }
+        if m.role is .Tool && form != .Qwen4 { write_result(t, form, messages, i, mut w)? }
+        else { write_message(t, form, m, thoughts_shown(form, opts, m, i >= (asked ?? 0)), mut w)? }
         if m.role is .System && system == at { system = w.ids.len() }
     }
     let reply = w.ids.len()
-    open_reply(t, form, mut w, true)?
+    open_message(t, form, mut w, "assistant")?
     let begun = ""
+    let thinks = false
     if whole < messages.len() {
-        begun = message_words(messages[whole])
-        write_parts(t, form, mut w, messages[whole].parts)?
-    }
+        let m = messages[whole]
+        if form != .Qwen2 { write_thoughts(t, form, mut w, m.thoughts)? }
+        begun = message_words(m)
+        write_parts(t, form, mut w, m.parts)?
+    } else if opts.effort != .Off {
+        open_thoughts(t, form, mut w)?
+        thinks = true
+    } else if form != .Qwen2 { write_thoughts(t, form, mut w, "")? }
     cut(t, mut w)?
     let seen: u64 = 0
     for shown in w.pictures { seen = shown.at+shown.rows*shown.cols }
-    Prompt { ids: move w.ids, more: w.more, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, begun: move begun, pictures: move w.pictures }
+    Prompt { ids: move w.ids, more: w.more, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, begun: move begun, pictures: move w.pictures, thinks }
 }
 
 // The last message that the user wrote. Some clients send the results of tools
@@ -293,7 +298,7 @@ priv fn user_prompt(t: Tokenizer, opts: Options, said: Vec<Message>, text: str, 
     let form = chat_form(t, qwen3)
     let messages = said.clone()
     messages.push(user_message(text, pictures))
-    chat_prompt(t, form, [], add_system(opts, form, move messages), std.u64.MAX)?
+    chat_prompt(t, form, opts, [], add_system(opts, form, move messages), std.u64.MAX)?
 }
 
 priv fn user_message(text: str, pictures: Vec<Shown>) -> Message {
@@ -305,10 +310,10 @@ priv fn user_message(text: str, pictures: Vec<Shown>) -> Message {
 // Write what comes before the conversation: the tools, how much to think, and
 // for most models the first system message with them. Return how many messages
 // this takes.
-priv fn write_rules(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Message>, mut w: Writer) -> u64 needs { TextSystem } fails { Problem } {
+priv fn write_rules(t: Tokenizer, form: Form, effort: Effort, tools: Vec<str>, messages: Vec<Message>, mut w: Writer) -> u64 needs { TextSystem } fails { Problem } {
     if form == .Qwen4 {
         open_message(t, form, mut w, "system")?
-        w.text.push(QWEN4_EFFORT)
+        w.text.push("Reasoning effort is set to ${effort_name(effort)}.")
         cut(t, mut w)?
         if !tools.is_empty() {
             for text in ["\n\n", "$JSON_TOOLS\n"] { write(t, mut w, text)?; cut(t, mut w)? }
@@ -337,11 +342,12 @@ priv fn write_rules(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Mes
     if given { 1 } else { 0 }
 }
 
-priv fn write_message(t: Tokenizer, form: Form, m: Message, recent: bool, mut w: Writer) needs { TextSystem } fails { Problem } {
+priv fn write_message(t: Tokenizer, form: Form, m: Message, thoughts: Option<str>, mut w: Writer) needs { TextSystem } fails { Problem } {
     let parts = m.parts.clone()
     if form == .Qwen35 || form == .Qwen4 && m.role is .Assistant { trim_ends(mut parts) }
     if m.role is .Assistant {
-        open_reply(t, form, mut w, recent)?
+        open_message(t, form, mut w, "assistant")?
+        if thoughts is .Some(text) { write_thoughts(t, form, mut w, text)? }
     } else {
         open_message(t, form, mut w, match m.role { .System => "system", .Tool => "tool", _ => "user" })?
     }
@@ -353,14 +359,6 @@ priv fn write_message(t: Tokenizer, form: Form, m: Message, recent: bool, mut w:
     }
     if m.role is .Tool { w.text.push("\n") }
     end_message(t, mut w)?
-}
-
-// The start of a message from the model. These models do not think here. They
-// have learned to see that before a reply, and Qwen4 before each of its messages.
-priv fn open_reply(t: Tokenizer, form: Form, mut w: Writer, shown: bool) needs { TextSystem } fails { Problem } {
-    open_message(t, form, mut w, "assistant")?
-    if form == .Qwen4 { write(t, mut w, "<think></think>")? }
-    else if shown && form != .Qwen2 { write(t, mut w, "<think>\n\n</think>\n\n")? }
 }
 
 // Results that follow each other share a message of the user.

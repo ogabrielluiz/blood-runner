@@ -1,0 +1,82 @@
+namespace brunner
+
+/// How much a model thinks before it answers. Qwen4 has learned these levels.
+/// Other models only think or do not.
+@derive(Copy, Eq)
+priv enum Effort { Off, Low, High, XHigh }
+
+priv fn effort_name(effort: Effort) -> str {
+    match effort { .Off => "off", .Low => "low", .High => "high", .XHigh => "xhigh" }
+}
+
+// OpenAI has more words than Qwen4 has levels.
+priv fn effort_of(word: str) -> Option<Effort> {
+    match word {
+        "none" | "off" => .Some(.Off)
+        "minimal" | "low" => .Some(.Low)
+        "medium" | "high" => .Some(.High)
+        "xhigh" | "max" | "ultra" => .Some(.XHigh)
+        _ => .None
+    }
+}
+
+// The names that other servers have for the most tokens of the thoughts.
+priv const THOUGHT_LIMITS: [str; 4] = ["thinking_budget", "thinking_token_budget", "thinking_budget_tokens", "reasoning_budget_tokens"]
+
+priv fn thinking_fields() -> Vec<str> {
+    let names: Vec<str> = ["enable_thinking", "reasoning_effort", "preserve_thinking"]
+    for name in THOUGHT_LIMITS { names.push(name.clone()) }
+    move names
+}
+
+/// Read how much the model shall think, from a request and from the settings for
+/// its template. One no counts more than the rest.
+priv fn read_thinking(mut opts: Options, places: Vec<std.json.Cursor>, able: bool) fails { Problem, std.json.Bad } {
+    let named: Option<Effort> = .None
+    let yes = false
+    let no = false
+    for place in places {
+        if place.opt_field("enable_thinking")? is .Some(wanted) { if wanted.as_bool()? { yes = true } else { no = true } }
+        if place.opt_field("reasoning_effort")? is .Some(wanted) {
+            let word = wanted.as_str()?
+            let .Some(effort) = effort_of(word) else { fail Problem { message: "unknown reasoning_effort '$word'. It can be none, low, high or xhigh" } }
+            if effort == .Off { no = true } else { named = .Some(effort) }
+        }
+        for name in THOUGHT_LIMITS { if open_number(place, name)? is .Some(most) { if most == 0 { no = true } } }
+        opts.old_thoughts = opts.old_thoughts && place.bool_or("preserve_thinking", true)?
+    }
+    if yes && !no && !able { fail Problem { message: "this model does not think, so enable_thinking can only be false" } }
+    if no || !able { opts.effort = .Off }
+    else if named is .Some(effort) { opts.effort = effort }
+    else if yes && opts.effort == .Off { opts.effort = .High }
+}
+
+// What the model thought before a message.
+priv fn read_thoughts(message: std.json.Cursor) -> str fails { std.json.Bad } {
+    for name in ["reasoning_content", "reasoning"] {
+        if message.opt_field(name)? is .Some(text) { if text.kind()? is .Str { return trimmed(text.as_str()?) } }
+    }
+    ""
+}
+
+/// Whether the thoughts before a message stand in the prompt. The models have
+/// learned to see those of their work on the last question, and Qwen4 all of
+/// them, even if there are none.
+priv fn thoughts_shown(form: Form, opts: Options, m: Message, recent: bool) -> Option<str> {
+    match form {
+        .Qwen2 => .None
+        .Qwen3 => if recent && !m.thoughts.is_empty() { .Some(m.thoughts.clone()) } else { .None }
+        .Qwen35 => if recent { .Some(m.thoughts.clone()) } else { .None }
+        .Qwen4 => .Some(if recent || opts.old_thoughts { m.thoughts.clone() } else { "" })
+    }
+}
+
+priv fn write_thoughts(t: Tokenizer, form: Form, mut w: Writer, thoughts: str) needs { TextSystem } fails { Problem } {
+    open_thoughts(t, form, mut w)?
+    w.text.push(thoughts)
+    write(t, mut w, if form == .Qwen4 { "</think>" } else { "\n</think>\n\n" })?
+}
+
+priv fn open_thoughts(t: Tokenizer, form: Form, mut w: Writer) needs { TextSystem } fails { Problem } {
+    write(t, mut w, if form == .Qwen4 { "<think>" } else { "<think>\n" })?
+}

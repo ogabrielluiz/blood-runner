@@ -30,23 +30,27 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     if !base.names.contains(model) { fail Problem { message: "use model '${base.names[0]}'" } }
     let known: Vec<str> = [
         "model", "messages", "max_tokens", "max_completion_tokens", "top_k", "stream", "stream_options", "seed", "n", "cache_prompt",
-        "response_format", "modalities", "reasoning_effort", "enable_thinking", "chat_template_kwargs", "stop", "tools", "tool_choice", "parallel_tool_calls",
+        "response_format", "modalities", "chat_template_kwargs", "stop", "tools", "tool_choice", "parallel_tool_calls",
         // Notes for OpenAI's own service, which change nothing in a reply.
         "user", "metadata", "store", "service_tier", "prompt_cache_key", "prompt_cache_retention", "safety_identifier", "prediction",
     ]
     let rules = drawings()
     for rule in rules { known.push(rule.name.clone()) }
+    known.append_move(thinking_fields())
     check_fields(j, "", known)?
     if (open_number(j, "n")? ?? 1) != 1 { fail Problem { message: "a request gets one reply, so n can only be 1" } }
     if j.opt_field("modalities")? is .Some(kinds) {
         for kind in read_strings(kinds)? { if kind != "text" { fail Problem { message: "a reply can only be a text, so modalities can only be [\"text\"]" } } }
     }
-    check_thinking(j)?
-    if j.opt_field("chat_template_kwargs")? is .Some(form) {
-        check_fields(form, "chat_template_kwargs.", ["enable_thinking", "reasoning_effort", "preserve_thinking"])?
-        check_thinking(form)?
-    }
+    let form = chat_form(t, qwen3)
     let opts = base.clone()
+    let places: Vec<std.json.Cursor> = [j]
+    if j.opt_field("chat_template_kwargs")? is .Some(settings) {
+        let names = thinking_fields()
+        check_fields(settings, "chat_template_kwargs.", names)?
+        places.push(settings)
+    }
+    read_thinking(mut opts, places, form != .Qwen2)?
     let limit = open_number(j, "max_tokens")?
     let cap = open_number(j, "max_completion_tokens")?
     if limit.is_some() && cap.is_some() { fail Problem { message: "supply only one output limit" } }
@@ -72,7 +76,6 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     let messages = read_messages(j.field("messages")?, base, mut pictures)?
     if messages.is_empty() { fail Problem { message: "a conversation needs a message" } }
     if !messages[messages.len()-1].calls.is_empty() { fail Problem { message: "the last message calls tools, and their results are missing" } }
-    let form = chat_form(t, qwen3)
     let tools = read_tools(t, form, j)?
     opts.calls = move tools.rules
     sort_results(mut messages)
@@ -80,7 +83,7 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     // But no prompt that fits has more text than this: joining letters with their accents makes a text
     // less than four times shorter.
     let room = 4*t.longest*base.capacity
-    let prompt = chat_prompt(t, form, tools.shown, add_system(opts, form, move messages), room)?
+    let prompt = chat_prompt(t, form, opts, tools.shown, add_system(opts, form, move messages), room)?
     ApiPrompt {
         model
         options: move opts
@@ -98,12 +101,6 @@ priv fn check_fields(settings: std.json.Cursor, place: str, known: Vec<str>) fai
         let name = entry.key_str()?
         if !known.contains(name) && !is_off(entry.value)? { fail Problem { message: "unsupported request field '$place$name'" } }
     }
-}
-
-// The models answer without a thinking phase, and a request can say so. The
-// effort that it wants changes nothing, because some apps always name one.
-priv fn check_thinking(settings: std.json.Cursor) fails { Problem, std.json.Bad } {
-    if settings.bool_or("enable_thinking", false)? { fail Problem { message: "the models answer without a thinking phase here, so enable_thinking can only be false" } }
 }
 
 // A whole number that a client can leave open, for which other servers take -1.
@@ -157,7 +154,8 @@ priv fn read_message(m: std.json.Cursor, opts: Options, mut pictures: Vec<Pictur
     let parts: Vec<Content> = []
     if m.opt_field("content")? is .Some(content) { parts = message_parts(content, role, opts, mut pictures)? }
     else if !(role is .Assistant) { fail Problem { message: "a message with the role '$name' has no content" } }
-    Message { role, parts: move parts, calls: move calls, call: m.str_or("tool_call_id", "")? }
+    let thoughts = if role is .Assistant { read_thoughts(m)? } else { "" }
+    Message { role, parts: move parts, thoughts: move thoughts, calls: move calls, call: m.str_or("tool_call_id", "")? }
 }
 
 // A message is one text or a list of texts and pictures.

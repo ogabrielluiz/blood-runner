@@ -246,7 +246,6 @@ def check_api(port, chat):
         dict(payload, top_p=1.1),
         dict(payload, max_tokens=0),
         dict(payload, max_completion_tokens=4),
-        dict(payload, messages=[{"role": "user", "content": " x" * 9000}]),
         dict(payload, reasoning_effort="high"),
         dict(payload, chat_template_kwargs={"enable_thinking": True}),
         dict(payload, response_format={"type": "grammar"}),
@@ -255,6 +254,11 @@ def check_api(port, chat):
         dict(payload, response_format=json_format({"not": {"type": "null"}})),
     ):
         request(port, invalid, status=400)
+    # Apps look for this code, and then shorten the conversation.
+    long = dict(payload, messages=[{"role": "user", "content": " x" * 9000}])
+    for body in (long, long | {"stream": True}):
+        refused = request(port, body, status=400)["error"]
+        assert refused["code"] == "context_length_exceeded"
     request(port, path="/unknown", status=404)
     request(port, payload, status=415, headers={"Content-Type": "text/plain"})
     request(port, payload, status=403, headers={"Host": "example.invalid"})
@@ -524,6 +528,13 @@ def check_json(port):
         check_place(choice["message"]["content"])
         frames = request(port, ask | extra | {"stream": True})
         assert streamed(frames) == (choice["message"]["content"], "stop")
+    # A value goes on from its beginning, if it fits so far.
+    begun = [*ask["messages"], {"role": "assistant", "content": '{"city": "Rec'}]
+    rest = request(port, dict(ask, messages=begun))["choices"][0]["message"]
+    check_place(begun[-1]["content"] + rest["content"])
+    begun[-1] = {"role": "assistant", "content": "Here it is:"}
+    refused = request(port, dict(ask, messages=begun), status=400)["error"]
+    assert "not the start of a value" in refused["message"]
     # The same conversation goes on without a schema.
     turns = [*ask["messages"], choice["message"], {"role": "user", "content": "Why?"}]
     assert request(port, {"messages": turns, "max_tokens": 4})["choices"]

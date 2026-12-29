@@ -14,7 +14,7 @@ priv fn next_line(mut reader: LineReader, mut state: Session) -> Option<str> nee
             reader.offset = 0
             await_input(0, mut state)
             if std.sys.Stdio.read_in(mut reader.chunk)? == 0 {
-                if line.is_empty() && !long { return .None }
+                if line.is_empty() { return .None }
                 break
             }
         }

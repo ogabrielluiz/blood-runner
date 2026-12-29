@@ -204,7 +204,7 @@ test "pictures come as data URLs" {
     }
     // Many programs break the lines of base64, and some leave out its end.
     for text in ["AQID\n/w==\r\n", " AQ ID/w==", "AQID/w"] { assert read_data_url("data:image/png;base64,$text")? == [1, 2, 3, 255] }
-    for url in ["data:image/png;base64,AQIDA", "data:image/png;base64,A!ID", "data:image/png;base64,AQ=D"] {
+    for url in ["data:image/png;base64,AQIDA", "data:image/png;base64,A!ID", "data:image/png;base64,AQ=D", "data:image/png;base64,AQID=", "data:image/png;base64,AQ=", "data:image/png;base64,AQ==="] {
         assert url_problem(url).contains("base64")
     }
     assert url_problem("data:image/png,abc").contains("base64") && url_problem("data:image/png;base64").contains("base64")

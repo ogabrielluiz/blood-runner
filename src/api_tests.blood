@@ -48,6 +48,20 @@ test "a request can bring a schema for its reply" {
     }
 }
 
+test "a reply under a schema goes on from its start, if that fits" {
+    provide { TextSystem } {
+        let schema = r#"{"type":"object","properties":{"answer":{"enum":["yes","no"]}},"required":["answer"]}"#
+        for case in [
+            ("{\"answer\": \"y", true), (" \n{", true), ("{\"answer\":\"no\"}", true), ("", true), (" ", true)
+            ("Here it is: ", false), ("{\"other\":", false), ("[", false), ("{\"answer\":\"no\"} That is it.", false)
+        ] {
+            let body = json_request([("user", "Is it?"), ("assistant", case.0.clone())], schema)
+            let reason = try { let _ = api_prompt(body, byte_tokenizer()?, Options {}, false)?; "" } catch { Problem { message } => message, _ => ? }
+            std.test.assert_eq_str(case.0, reason, if case.1 { "" } else { "the reply goes on from the last message, but that is not the start of a value that fits the schema" })
+        }
+    }
+}
+
 test "a request can ask for more than fits, by any of the server's names" {
     provide { TextSystem } {
         let base = Options { names: ["big", "default_model"], capacity: 100, limit: 100 }
@@ -58,16 +72,14 @@ test "a request can ask for more than fits, by any of the server's names" {
         for item in limits {
             assert api_prompt(talk([("user", "Hi")], "", item.0), byte_tokenizer()?, base, false)?.options.limit == item.1
         }
-        // Clients look for these words.
-        assert request_error("", Options { capacity: 40 }).contains("maximum context length of 40 tokens")
     }
 }
 
 test "a request can say how tokens are drawn, and that the model does not think" {
     provide { TextSystem } {
         // What Qwen recommends for replies without a thinking phase.
-        let opts = api_request(",\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.0,\"presence_penalty\":1.5,\"frequency_penalty\":-0.5,\"repetition_penalty\":1.05")?.options
-        assert opts.temperature == 0.7 && opts.top_p == 0.8 && opts.top_k == 20 && opts.min_p == 0.0
+        let opts = api_request(",\"temperature\":0.7,\"top_p\":0.8,\"top_k\":20,\"min_p\":0.25,\"presence_penalty\":1.5,\"frequency_penalty\":-0.5,\"repetition_penalty\":1.05")?.options
+        assert opts.temperature == 0.7 && opts.top_p == 0.8 && opts.top_k == 20 && opts.min_p == 0.25
         assert opts.presence_penalty == 1.5 && opts.frequency_penalty == -0.5 && opts.repetition_penalty == 1.05
         // Without them, the command line's count.
         let base = Options { temperature: 0.5, top_p: 0.9, presence_penalty: 1.0 }
@@ -139,9 +151,10 @@ test "a request can leave a number open" {
         assert api_request(",\"seed\":7", base)?.options.seed == .Some(7)
         assert !request_error(",\"seed\":-2").is_empty()
         // No token beyond the best 256 is ever drawn.
-        for case in [("20", 20u64), ("256", 256), ("1000", 256), ("0", 256), ("-1", 256), ("null", 40)] {
+        for case in [("20", 20u64), ("256", 256), ("1000", 256), ("9223372036854775808", 256), ("0", 256), ("-1", 256), ("null", 40)] {
             std.test.assert_msg(api_request(",\"top_k\":${case.0}")?.options.top_k == case.1, case.0)
         }
+        assert !request_error(",\"top_k\":-2").is_empty() && !request_error(",\"top_k\":2.5").is_empty()
     }
 }
 

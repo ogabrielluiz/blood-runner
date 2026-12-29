@@ -1,5 +1,27 @@
 namespace brunner
 
+test "a line ends at its break or with the input, and may not be endless" {
+    provide { std.sys.Stdio.Capture, Metal, Idle } {
+        let state = session(tiny_config(), 8, false, 0)?
+        let long = "b".repeat(1048577)
+        // What comes in, and the lines. A dash stands for one that is too long.
+        for case in [
+            ("", ""), ("a", "a|"), ("a\n", "a|"), ("a\r\n\nb", "a||b|")
+            ("$long\nb", "-|b|"), (long.clone(), "-|"), ("$long\n", "-|"), ("${long[1..long.len()]}\n", "${long[1..long.len()]}|")
+        ] {
+            std.sys.Stdio.Capture.feed_text(case.0)
+            let reader = LineReader { chunk: std.bytes.Bytes.new() }
+            let lines = ""
+            while true {
+                let line = try { next_line(mut reader, mut state)? } catch { Problem { .. } => .Some("-"), _ => ? }
+                let .Some(text) = line else { break }
+                lines.push("$text|")
+            }
+            std.test.assert_msg(lines == case.1, "${case.0.len()} bytes: ${lines.len()}")
+        }
+    }
+}
+
 test "a batch goes on after a line that has no reply" {
     provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         provide { std.sys.Stdio.Capture } {

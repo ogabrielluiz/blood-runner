@@ -213,9 +213,8 @@ priv fn read_data_url(url: str) -> Vec<u8> fails { Problem } {
     }
     // Many programs break the lines of base64, and some leave out its end.
     let text = std.text.join(std.text.split_whitespace(url[comma+1..url.len()]), "")
-    let end = text.len()
-    while end > 0 && text.len()-end < 2 && text.byte(end-1) == '=' { end -= 1 }
-    std.enc.base64_decode_vec(text[0..end], .StandardNoPad) catch {
+    let form = if text.ends_with("=") { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+    std.enc.base64_decode_vec(text, form) catch {
         std.Malformed { .. } => { fail Problem { message: "the base64 of a picture is not valid" } }
     }
 }

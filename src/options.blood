@@ -34,7 +34,7 @@ Blood Runner • Local Qwen inference
   --mmproj FILE      The picture encoder of Qwen4. Defaults to mmproj-F16.gguf in the
                      folder of the model
   -n, --max-tokens N Maximum sampled tokens per turn. Defaults to the rest of the
-                     context, or with --raw to 128
+                     context, or to 128 with --raw and no --schema
   --ctx N            Total session capacity in tokens (default 2048)
   --temperature T    0 for greedy, up to 5 for sampling (default 0)
   --top-k N          Sample among the top 1 to 256 tokens (default 40)
@@ -103,37 +103,52 @@ priv struct Options {
     priv seed: Option<u64> = .None
 }
 
-priv fn number(flag: str, value: str) -> u64 fails { Problem } {
-    std.num.parse_u64(value) catch {
-        std.Malformed { .. } | std.Overflow { .. } => { fail Problem { message: "$flag expects an unsigned integer" } }
+// The value after the flag that was just read.
+priv fn next_value(args: [str], mut i: u64) -> str fails { Problem } {
+    if i == args.len() { fail Problem { message: "${args[i-1]} requires a value" } }
+    i += 1
+    args[i-1].clone()
+}
+
+priv fn next_text(args: [str], mut i: u64, what: str) -> str fails { Problem } {
+    let text = next_value(args, mut i)?
+    if text.is_empty() { fail Problem { message: "${args[i-2]} expects $what" } }
+    text
+}
+
+priv fn next_number(args: [str], mut i: u64) -> u64 fails { Problem } {
+    let text = next_value(args, mut i)?
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => { fail Problem { message: "${args[i-2]} expects an unsigned integer" } }
     }
 }
 
-/// The numbers that decide how a token is drawn, each with its least and its
-/// most. Requests use the same names.
-priv const DRAWING: Vec<(str, f64, f64)> = [
-    ("temperature", 0.0, 5.0)
-    ("top_p", 0.0, 1.0)
-    ("min_p", 0.0, 1.0)
-    ("presence_penalty", -2.0, 2.0)
-    ("frequency_penalty", -2.0, 2.0)
-    ("repetition_penalty", 0.1, 2.0)
-]
+/// A number that decides how a token is drawn. A request calls it by its name,
+/// and the command line by --name with dashes.
+priv struct Drawing {
+    priv name: str
+    priv least: f64
+    priv most: f64
+    priv set: fn(mut Options, f32) -> ()
+}
 
-/// Set one of them. Messages call it what the caller calls it.
-priv fn set_drawing(mut opts: Options, name: str, value: f64, shown: str) fails { Problem } {
-    for rule in DRAWING {
-        if rule.0 == name && !(value >= rule.1 && value <= rule.2) { fail Problem { message: "$shown must be between ${rule.1} and ${rule.2}" } }
-    }
-    let x = value.to_f32()
-    match name {
-        "temperature" => { opts.temperature = x }
-        "top_p" => { opts.top_p = x }
-        "min_p" => { opts.min_p = x }
-        "presence_penalty" => { opts.presence_penalty = x }
-        "frequency_penalty" => { opts.frequency_penalty = x }
-        _ => { opts.repetition_penalty = x }
-    }
+priv fn drawings() -> Vec<Drawing> {
+    [
+        Drawing { name: "temperature", least: 0.0, most: 5.0, set: { mut opts, x => opts.temperature = x } }
+        Drawing { name: "top_p", least: 0.0, most: 1.0, set: { mut opts, x => opts.top_p = x } }
+        Drawing { name: "min_p", least: 0.0, most: 1.0, set: { mut opts, x => opts.min_p = x } }
+        Drawing { name: "presence_penalty", least: -2.0, most: 2.0, set: { mut opts, x => opts.presence_penalty = x } }
+        Drawing { name: "frequency_penalty", least: -2.0, most: 2.0, set: { mut opts, x => opts.frequency_penalty = x } }
+        Drawing { name: "repetition_penalty", least: 0.1, most: 2.0, set: { mut opts, x => opts.repetition_penalty = x } }
+    ]
+}
+
+/// Set it, if the value is within its limits. A message calls it what the
+/// caller does.
+priv fn set_drawing(mut opts: Options, rule: Drawing, value: f64, shown: str) fails { Problem } {
+    if !(value >= rule.least && value <= rule.most) { fail Problem { message: "$shown must be between ${rule.least} and ${rule.most}" } }
+    let set = rule.set
+    set(mut opts, value.to_f32())
 }
 
 priv fn parse_options(args: [str]) -> Options fails { Problem } {
@@ -169,68 +184,48 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
             "--no-draft" => { opts.draft = false }
             "--stats" => { opts.stats = true }
             "--json" => { opts.json = true }
-            "--model" | "--serve" | "--alias" | "--schema" | "--stop" | "--image" | "--image-tokens" | "--mmproj" | "--resident-layers" | "--system" | "--ctx" | "--max-tokens" | "-n" | "--top-k" | "--seed" |
-            "--temperature" | "--top-p" | "--min-p" | "--presence-penalty" | "--frequency-penalty" | "--repetition-penalty" => {
-                if i == args.len() { fail Problem { message: "$flag requires a value" } }
-                let arg = args[i]
-                i += 1
-                match flag {
-                    "--serve" => {
-                        let port = number(flag, arg)?
-                        if port > 65535 { fail Problem { message: "port must be between 0 and 65535" } }
-                        opts.port = .Some(port.to_u16())
-                    }
-                    "--alias" => {
-                        renamed = true
-                        opts.names.clear()
-                        for name in arg.split(",") {
-                            if name.is_empty() { fail Problem { message: "--alias expects names with commas between them" } }
-                            opts.names.push(name.clone())
-                        }
-                    }
-                    "--schema" => {
-                        if arg.is_empty() { fail Problem { message: "--schema expects a file" } }
-                        opts.schema_file = .Some(arg.clone())
-                    }
-                    "--stop" => {
-                        if arg.is_empty() { fail Problem { message: "--stop expects a text" } }
-                        opts.stop.push(arg.clone())
-                    }
-                    "--image" => {
-                        if arg.is_empty() { fail Problem { message: "--image expects a file" } }
-                        opts.images.push(arg.clone())
-                    }
-                    "--image-tokens" => {
-                        let most = number(flag, arg)?
-                        if most < LEAST_PICTURE || most > MOST_PICTURE {
-                            fail Problem { message: "--image-tokens must be between $LEAST_PICTURE and $MOST_PICTURE" }
-                        }
-                        opts.image_tokens = .Some(most)
-                    }
-                    "--mmproj" => {
-                        if arg.is_empty() { fail Problem { message: "--mmproj expects a file" } }
-                        opts.mmproj = .Some(arg.clone())
-                    }
-                    "--model" => { opts.dir = arg.clone() }
-                    "--system" => { opts.system = .Some(arg.clone()) }
-                    "--temperature" | "--top-p" | "--min-p" | "--presence-penalty" | "--frequency-penalty" | "--repetition-penalty" => {
-                        let value = std.num.parse_f64(arg) catch {
-                            std.Malformed { .. } => { fail Problem { message: "$flag expects a number" } }
-                        }
-                        set_drawing(mut opts, flag.replace("--", "").replace("-", "_"), value, flag)?
-                    }
-                    "--resident-layers" => {
-                        let count = number(flag, arg)?
-                        if count > 40 { fail Problem { message: "--resident-layers must be between 0 and 40" } }
-                        opts.resident = .Some(count)
-                    }
-                    "--ctx" => { opts.capacity = number(flag, arg)? }
-                    "--top-k" => { opts.top_k = number(flag, arg)? }
-                    "--seed" => { opts.seed = .Some(number(flag, arg)?) }
-                    _ => { limit = .Some(number(flag, arg)?) }
+            "--model" => { opts.dir = next_value(args, mut i)? }
+            "--system" => { opts.system = .Some(next_value(args, mut i)?) }
+            "--schema" => { opts.schema_file = .Some(next_text(args, mut i, "a file")?) }
+            "--stop" => { opts.stop.push(next_text(args, mut i, "a text")?) }
+            "--image" => { opts.images.push(next_text(args, mut i, "a file")?) }
+            "--mmproj" => { opts.mmproj = .Some(next_text(args, mut i, "a file")?) }
+            "--image-tokens" => {
+                let most = next_number(args, mut i)?
+                if most < LEAST_PICTURE || most > MOST_PICTURE {
+                    fail Problem { message: "--image-tokens must be between $LEAST_PICTURE and $MOST_PICTURE" }
                 }
+                opts.image_tokens = .Some(most)
             }
-            _ => { fail Problem { message: "unknown argument $flag, see --help" } }
+            "--serve" => {
+                let port = next_number(args, mut i)?
+                if port > 65535 { fail Problem { message: "port must be between 0 and 65535" } }
+                opts.port = .Some(port.to_u16())
+            }
+            "--alias" => {
+                renamed = true
+                opts.names = next_value(args, mut i)?.split(",")
+                if opts.names.contains("") { fail Problem { message: "--alias expects names with commas between them" } }
+            }
+            "--resident-layers" => {
+                let count = next_number(args, mut i)?
+                if count > 40 { fail Problem { message: "--resident-layers must be between 0 and 40" } }
+                opts.resident = .Some(count)
+            }
+            "--ctx" => { opts.capacity = next_number(args, mut i)? }
+            "--max-tokens" | "-n" => { limit = .Some(next_number(args, mut i)?) }
+            "--top-k" => { opts.top_k = next_number(args, mut i)? }
+            "--seed" => { opts.seed = .Some(next_number(args, mut i)?) }
+            _ => {
+                let .Some(rule) = drawings().find({ d => flag == "--${d.name.replace("_", "-")}" }) else {
+                    fail Problem { message: "unknown argument $flag, see --help" }
+                }
+                let text = next_value(args, mut i)?
+                let value = std.num.parse_f64(text) catch {
+                    std.Malformed { .. } => { fail Problem { message: "$flag expects a number" } }
+                }
+                set_drawing(mut opts, rule, value, flag)?
+            }
         }
     }
     if args.is_empty() { opts.help = true }

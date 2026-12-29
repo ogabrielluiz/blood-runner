@@ -1,5 +1,8 @@
 namespace brunner
 
+// Why the command line is refused, or nothing.
+priv fn option_problem(args: [str]) -> str { try { let _ = parse_options(args)?; "" } catch { Problem { message } => message } }
+
 test "generation flags enforce bounds, exclusive modes and literal arguments" {
     let batch = parse_options(["--batch", "--raw"])?
     assert batch.batch && batch.json && !batch.chat
@@ -17,16 +20,22 @@ test "generation flags enforce bounds, exclusive modes and literal arguments" {
     let drawn = parse_options(["--temperature", "0.7", "--top-p", "0.8", "--min-p", "0.1", "--presence-penalty", "1.5", "--frequency-penalty", "-2", "--repetition-penalty", "1.05", "hello"])?
     assert drawn.temperature == 0.7 && drawn.top_p == 0.8 && drawn.min_p == 0.1
     assert drawn.presence_penalty == 1.5 && drawn.frequency_penalty == -2.0 && drawn.repetition_penalty == 1.05
-    for wrong in ["--temperature 5.1", "--top-p 1.1", "--top-p -0.1", "--min-p 2", "--presence-penalty 2.1", "--frequency-penalty -2.1", "--repetition-penalty 0", "--repetition-penalty x", "--top-p"] {
-        std.test.assert_msg((try parse_options(wrong.split(" "))).is_err(), wrong)
+    for wrong in ["--temperature 5.1", "--top-p 1.1", "--top-p -0.1", "--min-p 2", "--presence-penalty 2.1", "--frequency-penalty -2.1", "--repetition-penalty 0"] {
+        let args = wrong.split(" ")
+        args.push("hello")
+        std.test.assert_msg(option_problem(args).starts_with("${args[0]} must be between "), wrong)
     }
+    std.test.assert_eq_str("no number", option_problem(["--min-p", "x", "hello"]), "--min-p expects a number")
+    std.test.assert_eq_str("no value", option_problem(["hello", "--min-p"]), "--min-p requires a value")
+    std.test.assert_eq_str("no such flag", option_problem(["--min_p", "0", "hello"]), "unknown argument --min_p, see --help")
 }
 
 test "a reply can take the rest of the context where it has to be whole" {
     assert parse_options(["--ctx", "1024", "hello"])?.limit == 1024
     assert parse_options(["--ctx", "1024", "--schema", "a.json", "hello"])?.limit == 1024
-    // A plain continuation has no end of its own.
+    // A plain continuation has no end of its own, but a value has.
     assert parse_options(["--raw", "hello"])?.limit == 128
+    assert parse_options(["--ctx", "1024", "--raw", "--schema", "a.json", "hello"])?.limit == 1024
     assert parse_options(["--serve", "0", "--ctx", "512"])?.limit == 512
     assert parse_options(["--serve", "0", "-n", "9"])?.limit == 9
     let named = parse_options(["--serve", "0", "--alias", "a,default_model"])?
@@ -112,7 +121,8 @@ test "unlikely tokens can be left out" {
 
 test "tokens that came before can cost more" {
     let scores: Vec<f32> = [2.0, -1.0, 1.0, 0.5]
-    // The prompt has the token 2. The reply had the token 0 twice and 1 once.
+    // The prompt has the token 2, from a picture. The reply had the token 0 twice
+    // and 1 once.
     let cases: Vec<(Options, Vec<f32>)> = [
         (Options { presence_penalty: 0.5 }, [1.5, -1.5, 1.0, 0.5])
         (Options { frequency_penalty: 0.25 }, [1.5, -1.25, 1.0, 0.5])
@@ -121,7 +131,7 @@ test "tokens that came before can cost more" {
         (Options { repetition_penalty: 2.0, presence_penalty: 0.5 }, [0.5, -2.5, 0.5, 0.5])
     ]
     for case in cases {
-        let used = used_tokens(case.0, [2])
+        let used = used_tokens(case.0, [picture_token(2, 7)])
         for id in [0u64, 1, 0] { use_token(mut used, id) }
         assert penalized(scores, case.0, used) == case.1
     }

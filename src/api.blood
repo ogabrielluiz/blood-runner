@@ -18,13 +18,15 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     if !cursor.at_end() { fail Problem { message: "unexpected text after request" } }
     let model = j.str_or("model", base.names[0])?
     if !base.names.contains(model) { fail Problem { message: "use model '${base.names[0]}'" } }
-    check_fields(j, "", [
-        "model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_k", "top_p", "min_p",
-        "presence_penalty", "frequency_penalty", "repetition_penalty", "stream", "stream_options", "seed", "n", "cache_prompt",
+    let known: Vec<str> = [
+        "model", "messages", "max_tokens", "max_completion_tokens", "top_k", "stream", "stream_options", "seed", "n", "cache_prompt",
         "response_format", "modalities", "reasoning_effort", "enable_thinking", "chat_template_kwargs", "stop", "tools", "tool_choice", "parallel_tool_calls",
         // Notes for OpenAI's own service, which change nothing in a reply.
         "user", "metadata", "store", "service_tier", "prompt_cache_key", "prompt_cache_retention", "safety_identifier", "prediction",
-    ])?
+    ]
+    let rules = drawings()
+    for rule in rules { known.push(rule.name.clone()) }
+    check_fields(j, "", known)?
     if j.u64_or("n", 1)? != 1 { fail Problem { message: "a request gets one reply, so n can only be 1" } }
     if j.opt_field("modalities")? is .Some(kinds) {
         for kind in read_strings(kinds)? { if kind != "text" { fail Problem { message: "a reply can only be a text, so modalities can only be [\"text\"]" } } }
@@ -42,11 +44,11 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     if opts.limit == 0 { fail Problem { message: "a reply needs a limit of at least 1 token" } }
     if open_number(j, "seed")? is .Some(seed) { opts.seed = .Some(seed) }
     // No token beyond the best 256 is ever drawn. Clients that want no limit send 0 or -1.
-    if j.opt_field("top_k")? is .Some(count) {
-        let k = count.as_i64()?
-        opts.top_k = if k < 1 || k > 256 { 256 } else { k.to_u64() }
+    if j.opt_field("top_k")?.is_some() {
+        let k = open_number(j, "top_k")? ?? 0
+        opts.top_k = if k == 0 || k > 256 { 256 } else { k }
     }
-    for rule in DRAWING { if j.opt_field(rule.0)? is .Some(value) { set_drawing(mut opts, rule.0, value.as_f64()?, rule.0)? } }
+    for rule in rules { if j.opt_field(rule.name)? is .Some(value) { set_drawing(mut opts, rule, value.as_f64()?, rule.name)? } }
     let stream = j.bool_or("stream", false)?
     let usage = if j.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
     if j.opt_field("response_format")? is .Some(format) { opts.schema = read_format(format)? }
@@ -64,9 +66,9 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     let tools = read_tools(t, form, j)?
     opts.calls = move tools.rules
     sort_results(mut messages)
-    if form == .Qwen35 { messages = join_system(messages) }
     let prompt = chat_prompt(t, form, tools.shown, add_system(opts, form, move messages), opts.capacity)?
-    if prompt.ids.len() >= opts.capacity { fail too_long(opts) }
+    // Better now than after the prompt was read.
+    begin_reply(opts, mut new_reply(opts, 0), prompt.begun)?
     ApiPrompt {
         model
         options: move opts
@@ -186,11 +188,6 @@ priv fn read_call(call: std.json.Cursor) -> ToolCall fails { Problem, std.json.B
         arguments = if given.kind()? is .Str { given.as_str()? } else { std.text.from_utf8_lossy(given.raw()?) }
     }
     ToolCall { id: call.str_or("id", "")?, name: function.field("name")?.as_str()?, arguments: move arguments }
-}
-
-// Clients look for these words, to try again with less.
-priv fn too_long(opts: Options) -> Problem {
-    Problem { message: "the messages do not fit the maximum context length of ${opts.capacity} tokens" }
 }
 
 // The schema for a reply, which follows it whether the request calls it strict

@@ -185,8 +185,8 @@ priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Mes
     let system = w.ids.len()
     let user: u64 = 0
     // The last message can be the start of the reply, which then goes on from there.
-    let begun = !messages.is_empty() && messages[messages.len()-1].role is .Assistant
-    let whole = if begun { messages.len()-1 } else { messages.len() }
+    let whole = messages.len()
+    if whole > 0 && messages[whole-1].role is .Assistant { whole -= 1 }
     for i in first..whole {
         let m = messages[i]
         let at = w.ids.len()
@@ -200,11 +200,15 @@ priv fn chat_prompt(t: Tokenizer, form: Form, tools: Vec<str>, messages: Vec<Mes
     }
     let reply = w.ids.len()
     open_reply(t, form, mut w, true)?
-    if begun { write_parts(t, form, mut w, messages[whole].parts)? }
+    let begun = ""
+    if whole < messages.len() {
+        begun = message_words(messages[whole])
+        write_parts(t, form, mut w, messages[whole].parts)?
+    }
     cut(t, mut w)?
     let seen: u64 = 0
     for shown in w.pictures { seen = shown.at+shown.rows*shown.cols }
-    Prompt { ids: move w.ids, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, pictures: move w.pictures }
+    Prompt { ids: move w.ids, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, begun: move begun, pictures: move w.pictures }
 }
 
 // The last message that the user wrote. Some clients send the results of tools
@@ -247,22 +251,19 @@ priv fn sort_results(mut messages: Vec<Message>) {
     }
 }
 
-// Qwen3.5 has only learned to see one system message at the start.
-priv fn join_system(messages: Vec<Message>) -> Vec<Message> {
-    let all: Vec<Message> = []
-    for m in messages {
-        if m.role is .System && all.len() == 1 && all[0].role is .System {
-            all[0].parts.push(.Text { text: "\n\n" })
-            for part in m.parts { all[0].parts.push(part.clone()) }
-        } else { all.push(m.clone()) }
-    }
-    move all
-}
-
 // A conversation without rules gets those of the command line. Qwen2.5 has some
-// of its own.
+// of its own. Qwen3.5 has only learned to see one system message at the start.
 priv fn add_system(opts: Options, form: Form, move messages: Vec<Message>) -> Vec<Message> {
-    if !messages.is_empty() && messages[0].role is .System { return move messages }
+    if !messages.is_empty() && messages[0].role is .System {
+        if form == .Qwen35 {
+            while messages.len() > 1 && messages[1].role is .System {
+                let next = messages.remove(1) catch { std.NotFound {} => { break } }
+                messages[0].parts.push(.Text { text: "\n\n" })
+                messages[0].parts.append_move(move next.parts)
+            }
+        }
+        return move messages
+    }
     let text = opts.system ?? (if form == .Qwen2 { DEFAULT_SYSTEM } else { "" })
     if text.is_empty() { return move messages }
     let all: Vec<Message> = [text_message(.System, text)]

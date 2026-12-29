@@ -35,6 +35,16 @@ priv fn check_json_talk(engine: Engine, mut s: Session) needs { std.test.Asserts
         assert ask(engine, t, mut s, body.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == known.output_ids
     }
 
+    // A reply that began in the request is one value together with its start.
+    for start in ["{\"name\": \"", " {\n  \"name\":\"a\", \"age\": 1", texts[1][0..texts[1].len()-1].clone(), texts[1].clone(), " "] {
+        let begun = list.clone()
+        begun.push(("assistant", start.clone()))
+        let reply = ask(engine, t, mut s, json_request(begun, PERSON))?
+        let whole = "$start${reply.text}".trim()
+        std.test.assert_eq_str(start, judged(person, whole)?, whole)
+        assert reply.finish_reason == "stop"
+    }
+
     // The caller hears of every token, even within a character. That is how the
     // server notices a client that has left.
     let signs = json_request(list, r#"{"const":"é😀"}"#)

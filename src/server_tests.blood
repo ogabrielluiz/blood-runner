@@ -80,6 +80,8 @@ test "an app that is made like a web page can read every answer" {
                 (posted("{", from), "400"), (posted("{}", from).replace("application/json", "text/plain"), "415")
                 ("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n$from\r\n", "200"), ("GET /health HTTP/1.1\r\nHost: localhost\r\n$from\r\n", "200")
                 ("GET /nothing HTTP/1.1\r\nHost: localhost\r\n$from\r\n", "404")
+                // This one is refused before it is there.
+                ("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n${from}Content-Length: ${MOST_REQUEST+1}\r\n\r\n", "413")
             ] {
                 let got = served(engine, t, opts, mut s, case.0)?
                 std.test.assert_msg(got.starts_with("HTTP/1.1 ${case.1} ") && got.contains(named), got)
@@ -89,10 +91,31 @@ test "an app that is made like a web page can read every answer" {
             let got = served(engine, t, opts, mut s, request)?
             assert got.starts_with("HTTP/1.1 403 ") && !got.contains("Access-Control")
         }
+        let large = served(engine, t, opts, mut s, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: https://example.com\r\nContent-Length: ${MOST_REQUEST+1}\r\n\r\n")?
+        assert large.starts_with("HTTP/1.1 413 ") && !large.contains("Access-Control")
         // The name in the address counts for pages, too.
         let got = served(engine, t, opts, mut s, posted("{}", "Origin: http://localhost\r\n").replace("Host: localhost", "Host: example.com"))?
         assert got.starts_with("HTTP/1.1 403 ")
         // Other programs do not say where they come from.
-        assert !served(engine, t, opts, mut s, posted(talk([("user", "Hi")])))?.contains("Access-Control")
+        let parts = served(engine, t, opts, mut s, posted(talk([("user", "Hi")])))?.split("\r\n\r\n")
+        assert parts.len() == 2 && !parts[0].contains("Access-Control") && parts[0].contains("\r\nContent-Length: ${parts[1].len()}\r\n")
+    }
+}
+
+test "apps learn that a conversation is too long" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let c = talk_config(0)
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let s = session(c, 64)?
+        // They look for this code or for these words, and shorten it then.
+        for extra in ["", ",\"stream\":true"] {
+            let got = served(engine, byte_tokenizer()?, Options { capacity: 64 }, mut s, posted(talk([("user", FIRST)], extra)))?
+            assert got.starts_with("HTTP/1.1 400 ") && got.contains("\"code\":\"context_length_exceeded\"")
+            assert got.contains("This model's maximum context length is 64 tokens")
+        }
+        let other = served(engine, byte_tokenizer()?, Options { capacity: 64 }, mut s, posted("{}"))?
+        assert other.starts_with("HTTP/1.1 400 ") && other.contains("\"code\":null")
     }
 }

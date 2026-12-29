@@ -36,6 +36,17 @@ priv fn new_reply(opts: Options, number: u64) -> Reply {
     Reply { text: std.bytes.Bytes.new(), stops: move stops, guide: guide(if opts.schema is .Some(s) { s.root } else { ANYTHING }), number }
 }
 
+/// Go on from the text that the reply begins with. The caller has it already.
+priv fn begin_reply(opts: Options, mut r: Reply, text: str) fails { Problem } {
+    let .Some(s) = opts.schema else { return }
+    let value = std.text.trim_start(text)
+    if value.is_empty() { return }
+    if !guide_fits(s, mut r.guide, value) {
+        fail Problem { message: "the reply goes on from the last message, but that is not the start of a value that fits the schema" }
+    }
+    guide_take(s, mut r.guide, value)?
+}
+
 priv fn reply_text(r: Reply) -> str { std.text.from_utf8_lossy(r.text) }
 
 /// The calls of a reply. The last one can be cut short.
@@ -69,7 +80,7 @@ priv fn reply_fits(t: Tokenizer, opts: Options, mut r: Reply, id: u64) -> bool {
 // A text that has to fit a schema would be cut short by a call.
 priv fn may_call(opts: Options, rules: CallRules, r: Reply) -> bool {
     rules.schema.is_some() && match r.stage {
-        .Text => opts.schema.is_none() || r.text.is_empty()
+        .Text => opts.schema.is_none() || r.guide.said.is_empty()
         .Call => false
         .Called { .. } => true
     }

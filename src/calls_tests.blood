@@ -547,6 +547,10 @@ test "a reply is a text, calls, or a text and then calls" {
         std.test.assert_eq_str("ruled", fitting(t, ruled, mut either), "<{")
         std.test.assert_eq_str("ruled", say(t, ruled, mut either, cut_tokens(mut t, "{", 1))?, "{")
         std.test.assert_eq_str("ruled text", fitting(t, ruled, mut either), "n")
+        // So has one that began in the request.
+        let begun = new_reply(ruled, 7)
+        begin_reply(ruled, mut begun, "{\"a\":")?
+        std.test.assert_eq_str("ruled, begun", fitting(t, ruled, mut begun), "n{")
         let called = new_reply(ruled, 7)
         let _ = say(t, ruled, mut called, [open])?
         std.test.assert_eq_str("ruled call", say(t, ruled, mut called, a)?, "[0 a {}")

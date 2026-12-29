@@ -88,7 +88,7 @@ priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, used: std.Ma
         if reply_fits(t, opts, mut r, best.token) { return best.token }
         fetch_scores(mut state)
     }
-    let changed: Vec<f32> = if is_penalized(opts) { penalized(state.logits, opts, used) } else { [] }
+    let changed: Vec<f32> = if used.is_empty() { [] } else { penalized(state.logits, opts, used) }
     let scores = if changed.is_empty() { state.logits.view_of() } else { changed.view_of() }
     sample(scores, opts, mut rng, { id => reply_fits(t, opts, mut r, id) })?
 }
@@ -196,6 +196,7 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
     let last: u64 = 0
     let step: Vec<u64> = [0]
     let r = new_reply(opts, started)
+    begin_reply(opts, mut r, prompt.begun)?
     let used = used_tokens(opts, prompt.ids)
     for i in 0..budget {
         let id = next_token(t, opts, mut state, used, mut rng, mut r) catch {
@@ -209,7 +210,7 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
             break
         }
         reply_take(t, opts, mut r, id)?
-        use_token(mut used, id)
+        if is_penalized(opts) { use_token(mut used, id) }
         output.push(id)
         emit(reply_news(mut r, opts, false))?
         if r.done { break }

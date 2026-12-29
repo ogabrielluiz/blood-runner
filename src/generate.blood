@@ -84,6 +84,19 @@ priv fn is_end(t: Tokenizer, id: u64) -> bool { id == t.end_msg || id == t.end_t
 
 priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, used: std.Map<u64, u64>, mut rng: std.rand.Rng, mut r: Reply) -> u64
     needs { Metal, std.Unsafe } fails { Problem } {
+    if !r.due.is_empty() {
+        let id = r.due[0]
+        r.due.drop_front(1)
+        return id
+    }
+    let id = choose_token(t, opts, mut state, used, mut rng, mut r)?
+    // Neither the end nor a call can be a thought. The model can choose it again after that.
+    let leaves = is_end(t, id) || if opts.calls is .Some(rules) { id == rules.open } else { false }
+    if leaves && r.stage is .Thinking { r.thoughts.plan.end[0] } else { id }
+}
+
+priv fn choose_token(t: Tokenizer, opts: Options, mut state: Session, used: std.Map<u64, u64>, mut rng: std.rand.Rng, mut r: Reply) -> u64
+    needs { Metal, std.Unsafe } fails { Problem } {
     if state.best is .Some(best) {
         if reply_fits(t, opts, mut r, best.token) { return best.token }
         fetch_scores(mut state)
@@ -96,6 +109,10 @@ priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, used: std.Ma
 @derive(std.Json)
 priv struct Completion {
     priv text: str
+    @std.Json(omit_empty)
+    priv thinking: str = ""
+    // With those that end it.
+    priv thinking_tokens: u64 = 0
     @std.Json(omit_empty)
     priv tool_calls: Vec<ToolCall> = []
     priv input_ids: Vec<u64>
@@ -151,16 +168,36 @@ priv fn turn(engine: Engine, t: Tokenizer, opts: Options, mut chat: Conversation
     errdefer chat.pictures.truncate(chat.pictures.len()-shown.len())
     let prompt = user_prompt(t, opts, chat.said, text, engine.model.config.qk_norm, shown)?
     if prompt.ids.len() < chat.state.capacity { open_pictures(mut chat.pictures, prompt.pictures, known_tokens(chat.state, prompt.ids))? }
-    let reply = generate(engine, t, opts, mut chat.state, mut chat.rng, prompt, chat.pictures, new_reply(opts, started), load_ms, { news =>
-        for part in news { if part is .Text { text: more } { if !opts.json { std.sys.Stdio.write_out(more)? } } }
+    let thoughts = false
+    let drawn = opts.clone()
+    if prompt.thinking.most > 0 { advise(mut drawn, chat_form(t, engine.model.config.qk_norm)) }
+    let reply = generate(engine, t, drawn, mut chat.state, mut chat.rng, prompt, chat.pictures, new_reply(opts, started, prompt.thinking), load_ms, { news =>
+        for part in news {
+            if opts.json { continue }
+            // A line stays empty between the thoughts and the answer.
+            if part is .Thought { .. } { thoughts = true } else if thoughts {
+                std.sys.Stdio.write_err_bytes("\n\n")?
+                thoughts = false
+            }
+            print_part(part)?
+        }
     })?
     if opts.json { std.sys.Stdio.write_out(std.json.encode(reply))? }
     std.sys.Stdio.write_out("\n")?
     if opts.chat {
         chat.said.push(user_message(text, shown))
-        chat.said.push(text_message(.Assistant, reply.text))
+        chat.said.push(Message { role: .Assistant, parts: [.Text { text: reply.text.clone() }], thoughts: reply.thinking.clone() })
     }
     if opts.stats { print_stats(reply, chat.state) }
+}
+
+// Thoughts are not what somebody wants in a file.
+priv fn print_part(part: Output) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match part {
+        .Thought { text } => { std.sys.Stdio.write_err_bytes(text)? }
+        .Text { text } => { std.sys.Stdio.write_out(text)? }
+        _ => {}
+    }
 }
 
 priv fn sampled_count(reply: Completion) -> u64 {
@@ -171,7 +208,7 @@ priv fn print_stats(reply: Completion, state: Session) needs { std.sys.Stdio } {
     gpu_stats("Prefill", state.prefill)
     gpu_stats("Decode", state.timing)
     let speed = (reply.decode_tps*10.0).round()/10.0
-    std.sys.Stdio.eprintln("${reply.input_ids.len()} input, ${reply.cached_tokens} cached, ${sampled_count(reply)} sampled • ${reply.ttft_ms.to_u64()} ms first token • $speed tok/s • ${reply.finish_reason}")
+    std.sys.Stdio.eprintln("${reply.input_ids.len()} input, ${reply.cached_tokens} cached, ${sampled_count(reply)} sampled${if reply.thinking_tokens > 0 { ", ${reply.thinking_tokens} of them to think" } else { "" }} • ${reply.ttft_ms.to_u64()} ms first token • $speed tok/s • ${reply.finish_reason}")
 }
 
 /// Write a reply to the end. Every token hands its news to emit. There can be none.
@@ -224,6 +261,8 @@ priv fn generate(engine: Engine, t: Tokenizer, opts: Options, mut state: Session
     let tps: f64 = if elapsed == 0 || count < 2 { 0.0 } else { (count-1).to_f64() * 1000000000.0 / elapsed.to_f64() }
     Completion {
         text: reply_text(r)
+        thinking: reply_thoughts(r)
+        thinking_tokens: r.thoughts.tokens
         tool_calls: reply_calls(r)
         input_ids: prompt.ids.slice(cached, prompt.ids.len()).map({ id => plain(id) })
         output_ids: move output

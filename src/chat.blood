@@ -210,20 +210,21 @@ priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, me
     let reply = w.ids.len()
     open_message(t, form, mut w, "assistant")?
     let begun = ""
-    let thinks = false
+    let thinking = Thinking {}
     if whole < messages.len() {
         let m = messages[whole]
         if form != .Qwen2 { write_thoughts(t, form, mut w, m.thoughts)? }
         begun = message_words(m)
         write_parts(t, form, mut w, m.parts)?
-    } else if opts.effort != .Off {
-        open_thoughts(t, form, mut w)?
-        thinks = true
-    } else if form != .Qwen2 { write_thoughts(t, form, mut w, "")? }
+    } else if form != .Qwen2 {
+        cut(t, mut w)?
+        thinking = thinking_after(t, form, opts, w.ids.len())?
+        if thinking.most > 0 { open_thoughts(t, form, mut w)? } else { write_thoughts(t, form, mut w, "")? }
+    }
     cut(t, mut w)?
     let seen: u64 = 0
     for shown in w.pictures { seen = shown.at+shown.rows*shown.cols }
-    Prompt { ids: move w.ids, more: w.more, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, begun: move begun, pictures: move w.pictures, thinks }
+    Prompt { ids: move w.ids, more: w.more, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, begun: move begun, pictures: move w.pictures, thinking: move thinking }
 }
 
 // The last message that the user wrote. Some clients send the results of tools

@@ -42,13 +42,26 @@ priv fn read_thinking(mut opts: Options, places: Vec<std.json.Cursor>, able: boo
             let .Some(effort) = effort_of(word) else { fail Problem { message: "unknown reasoning_effort '$word'. It can be none, low, high or xhigh" } }
             if effort == .Off { no = true } else { named = .Some(effort) }
         }
-        for name in THOUGHT_LIMITS { if open_number(place, name)? is .Some(most) { if most == 0 { no = true } } }
+        for name in THOUGHT_LIMITS {
+            let .Some(most) = open_number(place, name)? else { continue }
+            if most == 0 { no = true }
+            opts.thought_limit = .Some(std.num.min(most, opts.thought_limit ?? most))
+        }
         opts.old_thoughts = opts.old_thoughts && place.bool_or("preserve_thinking", true)?
     }
     if yes && !no && !able { fail Problem { message: "this model does not think, so enable_thinking can only be false" } }
     if no || !able { opts.effort = .Off }
     else if named is .Some(effort) { opts.effort = effort }
     else if yes && opts.effort == .Off { opts.effort = .High }
+}
+
+/// How Qwen advises to draw tokens while the models think. What somebody chose
+/// stays. The most likely token each time leads to thoughts without an end.
+priv fn advise(mut opts: Options, form: Form) {
+    if !opts.given.contains("top_k") { opts.top_k = 20 }
+    if !opts.given.contains("top_p") { opts.top_p = 0.95 }
+    if !opts.given.contains("temperature") { opts.temperature = if form == .Qwen3 { 0.6 } else { 1.0 } }
+    if form == .Qwen35 && !opts.given.contains("presence_penalty") { opts.presence_penalty = 1.5 }
 }
 
 // What the model thought before a message.
@@ -76,6 +89,81 @@ priv fn write_thoughts(t: Tokenizer, form: Form, mut w: Writer, thoughts: str) n
     w.text.push(thoughts)
     write(t, mut w, if form == .Qwen4 { "</think>" } else { "\n</think>\n\n" })?
 }
+
+/// How the model may think before its answer.
+priv struct Thinking {
+    // The most tokens that it chooses for this. With none, it answers at once.
+    priv most: u64 = 0
+    // What it says when it has used them up.
+    priv hurry: Vec<u64> = []
+    // The tokens that end the thoughts, however they go.
+    priv end: Vec<u64> = []
+}
+
+// What Qwen proposes for thoughts that have to come to an end.
+priv const OUT_OF_TIME: str = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now."
+
+priv fn closing(t: Tokenizer, form: Form) -> Thinking needs { TextSystem } fails { Problem } {
+    let breaks = form != .Qwen4
+    let hurry = encode(t, "$OUT_OF_TIME${if breaks { "\n" } else { "" }}", false)?
+    let w = Writer { room: std.u64.MAX }
+    write(t, mut w, if breaks { "</think>\n\n" } else { "</think>" })?
+    cut(t, mut w)?
+    Thinking { hurry: move hurry, end: move w.ids }
+}
+
+// Shorter thoughts are not worth it.
+priv const LEAST_THOUGHTS: u64 = 128
+
+// The most tokens for the thoughts after a prompt of this length, if it takes so
+// many to end them. The answer keeps half of the room, or 8,192 tokens of it.
+priv fn thought_room(opts: Options, prompt: u64, ending: u64) -> u64 {
+    if opts.effort == .Off { return 0 }
+    let room = std.num.min(opts.limit, opts.capacity-std.num.min(opts.capacity, prompt))
+    let most = room-std.num.min(room/2, 8192)
+    most -= std.num.min(most, ending)
+    let wanted = opts.thought_limit ?? (if opts.effort == .XHigh { 16384 } else { 8192 })
+    if most < std.num.min(wanted, LEAST_THOUGHTS) { 0 } else { std.num.min(most, wanted) }
+}
+
+priv fn thinking_after(t: Tokenizer, form: Form, opts: Options, prompt: u64) -> Thinking needs { TextSystem } fails { Problem } {
+    let plan = closing(t, form)?
+    plan.most = thought_room(opts, prompt, plan.hurry.len()+plan.end.len())
+    move plan
+}
+
+/// What the model has thought so far.
+priv struct Thoughts {
+    priv plan: Thinking
+    priv text: std.bytes.Bytes
+    // How much of the text the caller has.
+    priv sent: u64 = 0
+    priv tokens: u64 = 0
+    priv over: bool = false
+}
+
+/// Go on with a token while the model thinks. White space at the start is no
+/// part of the thoughts.
+priv fn take_thought(mut r: Reply, id: u64, piece: [u8]) {
+    r.thoughts.tokens += 1
+    if id == r.thoughts.plan.end[0] {
+        r.thoughts.over = true
+        r.due = r.thoughts.plan.end.slice(1, r.thoughts.plan.end.len())
+    } else if !r.thoughts.over {
+        for b in piece { if !r.thoughts.text.is_empty() || !std.bytes.is_space(b) { r.thoughts.text.push_byte(b) } }
+        let size = r.thoughts.text.len()
+        if r.due.is_empty() && r.thoughts.tokens >= r.thoughts.plan.most && std.bytes.utf8_safe_prefix_len(r.thoughts.text, size) == size {
+            r.due = r.thoughts.plan.hurry.clone()
+            r.due.append_copy(r.thoughts.plan.end)
+        }
+    }
+    if r.thoughts.over && r.due.is_empty() { r.stage = .Text }
+}
+
+// Where the thoughts end without a part of a character or white space behind them.
+priv fn thoughts_end(r: Reply) -> u64 { std.bytes.utf8_safe_prefix_len(r.thoughts.text, text_end(r.thoughts.text)) }
+
+priv fn reply_thoughts(r: Reply) -> str { std.text.from_utf8_lossy(r.thoughts.text.view_of()[0..thoughts_end(r)]) }
 
 priv fn open_thoughts(t: Tokenizer, form: Form, mut w: Writer) needs { TextSystem } fails { Problem } {
     write(t, mut w, if form == .Qwen4 { "<think>" } else { "<think>\n" })?

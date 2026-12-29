@@ -1,14 +1,18 @@
 namespace brunner
 
 /// What a reply has said so far: a text, calls of tools, or a text and then calls.
+/// The model can think before that.
 priv struct Reply {
+    priv thoughts: Thoughts
     priv text: std.bytes.Bytes
     // How much of the text the caller has.
     priv sent: u64 = 0
     priv stops: Vec<Stop>
     priv guide: Guide
     priv calls: Vec<Call> = []
-    priv stage: Stage = .Text
+    priv stage: Stage
+    // Tokens that come next, whatever the model would choose.
+    priv due: Vec<u64> = []
     // When its request came. The IDs of its calls start with this number.
     priv started: u64
     // Whether it is over without a token for the end.
@@ -17,6 +21,7 @@ priv struct Reply {
 
 @derive(Copy, Eq)
 priv enum Stage {
+    Thinking
     Text
     Call
     // After a call, and maybe after the line break that some models write there.
@@ -25,15 +30,23 @@ priv enum Stage {
 
 /// A new part of a reply. The arguments of a call are JSON and come bit by bit.
 priv enum Output {
+    Thought { text: str }
     Text { text: str }
     Call { index: u64, id: str, name: str }
     Arguments { index: u64, text: str }
 }
 
-priv fn new_reply(opts: Options, started: u64) -> Reply {
+priv fn new_reply(opts: Options, started: u64, thinking: Thinking = Thinking {}) -> Reply {
     let stops: Vec<Stop> = []
     for text in opts.stop { if !text.is_empty() { stops.push(stop_at(text)) } }
-    Reply { text: std.bytes.Bytes.new(), stops: move stops, guide: guide(if opts.schema is .Some(s) { s.root } else { ANYTHING }), started }
+    Reply {
+        thoughts: Thoughts { plan: thinking.clone(), text: std.bytes.Bytes.new() }
+        text: std.bytes.Bytes.new()
+        stops: move stops
+        guide: guide(if opts.schema is .Some(s) { s.root } else { ANYTHING })
+        stage: if thinking.most > 0 { .Thinking } else { .Text }
+        started
+    }
 }
 
 /// Go on from the text that the reply begins with. The caller has it already.
@@ -70,11 +83,14 @@ priv fn reply_calls(r: Reply) -> Vec<ToolCall> {
     move calls
 }
 
-/// Whether a token can come next.
+/// Whether a token can come next. The rules for the reply do not count for the
+/// thoughts before it.
 priv fn reply_fits(t: Tokenizer, opts: Options, mut r: Reply, id: u64) -> bool {
+    if r.stage is .Thinking { return true }
     if opts.calls is .Some(rules) {
         if id == rules.open { return may_call(opts, rules, r) }
         match r.stage {
+            .Thinking => {}
             .Text => { if rules.must { return false } }
             .Call => {
                 let .Some(s) = rules.schema else { return false }
@@ -92,6 +108,7 @@ priv fn reply_fits(t: Tokenizer, opts: Options, mut r: Reply, id: u64) -> bool {
 // A text that has to fit a schema would be cut short by a call.
 priv fn may_call(opts: Options, rules: CallRules, r: Reply) -> bool {
     rules.schema.is_some() && match r.stage {
+        .Thinking => false
         .Text => opts.schema.is_none() || guide_waits(r.guide)
         .Call => false
         .Called { .. } => true
@@ -104,6 +121,7 @@ priv fn may_call(opts: Options, rules: CallRules, r: Reply) -> bool {
 priv fn reply_take(t: Tokenizer, opts: Options, mut r: Reply, id: u64) fails { Problem } {
     let piece = t.pieces[id]
     if piece.is_empty() { fail Problem { message: "generated unmapped token $id" } }
+    if r.stage is .Thinking { take_thought(mut r, id, piece); return }
     if opts.calls is .Some(rules) {
         if rules.schema is .Some(s) { if take_call(s, rules, mut r, id, piece)? { return } }
     }
@@ -135,7 +153,7 @@ priv fn take_call(s: Schema, rules: CallRules, mut r: Reply, id: u64, piece: [u8
         return true
     }
     match r.stage {
-        .Text => { return false }
+        .Thinking | .Text => { return false }
         .Call => {
             if id == rules.close {
                 r.stage = .Called { spaced: false }
@@ -162,6 +180,11 @@ priv fn text_end(text: [u8]) -> u64 {
 /// space that a call could follow.
 priv fn reply_news(mut r: Reply, opts: Options, ended: bool) -> Vec<Output> {
     let news: Vec<Output> = []
+    let thought = thoughts_end(r)
+    if thought > r.thoughts.sent {
+        news.push(.Thought { text: std.text.from_utf8_lossy(r.thoughts.text.view_of()[r.thoughts.sent..thought]) })
+        r.thoughts.sent = thought
+    }
     let to = r.text.len()
     if !ended && !r.done && r.stage is .Text {
         for s in r.stops { to = std.num.min(to, r.text.len()-s.seen) }

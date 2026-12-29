@@ -61,6 +61,7 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     if j.opt_field("top_k")?.is_some() {
         let k = open_number(j, "top_k")? ?? 0
         opts.top_k = if k == 0 || k > 256 { 256 } else { k }
+        opts.given.push("top_k")
     }
     for rule in rules { if j.opt_field(rule.name)? is .Some(value) { set_drawing(mut opts, rule, value.as_f64()?, rule.name)? } }
     let stream = j.bool_or("stream", false)?
@@ -84,6 +85,7 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
     // less than four times shorter.
     let room = 4*t.longest*base.capacity
     let prompt = chat_prompt(t, form, opts, tools.shown, add_system(opts, form, move messages), room)?
+    if prompt.thinking.most > 0 { advise(mut opts, form) }
     ApiPrompt {
         model
         options: move opts
@@ -225,7 +227,7 @@ priv fn read_format(format: std.json.Cursor) -> Option<Schema> fails { Problem, 
 priv fn start_reply(t: Tokenizer, mut request: ApiPrompt, s: Session, started: u64) -> Reply fails { Problem } {
     let from = if request.fresh { 0 } else { known_tokens(s, request.prompt.ids) }
     open_pictures(mut request.pictures, request.prompt.pictures, from)?
-    let r = new_reply(request.options, started)
+    let r = new_reply(request.options, started, request.prompt.thinking)
     begin_reply(t, request.options, mut r, request.prompt.begun)?
     move r
 }
@@ -242,23 +244,28 @@ priv fn api_usage(reply: Completion) -> str {
     let cached = reply.cached_tokens
     let input = cached+reply.input_ids.len()
     let output = sampled_count(reply)
-    "{\"prompt_tokens\":$input,\"completion_tokens\":$output,\"total_tokens\":${input+output},\"prompt_tokens_details\":{\"cached_tokens\":$cached}}"
+    let thinking = if reply.thinking_tokens > 0 { ",\"completion_tokens_details\":{\"reasoning_tokens\":${reply.thinking_tokens}}" } else { "" }
+    "{\"prompt_tokens\":$input,\"completion_tokens\":$output,\"total_tokens\":${input+output},\"prompt_tokens_details\":{\"cached_tokens\":$cached}$thinking}"
 }
 
 /// A new part of a reply for a client that reads along.
 priv fn api_delta(part: Output) -> str {
     match part {
+        .Thought { text } => "{\"reasoning_content\":${std.json.encode(text)}}"
         .Text { text } => "{\"content\":${std.json.encode(text)}}"
         .Call { index, id, name } => "{\"tool_calls\":[{\"index\":$index,${api_call(id, name, "")}}]}"
         .Arguments { index, text } => "{\"tool_calls\":[{\"index\":$index,\"function\":{\"arguments\":${std.json.encode(text)}}}]}"
     }
 }
 
-priv fn api_message(text: str, calls: Vec<ToolCall>) -> str {
-    if calls.is_empty() { return "{\"role\":\"assistant\",\"content\":${std.json.encode(text)}}" }
+priv fn api_message(text: str, calls: Vec<ToolCall>, thinking: str = "") -> str {
+    let content = if text.is_empty() && !calls.is_empty() { "null" } else { std.json.encode(text) }
+    let message = "\"role\":\"assistant\",\"content\":$content"
+    // An empty field would look like thoughts to some apps.
+    if !thinking.is_empty() { message.push(",\"reasoning_content\":${std.json.encode(thinking)}") }
     let list = calls.map({ c => "{${api_call(c.id, c.name, c.arguments)}}" })
-    let content = if text.is_empty() { "null" } else { std.json.encode(text) }
-    "{\"role\":\"assistant\",\"content\":$content,\"tool_calls\":[${std.text.join(list, ",")}]}"
+    if !calls.is_empty() { message.push(",\"tool_calls\":[${std.text.join(list, ",")}]") }
+    "{$message}"
 }
 
 priv fn api_call(id: str, name: str, arguments: str) -> str {

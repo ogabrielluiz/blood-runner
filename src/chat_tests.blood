@@ -48,7 +48,7 @@ priv const SEEING: Options = Options { capacity: 32768, blind: "" }
 
 priv const FORMS: [Form; 4] = [.Qwen2, .Qwen3, .Qwen35, .Qwen4]
 
-priv fn prompt_text(form: Form, body: str, base: Options = Options { capacity: 32768 }) -> str needs { TextSystem } fails { Problem, std.json.Bad } {
+priv fn prompt_text(form: Form, body: str, base: Options = Options { capacity: 32768, limit: 32768 }) -> str needs { TextSystem } fails { Problem, std.json.Bad } {
     let t = form_tokenizer(form)?
     shown(t, api_prompt(body, t, base, form != .Qwen2)?.prompt.ids)
 }

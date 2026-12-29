@@ -268,14 +268,16 @@ test "replies are the same without steps that start early" {
             let engine = Engine { model: model_from_source(src, c)? }
             let s = session(c, 512, true)?
             s.gpu = .Some(gpu_session(move src, c, 512)?)
-            for run in 0..4 {
-                let opts = Options { limit: 160, temperature: if run < 2 { 0.0 } else { 1.0 }, top_k: 40 }
+            for run in 0..8 {
+                let opts = Options { limit: 160, temperature: if run%4 < 2 { 0.0 } else { 1.0 }, top_k: 40 }
                 if run%2 == 1 { opts.schema = .Some(person.clone()) }
+                // The thoughts end with an e, by choice or after 30 tokens. More tokens follow that nobody chooses.
+                let thinking = if run < 4 { Thinking {} } else { Thinking { most: 30, hurry: [32, 111, 107], end: [101, 10, 10] } }
                 let prompt = Prompt { ids: encode(t, "$FIRST${run}", true)? }
                 forget(mut s)
                 let rng = std.rand.seeded(run)
-                let reply = generate(engine, t, opts, mut s, mut rng, prompt, [], new_reply(opts, 0), 0.0, { _ => })?
-                assert reply.output_ids.len() > 20 && reply.stop_id.is_none()
+                let reply = generate(engine, t, opts, mut s, mut rng, prompt, [], new_reply(opts, 0, thinking), 0.0, { _ => })?
+                assert reply.output_ids.len() > 20 && reply.stop_id.is_none() && (reply.thinking_tokens > 0) == (run >= 4)
                 fetch_scores(mut s)
                 let scores = s.logits.clone()
                 // Again, choosing from all scores and with nothing ahead.
@@ -283,7 +285,7 @@ test "replies are the same without steps that start early" {
                 s.greedy = false
                 s.lead.until = 0
                 let again = std.rand.seeded(run)
-                let said = new_reply(opts, 0)
+                let said = new_reply(opts, 0, thinking)
                 forward(engine, mut s, prompt.ids)?
                 for i in 0..reply.output_ids.len() {
                     if i > 0 { forward(engine, mut s, reply.output_ids.view_of()[i-1..i])? }

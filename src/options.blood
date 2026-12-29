@@ -24,6 +24,10 @@ Blood Runner • Local Qwen inference
                      (default blood-runner)
   --stdin            Read a single prompt to EOF, up to 1 MiB
   --system TEXT      Override the system message
+  --think LEVEL      How much the model thinks before it answers: off, low, high or
+                     xhigh (default off). Only Qwen4 knows more than on and off. The
+                     thoughts go to stderr. With --serve, this is for requests that do
+                     not say how much
   --raw              Plain continuation, no chat formatting
   --schema FILE      Keep every reply to the JSON schema in this file
   --stop TEXT        End a reply before this text. Can be given several times
@@ -102,6 +106,10 @@ priv struct Options {
     priv repetition_penalty: f32 = 1.0
     priv seed: Option<u64> = .None
     priv effort: Effort = .Off
+    // The most tokens to think for.
+    priv thought_limit: Option<u64> = .None
+    // The settings for how tokens are drawn that somebody chose.
+    priv given: Vec<str> = []
     // Whether Qwen4 sees what it thought before the last question.
     priv old_thoughts: bool = true
 }
@@ -152,6 +160,7 @@ priv fn set_drawing(mut opts: Options, rule: Drawing, value: f64, shown: str) fa
     if !(value >= rule.least && value <= rule.most) { fail Problem { message: "$shown must be between ${rule.least} and ${rule.most}" } }
     let set = rule.set
     set(mut opts, value.to_f32())
+    opts.given.push(rule.name.clone())
 }
 
 priv fn parse_options(args: [str]) -> Options fails { Problem } {
@@ -217,7 +226,14 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
             }
             "--ctx" => { opts.capacity = next_number(args, mut i)? }
             "--max-tokens" | "-n" => { limit = .Some(next_number(args, mut i)?) }
-            "--top-k" => { opts.top_k = next_number(args, mut i)? }
+            "--top-k" => {
+                opts.top_k = next_number(args, mut i)?
+                opts.given.push("top_k")
+            }
+            "--think" => {
+                let .Some(effort) = effort_of(next_value(args, mut i)?) else { fail Problem { message: "--think can be off, low, high or xhigh" } }
+                opts.effort = effort
+            }
             "--seed" => { opts.seed = .Some(next_number(args, mut i)?) }
             _ => {
                 let .Some(rule) = drawings().find({ d => flag == "--${d.name.replace("_", "-")}" }) else {
@@ -267,8 +283,8 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
         fail Problem { message: "--inspect takes only the model and output options" }
     }
     if opts.raw && opts.tokenize is .Some(.Chat) { fail Problem { message: "--tokenize-chat requires chat formatting" } }
-    if opts.system.is_some() && (opts.raw || opts.tokenize is .Some(.Plain) || opts.inspect) {
-        fail Problem { message: "--system requires chat formatting" }
+    for flag in [("--system", opts.system.is_some()), ("--think", opts.effort != .Off)] {
+        if flag.1 && (opts.raw || opts.tokenize is .Some(.Plain) || opts.inspect) { fail Problem { message: "${flag.0} requires chat formatting" } }
     }
     if opts.raw && pictures { fail Problem { message: "--image requires chat formatting" } }
     if opts.stdin && seen_prompt { fail Problem { message: "choose --stdin or a prompt argument" } }

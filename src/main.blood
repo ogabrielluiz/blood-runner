@@ -180,6 +180,7 @@ priv fn run(move opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, 
     if opts.inspect { inspect_model(dir, c, opts.json)?; return }
     let text = if opts.stdin { read_prompt_text()? } else { opts.prompt.clone() }
     let tok = load_tokenizer(dir, c.vocab)?
+    if opts.effort != .Off && chat_form(tok, c.qk_norm) == .Qwen2 { fail Problem { message: "this model does not think, so --think can only be off" } }
     if opts.tokenize is .Some(mode) {
         let token_ids = if mode is .Chat { user_prompt(tok, opts, [], text, c.qk_norm)?.ids }
             else { encode(tok, text, true)? }

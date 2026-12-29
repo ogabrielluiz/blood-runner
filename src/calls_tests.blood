@@ -283,6 +283,7 @@ priv fn news_signs(mut r: Reply, opts: Options, ended: bool) -> str {
     let signs = ""
     for part in reply_news(mut r, opts, ended) {
         signs.push(match part {
+            .Thought { text } => "($text)"
             .Text { text } => text.clone()
             .Call { index, id, name } => if id == "call_7_$index" { "[$index $name " } else { "[wrong ID $id" }
             .Arguments { text, .. } => text.clone()

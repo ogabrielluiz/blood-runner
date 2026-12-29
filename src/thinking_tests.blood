@@ -147,8 +147,8 @@ test "a reply that has begun is past its thoughts" {
 priv fn effort_for(extra: str, usual: Effort = .Off, form: Form = .Qwen4) -> str needs { TextSystem } {
     try {
         let t = form_tokenizer(form)?
-        let request = api_prompt(talk([("user", "Hi")], extra), t, Options { effort: usual }, form != .Qwen2)?
-        assert request.prompt.thinks == (request.options.effort != .Off)
+        let request = api_prompt(talk([("user", "Hi")], extra, ""), t, Options { effort: usual, limit: 2048 }, form != .Qwen2)?
+        assert (request.prompt.thinking.most > 0) == (request.options.effort != .Off)
         effort_name(request.options.effort)
     } catch {
         Problem { message } => message
@@ -189,6 +189,341 @@ test "a request says how much the model thinks" {
             std.test.assert_eq_str(name, effort_for(",\"reasoning_effort\":\"low\",\"$name\":100"), "low")
             std.test.assert_eq_str(name, effort_for(",\"$name\":100"), "off")
             std.test.assert_eq_str(name, effort_for(",\"$name\":\"a\""), "$name must be a whole number")
+        }
+    }
+}
+
+priv const THINKERS: [Form; 3] = [.Qwen3, .Qwen35, .Qwen4]
+
+// The start of a reply to a short question, before which the model may think.
+priv fn thinking_reply(t: Tokenizer, form: Form, mut opts: Options, most: u64) -> Reply needs { TextSystem } fails { Problem } {
+    opts.effort = .High
+    opts.limit = 2048
+    opts.thought_limit = .Some(most)
+    let prompt = chat_prompt(t, form, opts, [], [text_message(.User, "Hi")], 10000)?
+    assert prompt.thinking.most == most
+    new_reply(opts, 7, prompt.thinking)
+}
+
+// Let a model choose these tokens one after the other. If it gets another one,
+// it wants the same again. This is what the caller hears, with thoughts in round
+// brackets, a bar after every token and a dot for the end.
+priv fn wished(t: Tokenizer, opts: Options, mut r: Reply, ids: Vec<u64>) -> str needs { Metal, std.Unsafe } fails { Problem } {
+    let s = session(tiny_config(), 8, false, 0)?
+    let rng = std.rand.seeded(1)
+    let signs = ""
+    let at: u64 = 0
+    while !r.done && (at < ids.len() || !r.due.is_empty()) {
+        s.logits = Vec.filled(t.pieces.len(), 0.0)
+        if at < ids.len() { s.logits[ids[at]] = 9.0 }
+        let id = next_token(t, opts, mut s, std.Map.new(), mut rng, mut r)?
+        if is_end(t, id) { return "$signs." }
+        if at < ids.len() && id == ids[at] { at += 1 }
+        reply_take(t, opts, mut r, id)?
+        signs.push("${news_signs(mut r, opts, false)}|")
+    }
+    signs
+}
+
+test "the thoughts of a reply come before its text" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in THINKERS {
+            let t = form_tokenizer(form)?
+            let end = token_named(t, "</think>") ?? 0
+            // The older models have learned to leave a line empty after their thoughts.
+            let line = if form == .Qwen4 { "" } else { "||" }
+            let opts = Options {}
+            let r = thinking_reply(t, form, mut opts, 100)?
+            let ids: Vec<u64> = []
+            for piece in ["\n", " Let", " me", "\n\n", "see. \n"] { ids.append_copy(cut_tokens(mut t, piece, 1000)) }
+            ids.push(end)
+            for piece in ["An", "swer \n", "<b>"] { ids.append_copy(cut_tokens(mut t, piece, 1000)) }
+            ids.push(t.end_msg)
+            // The template cuts the white space at both ends of the thoughts.
+            std.test.assert_eq_str("news", wished(t, opts, mut r, ids)?, "|(Let)|( me)||(\n\nsee.)||${line}An|swer \n|<b>|.")
+            std.test.assert_eq_str("thoughts", reply_thoughts(r), "Let me\n\nsee.")
+            std.test.assert_eq_str("text", reply_text(r), "Answer \n<b>")
+            assert r.thoughts.tokens == 6+line.len() && news_signs(mut r, opts, true) == ""
+
+            // Nothing to think about.
+            let brief = thinking_reply(t, form, mut opts, 100)?
+            std.test.assert_eq_str("brief", wished(t, opts, mut brief, [end, 65, t.end_msg])?, "|${line}A|.")
+            assert reply_thoughts(brief) == "" && reply_text(brief) == "A"
+
+            // Tokens can be parts of characters.
+            let signs = thinking_reply(t, form, mut opts, 100)?
+            std.test.assert_eq_str("signs", wished(t, opts, mut signs, [0xc3, 0xa9, 0xc3, end, 0xc3, 0xa9])?, "|(é)|||$line|é|")
+            assert reply_thoughts(signs) == "é"
+        }
+    }
+}
+
+test "an end or a call ends the thoughts first" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in THINKERS {
+            let t = form_tokenizer(form)?
+            let line = if form == .Qwen4 { "" } else { "||" }
+            for end in [t.end_msg, t.end_text] {
+                let opts = Options {}
+                let r = thinking_reply(t, form, mut opts, 100)?
+                std.test.assert_eq_str("end", wished(t, opts, mut r, [72, end])?, "(H)||$line.")
+                assert reply_thoughts(r) == "H" && reply_text(r) == ""
+            }
+            let (open, close) = (token_named(t, "<tool_call>") ?? 0, token_named(t, "</tool_call>") ?? 0)
+            let ids: Vec<u64> = [72, open]
+            ids.append_copy(cut_tokens(mut t, call_text(form, "a"), 1000))
+            ids.push(close)
+            ids.push(t.end_msg)
+            let opts = Options { calls: .Some(rules_of(form, "[${tool("a", "{}")}]")?) }
+            let r = thinking_reply(t, form, mut opts, 100)?
+            std.test.assert_eq_str("call", wished(t, opts, mut r, ids)?, "(H)||$line|[0 a {}||.")
+            assert reply_thoughts(r) == "H" && reply_calls(r).len() == 1
+            // Without tools, this token is a text like any other.
+            let plain = Options {}
+            let other = thinking_reply(t, form, mut plain, 100)?
+            std.test.assert_eq_str("no tools", wished(t, plain, mut other, [open, t.end_msg])?, "(<tool_call>)||$line.")
+        }
+    }
+}
+
+priv const HURRY: str = "Considering the limited time by the user, I have to give the solution based on the thinking directly now."
+
+test "thoughts end at their limit, after a whole character" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in THINKERS {
+            let t = form_tokenizer(form)?
+            for case in [(3u64, "ab😀", "ab😀"), (2, "ab😀", "ab"), (1, "abc", "a"), (4, "ab \n\nc", "ab \n")] {
+                let opts = Options {}
+                let r = thinking_reply(t, form, mut opts, case.0)?
+                let ids = cut_tokens(mut t, "${case.1}!", 1)
+                let _ = wished(t, opts, mut r, ids)?
+                std.test.assert_eq_str(case.1, reply_thoughts(r), "${case.2}\n\n$HURRY")
+                // It still wants to say what it had no more time for.
+                std.test.assert_eq_str(case.1, reply_text(r), "${case.1}!"[case.2.len()..case.1.len()+1])
+                assert !reply_fits(t, Options { schema: .Some(schema_of(r#"{"type":"integer"}"#)?) }, mut r, 65)
+            }
+        }
+    }
+}
+
+test "the rules for a reply count once its thoughts are over" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in THINKERS {
+            let t = form_tokenizer(form)?
+            let end = token_named(t, "</think>") ?? 0
+            let line = if form == .Qwen4 { "" } else { "||" }
+
+            let number = Options { schema: .Some(schema_of(r#"{"type":"integer","maximum":99}"#)?) }
+            let r = thinking_reply(t, form, mut number, 100)?
+            std.test.assert_eq_str("schema", wished(t, number, mut r, [65, end])?, "(A)||$line")
+            std.test.assert_eq_str("schema", fitting(t, number, mut r), "")
+            std.test.assert_eq_str("schema", wished(t, number, mut r, [52, 50, t.end_msg])?, "4|2|")
+            assert r.done && reply_text(r) == "42"
+
+            let stops = Options { stop: ["no"] }
+            let said = thinking_reply(t, form, mut stops, 100)?
+            let ids = cut_tokens(mut t, "no, n", 1)
+            ids.push(end)
+            ids.append_copy(cut_tokens(mut t, "oh no no", 1))
+            std.test.assert_eq_str("stop", wished(t, stops, mut said, ids)?, "(n)|(o)|(,)||( n)||${line}o|h| |||")
+            assert said.done && reply_thoughts(said) == "no, n" && reply_text(said) == "oh "
+
+            let must = Options { calls: .Some(rules_of(form, "[${tool("a", "{}")}]", ",\"tool_choice\":\"required\"")?) }
+            let forced = thinking_reply(t, form, mut must, 100)?
+            std.test.assert_eq_str("call", wished(t, must, mut forced, [65, end])?, "(A)||$line")
+            std.test.assert_eq_str("call", fitting(t, must, mut forced), "<")
+        }
+    }
+}
+
+test "the answer keeps room, however long the model may think" {
+    // The most tokens for the reply, the context, the wish of the request, and what is left for the thoughts of a
+    // prompt that takes 1,000 tokens.
+    provide { TextSystem } {
+        let t = form_tokenizer(.Qwen4)?
+        let end = closing(t, .Qwen4)?
+        let words = end.hurry.len()+end.end.len()
+        for case in [
+            (100000u64, 100000u64, 50000u64, 50000u64), (100000, 40000, 50000, 39000-8192-words), (20000, 100000, 50000, 20000-8192-words)
+            (2000, 100000, 50000, 1000-words), (100000, 3000, 50000, 1000-words), (2000, 100000, 100, 100), (2000, 100000, 1, 1)
+            // This is too little to think at all.
+            (300, 100000, 50000, 0), (1, 100000, 50000, 0), (100000, 1100, 50000, 0), (100000, 1000, 50000, 0), (100000, 900, 50000, 0)
+        ] {
+            let opts = Options { effort: .High, limit: case.0, capacity: case.1, thought_limit: .Some(case.2) }
+            std.test.assert_eq_str("$case", "${thought_room(opts, 1000, words)}", "${case.3}")
+            opts.effort = .Off
+            assert thought_room(opts, 1000, words) == 0
+        }
+    }
+}
+
+test "clients get the thoughts in a field of their own" {
+    std.test.assert_eq_str("stream", api_delta(.Thought { text: "a\"b\n" }), r#"{"reasoning_content":"a\"b\n"}"#)
+    std.test.assert_eq_str("text", api_message("a", [], "b\n"), r#"{"role":"assistant","content":"a","reasoning_content":"b\n"}"#)
+    std.test.assert_eq_str("call", api_message("", [ToolCall { id: "x", name: "a", arguments: "{}" }], "b"), r#"{"role":"assistant","content":null,"reasoning_content":"b","tool_calls":[{"id":"x","type":"function","function":{"name":"a","arguments":"{}"}}]}"#)
+    let reply = Completion {
+        text: "ab", thinking: "c", thinking_tokens: 5, input_ids: [7, 8, 9], output_ids: [1, 2, 3, 4, 5, 6, 7], stop_id: .Some(3)
+        finish_reason: "stop", cached_tokens: 40, load_ms: 0.0, ttft_ms: 0.0, decode_tps: 0.0
+    }
+    std.test.assert_eq_str("usage", api_usage(reply), r#"{"prompt_tokens":43,"completion_tokens":8,"total_tokens":51,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":5}}"#)
+}
+
+test "a request can limit the thoughts, and the smallest limit counts" {
+    provide { TextSystem } {
+        let t = form_tokenizer(.Qwen35)?
+        let base = Options { effort: .Low, limit: 8192, capacity: 8192 }
+        for case in [
+            ("", 4000u64), (",\"thinking_budget\":300", 300), (",\"thinking_budget_tokens\":300,\"chat_template_kwargs\":{\"thinking_budget\":200}", 200)
+            (",\"thinking_token_budget\":100000", 4000), (",\"reasoning_budget_tokens\":-1", 4000), (",\"thinking_budget\":1", 1)
+        ] {
+            let most = api_prompt(talk([("user", "Hi")], case.0, ""), t, base, true)?.prompt.thinking.most
+            std.test.assert_msg(if case.1 == 4000 { most > 3900 && most < 4096 } else { most == case.1 }, "${case.0}: $most")
+        }
+    }
+}
+
+test "Qwen's advice for thinking fills in what nobody chose" {
+    provide { TextSystem } {
+        let served = parse_options(["--serve", "0", "--temperature", "0.3", "--top-k", "7"])?
+        let think = ",\"reasoning_effort\":\"high\""
+        for case in [
+            (Form.Qwen4, Options { limit: 2048 }, "$think", "1.0 0.95 20 0.0 0.0"), (.Qwen35, Options { limit: 2048 }, "$think", "1.0 0.95 20 0.0 1.5")
+            (.Qwen3, Options { limit: 2048 }, "$think", "0.6 0.95 20 0.0 0.0"), (.Qwen4, Options { limit: 2048 }, "", "0.0 1.0 40 0.0 0.0")
+            // This is too little to think at all.
+            (.Qwen4, Options { limit: 100 }, "$think", "0.0 1.0 40 0.0 0.0")
+            (.Qwen35, Options { limit: 2048 }, "$think,\"temperature\":0,\"presence_penalty\":0", "0.0 0.95 20 0.0 0.0")
+            (.Qwen4, Options { limit: 2048 }, "$think,\"top_p\":1,\"top_k\":0,\"min_p\":0.1", "1.0 1.0 256 0.1 0.0")
+            (.Qwen4, served.clone(), "$think", "0.3 0.95 7 0.0 0.0"), (.Qwen4, served.clone(), "$think,\"temperature\":0.4", "0.4 0.95 7 0.0 0.0")
+        ] {
+            let opts = api_prompt(talk([("user", "Hi")], case.2, ""), form_tokenizer(case.0)?, case.1, true)?.options
+            std.test.assert_eq_str(case.2, "${opts.temperature} ${opts.top_p} ${opts.top_k} ${opts.min_p} ${opts.presence_penalty}", case.3)
+        }
+    }
+}
+
+test "the command line can let the model think" {
+    for case in [("off", Effort.Off), ("low", .Low), ("high", .High), ("xhigh", .XHigh)] {
+        assert parse_options(["--think", case.0.clone(), "hello"])?.effort == case.1
+        for mode in ["--chat", "--batch", "--stdin"] { assert parse_options([mode.clone(), "--think", case.0.clone()])?.effort == case.1 }
+        assert parse_options(["--serve", "0", "--think", case.0.clone()])?.effort == case.1
+    }
+    std.test.assert_eq_str("level", option_problem(["--think", "hello"]), "--think can be off, low, high or xhigh")
+    std.test.assert_eq_str("raw", option_problem(["--think", "low", "--raw", "hello"]), "--think requires chat formatting")
+    std.test.assert_eq_str("inspect", option_problem(["--think", "low", "--inspect"]), "--think requires chat formatting")
+}
+
+// A tokenizer with a word for every token of a model.
+priv fn thinking_tokenizer(form: Form, size: u64) -> Tokenizer fails { Problem } {
+    let t = form_tokenizer(form)?
+    while t.pieces.len() < size { t.pieces.push(std.bytes.of_str("${t.pieces.len()%130}")) }
+    t
+}
+
+// These models have learned nothing. The first two never choose a control token,
+// so only their limit ends the thoughts.
+priv fn check_thinking_talk(engine: Engine, form: Form, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+    let t = thinking_tokenizer(form, engine.model.config.vocab)?
+    let end = closing(t, form)?
+    let person = schema_of(PERSON)?
+    let list: Vec<(str, str)> = [("system", RULES), ("user", FIRST)]
+    let plain = ask(engine, t, mut s, json_request(list, PERSON))?
+    assert plain.thinking == "" && plain.thinking_tokens == 0
+    for extra in [",\"temperature\":0", ",\"seed\":5"] {
+        let think = ",\"reasoning_effort\":\"high\",\"thinking_budget\":20$extra"
+        let body = json_request(list, PERSON, think)
+        let reply = ask(engine, t, mut s, body)?
+        std.test.assert_eq_str(extra, judged(person, reply.text)?, reply.text)
+        assert reply.finish_reason == "stop"
+        if engine.files.is_none() { assert reply.thinking.ends_with("\n\n$HURRY") && reply.thinking_tokens == 20+end.hurry.len()+end.end.len() }
+        assert reply.thinking_tokens > 1 && reply.thinking_tokens < reply.output_ids.len()
+        assert ask(engine, t, mut s, body.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == reply.output_ids
+
+        // Qwen4 sees its old thoughts, so it has read all but the last token already. For the others they are gone after
+        // another question, and so are the tokens behind them. A text can come back in other tokens than the model
+        // chose, but not if every token is a byte.
+        let same = form == .Qwen4 && t.pieces.len() == form_tokenizer(form)?.pieces.len()
+        let next = talk(list, think).replace("}],\"reasoning", "},${api_message(reply.text, [], reply.thinking)},{\"role\":\"user\",\"content\":\"$SECOND\"}],\"reasoning")
+        let known = ask(engine, t, mut s, next)?
+        let read = reply.cached_tokens+reply.input_ids.len()
+        std.test.assert_msg(if same { known.cached_tokens == read+reply.output_ids.len()-1 } else { known.cached_tokens > read-60 && known.cached_tokens < read }, "${known.cached_tokens} of $read")
+        assert ask(engine, t, mut s, next.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == known.output_ids
+    }
+}
+
+test "thoughts come before a reply under a schema, and the conversation goes on" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        for case in [(1u64, Form.Qwen3), (2, .Qwen35), (1, .Qwen4), (2, .Qwen4)] {
+            let c = talk_config(case.0)
+            c.vocab = form_tokenizer(case.1)?.pieces.len()
+            c.limit = 1024
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 1024)?
+            check_thinking_talk(engine, case.1, mut s)?
+        }
+    }
+}
+
+@tag("slow")
+test "thoughts come before a small Qwen4's reply under a schema" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s => check_thinking_talk(engine, .Qwen4, mut s) catch { std.json.Bad { .. } => { fail Problem { message: "bad JSON" } }, _ => ? } })?
+    }
+}
+
+test "the server and the command line keep thoughts and answers apart" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let t = form_tokenizer(.Qwen3)?
+        let c = talk_config(1)
+        c.vocab = t.pieces.len()
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let s = session(c, 640)?
+        let opts = Options { capacity: 640, limit: 640, effort: .Low, thought_limit: .Some(12), temperature: 0.0, given: ["temperature"] }
+        let asked = talk([("user", "Hi")], "", "\"max_tokens\":340,")
+        let reply = ask(engine, t, mut s, asked.replace("\"messages\"", "\"reasoning_effort\":\"low\",\"thinking_budget\":12,\"temperature\":0,\"messages\""))?
+        assert reply.thinking.ends_with(HURRY) && reply.text.len() > 100
+
+        let whole = served(engine, t, opts, mut s, posted(asked))?.split("\r\n\r\n")[1].clone()
+        let message = std.json.Cursor.new(whole).field("choices")?.index(0)?.field("message")?
+        std.test.assert_eq_str("whole", message.field("reasoning_content")?.as_str()?, reply.thinking)
+        std.test.assert_eq_str("whole", message.field("content")?.as_str()?, reply.text)
+        assert whole.contains("\"completion_tokens_details\":{\"reasoning_tokens\":${reply.thinking_tokens}}")
+        assert !served(engine, t, opts, mut s, posted(asked.replace("\"messages\"", "\"enable_thinking\":false,\"messages\"")))?.contains("reasoning")
+
+        let frames = served(engine, t, opts, mut s, posted(asked.replace("\"messages\"", "\"stream\":true,\"messages\"")))?.split("\r\n\r\n")[1].split("\n\n")
+        let thoughts = ""
+        let text = ""
+        for frame in frames {
+            if !frame.starts_with("data: {") { continue }
+            let delta = std.json.Cursor.new(frame[6..frame.len()]).field("choices")?.index(0)?.field("delta")?
+            let more = delta.str_or("reasoning_content", "")?
+            let said = delta.str_or("content", "")?
+            // No piece has both, and no thought comes late.
+            assert more.is_empty() || said.is_empty() && text.is_empty()
+            thoughts.push(more)
+            text.push(said)
+        }
+        std.test.assert_eq_str("stream", thoughts, reply.thinking)
+        std.test.assert_eq_str("stream", text, reply.text)
+
+        provide { std.sys.Stdio.Capture } {
+            // Who redirects the output gets only the answer.
+            opts.limit = 340
+            execute(engine, Conversation { state: session(c, 640)?, rng: std.rand.seeded(1) }, t, opts, "Hi", 0)?
+            std.test.assert_eq_str("answer", std.sys.Stdio.Capture.stdout_text()?, "${reply.text}\n")
+            std.test.assert_eq_str("thoughts", std.sys.Stdio.Capture.stderr_text()?, "${reply.thinking}\n\n")
+            std.sys.Stdio.Capture.clear_stdout()
+            opts.json = true
+            opts.chat = true
+            let chat = Conversation { state: session(c, 640)?, rng: std.rand.seeded(1) }
+            turn(engine, t, opts, mut chat, "Hi", 0.0)?
+            let line = std.sys.Stdio.Capture.stdout_text()?
+            std.test.assert_eq_str("JSON", std.json.Cursor.new(line).field("thinking")?.as_str()?, reply.thinking)
+            // Qwen4 needs them for the next message.
+            std.test.assert_eq_str("kept", chat.said[1].thoughts, reply.thinking)
         }
     }
 }

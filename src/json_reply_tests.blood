@@ -128,15 +128,16 @@ test "guesses change nothing in a small Qwen4's reply under a schema" {
             let t = json_tokenizer()?
             let person = schema_of(PERSON) catch { _ => { fail Problem { message: "bad schema" } } }
             let prompt = Prompt { ids: small_tokens(60, 41) }
-            for run in 0..4 {
-                let opts = Options { limit: 800, schema: .Some(person.clone()), temperature: if run == 0 { 0.0 } else { 1.0 }, top_k: 40 }
+            for run in 0..6 {
+                let opts = Options { limit: 800, schema: .Some(person.clone()), temperature: if run%4 == 0 { 0.0 } else { 1.0 }, top_k: 40 }
+                let thinking = if run < 4 { Thinking {} } else { Thinking { most: 40, hurry: [32, 111, 107], end: [101, 10, 10] } }
                 let texts: Vec<str> = []
                 for rest in [0u64, 1000000] {
                     forget(mut s)
                     s.ahead.rest = rest
                     let rng = std.rand.seeded(run)
-                    let reply = generate(engine, t, opts, mut s, mut rng, prompt, [], new_reply(opts, 0), 0.0, { _ => })?
-                    assert reply.finish_reason == "stop" && (s.timing.guesses > 0) == (rest == 0)
+                    let reply = generate(engine, t, opts, mut s, mut rng, prompt, [], new_reply(opts, 0, thinking), 0.0, { _ => })?
+                    assert reply.finish_reason == "stop" && (s.timing.guesses > 0) == (rest == 0) && (reply.thinking_tokens > 0) == (run >= 4)
                     std.test.assert_eq_str("run $run", judged(person, reply.text)?, reply.text)
                     texts.push(reply.text.clone())
                 }

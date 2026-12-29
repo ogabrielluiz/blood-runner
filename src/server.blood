@@ -114,7 +114,7 @@ priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Optio
         if include_usage { send_bytes(to.fd, "data: {$meta,\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":$usage}\n\n")? }
         send_bytes(to.fd, "data: [DONE]\n\n")?
     } else {
-        let choice = "{\"index\":0,\"message\":${api_message(reply.text, reply.tool_calls)},\"finish_reason\":$finish}"
+        let choice = "{\"index\":0,\"message\":${api_message(reply.text, reply.tool_calls, reply.thinking)},\"finish_reason\":$finish}"
         send_json(to, "200 OK", "{$meta,\"object\":\"chat.completion\",\"choices\":[$choice],\"usage\":$usage}")?
     }
 }

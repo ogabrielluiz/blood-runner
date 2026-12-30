@@ -3,7 +3,7 @@ namespace brunner
 test "a line ends at its break or with the input, and may not be endless" {
     provide { std.sys.Stdio.Capture, Metal, Idle } {
         let state = session(tiny_config(), 8, false, 0)?
-        let long = "b".repeat(1048577)
+        let long = "b".repeat(MOST_TEXT+1)
         // What comes in, and the lines. A dash stands for one that is too long.
         for case in [
             ("", ""), ("a", "a|"), ("a\n", "a|"), ("a\r\n\nb", "a||b|")
@@ -34,7 +34,7 @@ test "a batch goes on after a line that has no reply" {
             std.sys.Stdio.Capture.feed_text("Hi\n${"a ".repeat(200)}\n\nHi\n")
             // Text in an old encoding, and more than anyone can mean as a line.
             std.sys.Stdio.Capture.feed([72, 233, 10])
-            std.sys.Stdio.Capture.feed_text("${"b".repeat(1100000)}\nHi")
+            std.sys.Stdio.Capture.feed_text("${"b".repeat(MOST_TEXT+100000)}\nHi")
             let chat = Conversation { state: session(c, 256, false, 0)?, rng: std.rand.seeded(1) }
             let reason = try { execute(engine, move chat, t, opts, "", 0)?; "" } catch { Problem { message } => message, _ => ? }
             std.test.assert_eq_str("the end", reason, "3 lines have no reply. The output says why")
@@ -48,7 +48,7 @@ test "a batch goes on after a line that has no reply" {
                 replies.push(move ids)
             }
             assert !replies[0].is_empty() && replies[1] == replies[0] && replies[2] == replies[0]
-            for case in [(1u64, "the prompt does not fit the context of 256 tokens"), (3, "expected UTF-8"), (4, "1 MiB")] {
+            for case in [(1u64, "the prompt does not fit the context of 256 tokens"), (3, "expected UTF-8"), (4, "the line is longer than 16 MiB")] {
                 std.test.assert_msg(std.json.Cursor.new(lines[case.0]).field("error")?.as_str()?.contains(case.1), lines[case.0])
             }
         }

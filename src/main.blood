@@ -1,5 +1,8 @@
 namespace brunner
 
+// Enough for any text that fits the longest context.
+priv const MOST_TEXT: u64 = 16777216
+
 priv struct LineReader {
     priv chunk: std.bytes.Bytes
     priv offset: u64 = 0
@@ -21,12 +24,12 @@ priv fn next_line(mut reader: LineReader, mut state: Session) -> Option<str> nee
         let chunk = reader.chunk.view_of()
         let end = std.bytes.find_byte(chunk, reader.offset, chunk.len(), '\n')
         // The rest of a line that is too long is not the next one.
-        if line.len() + end - reader.offset > 1048576 { long = true }
+        if line.len() + end - reader.offset > MOST_TEXT { long = true }
         if !long { line.push_bytes(chunk[reader.offset..end]) }
         reader.offset = end
         if end < chunk.len() { reader.offset += 1; break }
     }
-    if long { fail Problem { message: "line exceeds 1 MiB" } }
+    if long { fail Problem { message: "the line is longer than ${MOST_TEXT/1048576} MiB" } }
     let bytes = line.view_of()
     let n = bytes.len()
     let end = if n > 0 && bytes[n-1] == '\r' { n-1 } else { n }
@@ -139,8 +142,8 @@ priv fn inspect_model(dir: str, c: Config, json: bool) needs { std.sys.Fs, std.s
 }
 
 priv fn read_prompt_text() -> str needs { std.sys.Stdio } fails { Problem, std.Malformed } {
-    let data = std.sys.Stdio.read_all_bytes(1048576) catch {
-        std.sys.IoError { .. } => { fail Problem { message: "cannot read the prompt. It can have up to 1 MiB" } }
+    let data = std.sys.Stdio.read_all_bytes(MOST_TEXT) catch {
+        std.sys.IoError { .. } => { fail Problem { message: "cannot read the prompt. It can have up to ${MOST_TEXT/1048576} MiB" } }
     }
     data.to_str()?
 }

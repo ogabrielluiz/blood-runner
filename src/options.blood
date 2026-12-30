@@ -22,7 +22,7 @@ Blood Runner • Local Qwen inference
   --serve PORT       Serve /v1/chat/completions on 127.0.0.1 (0 picks a free port)
   --alias NAMES      Model names for --serve to answer to, separated by commas
                      (default blood-runner)
-  --stdin            Read a single prompt to EOF, up to 1 MiB
+  --stdin            Read a single prompt to EOF, up to 16 MiB
   --system TEXT      Override the system message
   --think LEVEL      How much the model thinks before it answers: off, low, high or
                      xhigh (default off). Only Qwen4 knows more than on and off. The

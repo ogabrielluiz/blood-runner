@@ -249,16 +249,20 @@ priv fn last_question(messages: Vec<Message>) -> Option<u64> {
 // The models learn only from the order which result belongs to which call. So
 // it is the one of the calls, if the IDs tell it.
 priv fn sort_results(mut messages: Vec<Message>) {
-    // The calls that wait for their results. Several messages can have some.
+    // The IDs of the calls, without those that have their results.
     let calls: Vec<str> = []
+    // The first call since the last results.
+    let turn: u64 = 0
     let i: u64 = 0
     while i < messages.len() {
         for c in messages[i].calls { calls.push(c.id.clone()) }
         let end = i
         let places: Vec<u64> = []
         while end < messages.len() && messages[end].role is .Tool {
-            let call = messages[end].call.clone()
-            if !call.is_empty() { if std.Vec.find_index(calls, { id => id == call }) is .Some(place) { places.push(place) } }
+            if waiting_call(calls, turn, messages[end].call) is .Some(place) {
+                places.push(place)
+                calls[place] = ""
+            }
             end += 1
         }
         if places.len() == end-i {
@@ -271,9 +275,18 @@ priv fn sort_results(mut messages: Vec<Message>) {
                 }
             }
         }
-        if end > i { calls.clear() }
+        if end > i { turn = calls.len() }
         i = std.num.max(end, i+1)
     }
+}
+
+// The next call that waits for a result with this ID. Some clients use their IDs
+// again, so an older call comes last.
+priv fn waiting_call(calls: Vec<str>, turn: u64, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    for i in turn..calls.len() { if calls[i] == id { return .Some(i) } }
+    for i in 0..turn { if calls[i] == id { return .Some(i) } }
+    .None
 }
 
 // What the model reads about the form of its answers. A model that does not know

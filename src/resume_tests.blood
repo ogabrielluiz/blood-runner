@@ -41,6 +41,10 @@ test "copies go where the next request may part, the shortest prefix leaves firs
     assert prompt_marks(13, 40, 1100, 1064) == [13, 40, 1064, 1100]
     assert prompt_marks(13, 40, 2000, 1064) == [13, 40, 1064, 1744, 2000]
     assert prompt_marks(13, 1200, 2000, 1064) == [13, 1200, 1744, 2000]
+    // Another schema can follow the question, too.
+    assert prompt_marks(13, 40, 400, 0, 140) == [13, 40, 140, 400]
+    assert prompt_marks(13, 40, 1500, 64, 1200) == [13, 40, 64, 944, 1200, 1500]
+    assert prompt_marks(13, 40, 1500, 1300, 1200) == [13, 40, 1300, 1500]
     // A short first message keeps only the start of the reply.
     assert placed([0, 0, 0], prompt_marks(13, 13, 53), 0) == [53, 0, 0]
     // Later on the last three user messages stay within reach.
@@ -54,6 +58,7 @@ test "copies go where the next request may part, the shortest prefix leaves firs
     assert placed([2000, 2500, 2400], prompt_marks(2000, 2900, 2920), 2700) == [2000, 2500, 2900]
     // Four marks for three places. The one that saves the least goes.
     assert placed([0, 0, 0], prompt_marks(100, 180, 1180), 0) == [100, 924, 1180]
+    assert placed([0, 0, 0], prompt_marks(2000, 6000, 9300, 0, 9000), 0) == [2000, 6000, 8744]
     // A copy behind the point where a request goes on cannot be made again.
     assert placed([0, 0, 0], prompt_marks(100, 300, 400), 310) == [400, 0, 0]
     assert plan_copies([], prompt_marks(100, 300, 400), 0).is_empty()

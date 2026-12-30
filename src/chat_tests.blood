@@ -463,40 +463,49 @@ test "the model reads the schema that its answer has to follow" {
     let hi = r#"{"role":"user","content":"Hi"}"#
     let tools = r#","tools":[{"type":"function","function":{"name":"a"}}]"#
     let format = r#","response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object","properties":{"a":{"type":"integer","description":"In \u00b0F"}}}}}"#
-    let rules = "# Response format\n\nWhen you answer the user, the answer has to be JSON that follows this schema:\n{\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"integer\", \"description\": \"In °F\"}}}"
-    // It stands at the end of the instructions, and alone if there are none.
-    let bare: Vec<(Form, str)> = [
-        (.Qwen2, "«im_start»system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.\n\n$rules«im_end»\n")
-        (.Qwen3, "«im_start»system\n$rules«im_end»\n")
-        (.Qwen35, "«im_start»system\n$rules«im_end»\n")
-        (.Qwen4, "«im_start»system\nReasoning effort is set to off.«im_end»\n«im_start»system\n$rules«im_end»\n")
-    ]
+    let form_words = "JSON that follows this schema:\n{\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"integer\", \"description\": \"In °F\"}}}"
+    let rules = "# Response format\n\nYour answer has to be $form_words"
     let told = r#"{"role":"system","content":"Be brief."},{"role":"system","content":"Today is Monday."}"#
     let last = r#"{"role":"system","content":"Be kind."}"#
+    // It stands at the end of the last question, and nothing else changes.
+    let earlier = r#"{"role":"user","content":"Oh"},{"role":"assistant","content":"Yes?"}"#
+    let result = r#"{"role":"user","content":"<tool_response>\nHi\n</tool_response>"}"#
+    let systems: Vec<Option<str>> = [.None, .Some("Be good.")]
+    let talks = ["$hi", "$told,$hi,$last", "$earlier,$hi", "$hi,$result", "$told,$earlier,$hi,{\"role\":\"assistant\",\"content\":\"{\"}"]
     provide { TextSystem } {
-        for item in bare { std.test.assert_eq_str("bare", prompt_text(item.0, "{\"messages\":[$hi]$format}")?.split("«im_start»user")[0], item.1) }
         for form in FORMS {
+            for system in systems {
+                let opts = Options { capacity: 32768, system: system.clone() }
+                for messages in talks {
+                    let plain = prompt_text(form, "{\"messages\":[$messages]}", opts)?
+                    std.test.assert_eq_str(messages, prompt_text(form, "{\"messages\":[$messages]$format}", opts)?, plain.replace("user\nHi«", "user\nHi\n\n$rules«"))
+                    assert plain.contains("user\nHi«")
+                }
+            }
+            let empty = prompt_text(form, "{\"messages\":[${hi.replace("Hi", "")}]$format}")?
+            std.test.assert_msg(empty.contains("«im_start»user\n$rules«im_end»\n"), empty)
+            // Without a question it stands at the end of the instructions. With
+            // tools too, because an agent keeps its schema and asks many questions.
             let joined = if form == .Qwen35 { "Be brief.\n\nToday" } else { "Be brief.«im_end»\n«im_start»system\nToday" }
-            let text = prompt_text(form, "{\"messages\":[$told,$hi,$last]$format}")?
-            std.test.assert_msg(text.contains("$joined is Monday.\n\n$rules«im_end»\n«im_start»user\nHi«im_end»\n«im_start»system\nBe kind.«im_end»\n"), text)
-            let own = prompt_text(form, "{\"messages\":[$hi]$format}", Options { capacity: 32768, system: .Some("Be brief.") })?
-            std.test.assert_msg(own.contains("«im_start»system\nBe brief.\n\n$rules«im_end»\n«im_start»user\n"), own)
+            let alone = prompt_text(form, "{\"messages\":[$told]$format}")?
+            std.test.assert_msg(alone.contains("$joined is Monday.\n\n$rules«im_end»\n«im_start»assistant\n"), alone)
+            let agent = "# Response format\n\nWhen you answer the user, the answer has to be $form_words"
             let armed = prompt_text(form, "{\"messages\":[$told,$hi]$tools$format}")?
-            let end = if form == .Qwen2 || form == .Qwen3 { "Today is Monday.\n\n$rules«im_end»\n«im_start»user\n" } else { "$joined is Monday.\n\n$rules«im_end»\n«im_start»user\n" }
-            std.test.assert_msg(armed.contains(end) && armed.split("# Response format").len() == 2, armed)
+            std.test.assert_msg(armed.contains("Today is Monday.\n\n$agent«im_end»\n«im_start»user\nHi«im_end»\n") && armed.split("# Response format").len() == 2, armed)
+            let new = prompt_text(form, "{\"messages\":[$hi]$tools$format}")?
+            std.test.assert_msg(new.split("«im_start»user\n")[0].contains(agent) && new.split("# Response format").len() == 2, new)
         }
         // Any object will do here, so there is less to say.
-        let object = "# Response format\n\nWhen you answer the user, the answer has to be a JSON object.«im_end»\n«im_start»user\n"
         for kind in [r#"{"type":"json_object"}"#, r#"{"type":"json_schema","json_schema":{"name":"x"}}"#] {
             let text = prompt_text(.Qwen3, "{\"messages\":[$hi],\"response_format\":$kind}")?
-            std.test.assert_msg(text.starts_with("«im_start»system\n$object"), text)
+            std.test.assert_msg(text.starts_with("«im_start»user\nHi\n\n# Response format\n\nYour answer has to be a JSON object.«im_end»\n"), text)
         }
         let described = prompt_text(.Qwen3, "{\"messages\":[$hi]${format.replace("\"x\",", "\"x\",\"description\":\"A place.\",")}}")?
-        std.test.assert_msg(described.starts_with("«im_start»system\n${rules.replace("When", "A place.\n\nWhen")}«im_end»\n"), described)
+        std.test.assert_msg(described.starts_with("«im_start»user\nHi\n\n${rules.replace("Your", "A place.\n\nYour")}«im_end»\n"), described)
         // On the command line too, but a raw prompt stays as it is.
         let t = form_tokenizer(.Qwen3)?
         let opts = Options { schema: .Some(schema_of(r#"{"type":"integer"}"#)?) }
-        assert shown(t, user_prompt(t, opts, [], "Hi", true)?.ids).starts_with("«im_start»system\n# Response format\n\nWhen you answer the user, the answer has to be JSON that follows this schema:\n{\"type\": \"integer\"}«im_end»\n«im_start»user\nHi")
+        assert shown(t, user_prompt(t, opts, [], "Hi", true)?.ids).starts_with("«im_start»user\nHi\n\n# Response format\n\nYour answer has to be JSON that follows this schema:\n{\"type\": \"integer\"}«im_end»\n")
         opts.raw = true
         assert shown(t, user_prompt(t, opts, [], "Hi", true)?.ids) == "Hi"
     }
@@ -861,6 +870,13 @@ test "the places to go on from are the ends of the rules, the last question and 
             assert shown(t, p.ids.slice(0, p.marks[0])).ends_with("s«im_end»\n")
             assert shown(t, p.ids.slice(p.marks[1], p.ids.len())).starts_with("«im_start»user\na«im_end»\n«im_start»assistant\n")
             assert shown(t, p.ids.slice(p.reply, p.ids.len())).starts_with("«im_start»assistant\n")
+            // And the end of the question's own words, if a schema stands behind them.
+            let typed = api_prompt(body.replace("\"r\"}]", "\"r\"}],\"response_format\":{\"type\":\"json_object\"}"), t, Options { capacity: 4096 }, form != .Qwen2)?.prompt
+            assert typed.marks == [p.marks[0], p.marks[1], typed.marks[2], typed.reply] && typed.reply == p.reply+typed.rules
+            let own = typed.ids.slice(0, typed.marks[2])
+            assert shown(t, own).ends_with("«im_start»user\na") && own == p.ids.slice(0, own.len())
+            std.test.assert_eq_str("rules", shown(t, typed.ids.slice(own.len(), own.len()+typed.rules)), "\n\n# Response format\n\nYour answer has to be a JSON object.")
+            assert p.rules == 0
         }
     }
 }

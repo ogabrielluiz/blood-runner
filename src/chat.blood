@@ -25,6 +25,8 @@ priv struct Message {
     priv calls: Vec<ToolCall> = []
     // The ID of the call that this is the result of.
     priv call: str = ""
+    // The rules for the answer to it. They stand behind its own words.
+    priv rules: str = ""
 }
 
 @derive(std.Json)
@@ -122,6 +124,9 @@ priv struct Writer {
     // matter.
     priv room: u64
     priv more: bool = false
+    // Where the rules for the answer begin and end.
+    priv rules_from: u64 = 0
+    priv rules_to: u64 = 0
 }
 
 priv fn cut(t: Tokenizer, mut w: Writer) needs { TextSystem } fails { Problem } {
@@ -231,7 +236,8 @@ priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, me
     if begun.is_empty() { allow_remark(t, opts, w.ids.len(), mut thinking)? }
     let seen: u64 = 0
     for shown in w.pictures { seen = shown.at+shown.rows*shown.cols }
-    Prompt { ids: move w.ids, more: w.more, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, begun: move begun, pictures: move w.pictures, thinking: move thinking }
+    let marks = prompt_marks(system, std.num.max(system, user), reply, seen, w.rules_from)
+    Prompt { ids: move w.ids, more: w.more, marks: move marks, rules: w.rules_to-w.rules_from, reply, begun: move begun, pictures: move w.pictures, thinking: move thinking }
 }
 
 // The last message that the user wrote. Some clients send the results of tools
@@ -292,17 +298,22 @@ priv fn waiting_call(calls: Vec<str>, turn: u64, id: str) -> Option<u64> {
 // What the model reads about the form of its answers. A model that does not know
 // it wants to write a sentence, and the guide leaves it no way to do that but to
 // call one more tool.
-priv fn answer_rules(schema: Schema) -> str {
+priv fn answer_rules(schema: Schema, tools: bool) -> str {
     let about = if schema.about.is_empty() { "" } else { "${schema.about}\n\n" }
     let form = if schema.source.is_empty() { "a JSON object." } else { "JSON that follows this schema:\n${schema.source}" }
-    "# Response format\n\n${about}When you answer the user, the answer has to be $form"
+    "# Response format\n\n$about${if tools { "When you answer the user, the answer" } else { "Your answer" }} has to be $form"
 }
 
 // A conversation without rules gets those of the command line. Qwen2.5 has some
 // of its own. Qwen3.5 has only learned to see one system message at the start.
-// The form of the answers stands behind all of them.
-priv fn add_system(opts: Options, form: Form, move messages: Vec<Message>) -> Vec<Message> {
-    let rules: Vec<Content> = if opts.schema is .Some(s) { [.Text { text: answer_rules(s) }] } else { [] }
+//
+// The form of the answer stands behind the last question, because the next one
+// often has another, and the model reads everything behind a change again. An
+// agent with tools keeps one form for all its questions, so there it stands
+// behind the instructions.
+priv fn add_system(opts: Options, form: Form, move messages: Vec<Message>, tools: bool) -> Vec<Message> {
+    let rules = if opts.schema is .Some(s) { answer_rules(s, tools) } else { "" }
+    if !tools { if last_question(messages) is .Some(asked) { messages[asked].rules = std.mem.take(mut rules) } }
     let all: Vec<Message> = []
     if messages.is_empty() || !(messages[0].role is .System) {
         let text = opts.system ?? (if form == .Qwen2 { DEFAULT_SYSTEM } else { "" })
@@ -323,7 +334,7 @@ priv fn add_system(opts: Options, form: Form, move messages: Vec<Message>) -> Ve
         all.drop_front(last)
         last = 0
     }
-    if !rules.is_empty() { add_paragraph(mut all[last], move rules) }
+    if !rules.is_empty() { add_paragraph(mut all[last], [.Text { text: move rules }]) }
     move all
 }
 
@@ -340,7 +351,7 @@ priv fn user_prompt(t: Tokenizer, opts: Options, said: Vec<Message>, text: str, 
     let form = chat_form(t, qwen3)
     let messages = said.clone()
     messages.push(user_message(text, pictures))
-    chat_prompt(t, form, opts, [], add_system(opts, form, move messages), std.u64.MAX)?
+    chat_prompt(t, form, opts, [], add_system(opts, form, move messages, false), std.u64.MAX)?
 }
 
 priv fn user_message(text: str, pictures: Vec<Shown>) -> Message {
@@ -395,6 +406,14 @@ priv fn write_message(t: Tokenizer, form: Form, m: Message, thoughts: Option<str
     }
     write_parts(t, form, mut w, parts)?
     let spoken = std.Vec.find_index(parts, { part => !is_empty_text(part) }).is_some()
+    if !m.rules.is_empty() {
+        // Without them, the message has to have the same tokens up to here.
+        cut(t, mut w)?
+        w.rules_from = w.ids.len()
+        w.text.push("${if spoken { "\n\n" } else { "" }}${m.rules}")
+        cut(t, mut w)?
+        w.rules_to = w.ids.len()
+    }
     for i in 0..m.calls.len() {
         if form != .Qwen4 && (i > 0 || spoken) { w.text.push(if form == .Qwen35 && i == 0 { "\n\n" } else { "\n" }) }
         write_call(t, form, m.calls[i], mut w)?

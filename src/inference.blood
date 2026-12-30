@@ -32,7 +32,8 @@ priv struct Session {
     // Without recurrent layers a session can go back to any position.
     priv pos: u64 = 0
     priv history: Vec<u64> = []
-    // The length of the last prompt, as far as it is still there.
+    // The length of the last prompt without the rules for its answer, as far as
+    // it is still there.
     priv asked: u64 = 0
     // Where the conversation has a copy because it parts from another one there.
     priv parting: u64 = 0

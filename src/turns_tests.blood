@@ -435,6 +435,22 @@ test "nothing moves for a few tokens" {
     }
 }
 
+// A schema at the end of the last question moves on with every question.
+test "a schema that moves on is no reason to keep a conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_talker(100, { engine, _t, s =>
+            let ids = small_tokens(2000, 24).map({ id => id%250 })
+            let _ = read_prompt(engine, mut s, Prompt { ids: ids.slice(0, 1600), rules: 600 })?
+            for item in [(489u64, 0u64), (488, 1)] {
+                let next = ids.slice(0, item.0)
+                next.push((ids[item.0]+1)%250)
+                turn_to(engine, mut s, next, [])
+                assert s.store.points.len() == item.1 && s.pos == 1600
+            }
+        })?
+    }
+}
+
 // This one can only go back to a mark, however much both have in common.
 @tag("slow")
 test "a question that was changed belongs to the same conversation" {
@@ -611,6 +627,26 @@ test "a request leaves a mark where it parts from known tokens without a copy" {
     let free = session(talk_config(0), 640)?
     has_read(mut free, ids.slice(0, 640), [])
     assert marked(mut free, parted(ids, 600, 639, 7)) == [50, 1900]
+}
+
+test "another schema does not make the model read the conversation again" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let c = talk_config(2)
+        c.limit = 4096
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let s = session(c, 4096)?
+        let t = byte_tokenizer()?
+        let (rules, question) = (RULES.repeat(10), FIRST.repeat(10))
+        let same = "xsystem\n${rules}x\nxuser\n$question".len()
+        let format = ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"const\":7}}}"
+        let first = talk([("system", rules.clone()), ("user", question.clone())], format)
+        assert ask(engine, t, mut s, first)?.cached_tokens == 0
+        assert ask(engine, t, mut s, first.replace("7", "\"seven\""))?.cached_tokens == same
+        let next = talk([("system", rules), ("user", question), ("assistant", "7"), ("user", SECOND)], format)
+        assert ask(engine, t, mut s, next)?.cached_tokens == same
+    }
 }
 
 test "the third conversation with the same start does not read it again" {

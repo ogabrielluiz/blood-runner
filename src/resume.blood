@@ -18,6 +18,9 @@ priv struct Prompt {
     priv marks: Vec<u64> = []
     // The one where this conversation parts from another, or 0.
     priv parting: u64 = 0
+    // How many tokens behind the last question are rules for its answer. The
+    // next request has them behind another question, or has others.
+    priv rules: u64 = 0
     // Where the reply starts, with the tokens that introduce it.
     priv reply: u64 = 0
     // The text that the reply begins with, if the request brought one.
@@ -34,13 +37,19 @@ priv struct Save {
 }
 
 // The system message, the last user message and the reply start here. Another
-// question can follow the last picture, which ends at seen.
-priv fn prompt_marks(system: u64, user: u64, reply: u64, seen: u64 = 0) -> Vec<u64> {
+// question can follow the last picture, which ends at seen, and other rules for
+// the answer can follow the question, where its rules begin.
+priv fn prompt_marks(system: u64, user: u64, reply: u64, seen: u64 = 0, rules: u64 = 0) -> Vec<u64> {
     let marks: Vec<u64> = [system, user]
     if seen > user { marks.push(seen) }
-    if reply-marks[marks.len()-1] > 2*TAIL { marks.push(reply-TAIL) }
-    marks.push(reply)
+    if rules > marks[marks.len()-1] { mark_end(mut marks, rules) }
+    mark_end(mut marks, reply)
     move marks
+}
+
+priv fn mark_end(mut marks: Vec<u64>, end: u64) {
+    if end-marks[marks.len()-1] > 2*TAIL { marks.push(end-TAIL) }
+    marks.push(end)
 }
 
 priv fn shared_prefix(a: [u64], b: [u64]) -> u64 {
@@ -159,7 +168,7 @@ priv fn read_prompt(engine: Engine, mut s: Session, p: Prompt, pictures: Vec<Pic
     defer Metal.drain(pool)
     let seen = see_new(engine, mut s, p.pictures, pictures, from)?
     forward(engine, mut s, p.ids.view_of()[from..p.ids.len()], saves, seen)?
-    s.asked = p.ids.len()
+    s.asked = p.ids.len()-p.rules
     s.parting = p.parting
     from
 }

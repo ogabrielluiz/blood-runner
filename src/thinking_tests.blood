@@ -585,7 +585,8 @@ priv fn check_thinking_talk(engine: Engine, form: Form, mut s: Session) needs { 
     let list: Vec<(str, str)> = [("system", RULES), ("user", FIRST)]
     let plain = ask(engine, t, mut s, json_request(list, PERSON))?
     assert plain.thinking == "" && plain.thinking_tokens == 0
-    for extra in [",\"temperature\":0", ",\"seed\":5"] {
+    let tools = ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\"}}],\"tool_choice\":\"none\""
+    for extra in [",\"temperature\":0", ",\"seed\":5", ",\"temperature\":0$tools", ",\"seed\":5$tools"] {
         let think = ",\"reasoning_effort\":\"high\",\"thinking_budget\":20$extra"
         let body = json_request(list, PERSON, think)
         let reply = ask(engine, t, mut s, body)?
@@ -595,14 +596,19 @@ priv fn check_thinking_talk(engine: Engine, form: Form, mut s: Session) needs { 
         assert reply.thinking_tokens > 0 && reply.thinking_tokens < reply.output_ids.len()
         assert ask(engine, t, mut s, body.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == reply.output_ids
 
-        // Qwen4 sees its old thoughts, so it has read all but the last token already. For the others they are gone after
-        // another question, and so are the tokens behind them. A text can come back in other tokens than the model
-        // chose, but not if every token is a byte.
+        // With tools, the schema stays in the instructions. Qwen4 sees its old thoughts, so it has then read all but the
+        // last token already. For the others they are gone after another question, and so are the tokens behind them. A
+        // text can come back in other tokens than the model chose, but not if every token is a byte.
         let same = form == .Qwen4 && t.pieces.len() == form_tokenizer(form)?.pieces.len()
         let next = body.replace("}],\"response_format", "},${api_message(reply.text, [], reply.thinking)},{\"role\":\"user\",\"content\":\"$SECOND\"}],\"response_format")
         let known = ask(engine, t, mut s, next)?
         let read = reply.cached_tokens+reply.input_ids.len()
-        std.test.assert_msg(if same { known.cached_tokens == read+reply.output_ids.len()-1 } else { known.cached_tokens > read-60 && known.cached_tokens < read }, "${known.cached_tokens} of $read")
+        let right = if !extra.contains("tools") {
+            // It has moved on to the other question, and the first one keeps its own words.
+            let words = shown(t, api_prompt(next, t, Options { capacity: s.capacity }, form != .Qwen2)?.prompt.ids.slice(0, known.cached_tokens))
+            words.ends_with(FIRST)
+        } else if same { known.cached_tokens == read+reply.output_ids.len()-1 } else { known.cached_tokens > read-60 && known.cached_tokens < read }
+        std.test.assert_msg(right, "$extra: ${known.cached_tokens} of $read")
         assert ask(engine, t, mut s, next.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == known.output_ids
     }
 }
@@ -612,11 +618,11 @@ test "thoughts come before a reply under a schema, and the conversation goes on"
         for case in [(1u64, Form.Qwen3), (2, .Qwen35), (1, .Qwen4), (2, .Qwen4)] {
             let c = talk_config(case.0)
             c.vocab = form_tokenizer(case.1)?.pieces.len()
-            c.limit = 1024
+            c.limit = 4096
             let f = talk_fixture(c)?
             let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
             let engine = Engine { model: model_from_source(src, c)? }
-            let s = session(c, 1024)?
+            let s = session(c, 4096)?
             check_thinking_talk(engine, case.1, mut s)?
         }
     }

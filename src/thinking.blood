@@ -76,28 +76,48 @@ priv fn read_thoughts(message: std.json.Cursor) -> Option<str> fails { std.json.
     .None
 }
 
-/// Take the thoughts out of the text of an answer. Some servers leave them there,
-/// and the templates of Qwen3 and Qwen3.5 look for them.
-priv fn split_thoughts(mut m: Message) {
-    let ends = std.text.split(message_words(m), "</think>")
-    if ends.len() == 1 { return }
+/// Take the thoughts out of the text of answers that have no field for them. Some
+/// servers leave them there, and the templates of Qwen3 and Qwen3.5 look for them.
+priv fn split_thoughts(mut messages: Vec<Message>) {
+    for i in 0..messages.len() {
+        if !(messages[i].role is .Assistant) || messages[i].thoughts.is_some() { continue }
+        let text = message_words(messages[i])
+        let found = if i+1 < messages.len() { thoughts_inside(text) } else { thoughts_before(text) }
+        let .Some((thoughts, answer)) = found else { continue }
+        let from: u64 = 0
+        while answer[from..answer.len()].starts_with("\n") { from += 1 }
+        messages[i].thoughts = .Some(trimmed(thoughts))
+        messages[i].parts = [.Text { text: answer[from..answer.len()].clone() }]
+    }
+}
+
+// The thoughts and the answer as the templates find them. They drop what is
+// between two ends.
+priv fn thoughts_inside(text: str) -> Option<(str, str)> {
+    let ends = std.text.split(text, "</think>")
+    if ends.len() == 1 { return .None }
     let starts = std.text.split(ends[0], "<think>")
-    m.thoughts = trimmed(starts[starts.len()-1])
-    let answer = ends[ends.len()-1]
-    let from: u64 = 0
-    while answer[from..answer.len()].starts_with("\n") { from += 1 }
-    m.parts = [.Text { text: answer[from..answer.len()].clone() }]
+    .Some((starts[starts.len()-1].clone(), ends[ends.len()-1].clone()))
+}
+
+// The same for an answer that goes on, of which nothing may get lost.
+priv fn thoughts_before(text: str) -> Option<(str, str)> {
+    if !text.starts_with("<think>") { return .None }
+    let ends = std.text.split(text["<think>".len()..text.len()].clone(), "</think>")
+    if ends.len() == 1 { return .None }
+    .Some((ends[0].clone(), std.text.join(ends.slice(1, ends.len()), "</think>")))
 }
 
 /// Whether the thoughts before a message stand in the prompt. The models have
 /// learned to see those of their work on the last question, and Qwen4 all of
 /// them, even if there are none.
 priv fn thoughts_shown(form: Form, opts: Options, m: Message, recent: bool) -> Option<str> {
+    let thoughts = m.thoughts.clone() ?? ""
     match form {
         .Qwen2 => .None
-        .Qwen3 => if recent && !m.thoughts.is_empty() { .Some(m.thoughts.clone()) } else { .None }
-        .Qwen35 => if recent { .Some(m.thoughts.clone()) } else { .None }
-        .Qwen4 => .Some(if recent || opts.old_thoughts { m.thoughts.clone() } else { "" })
+        .Qwen3 => if recent && !thoughts.is_empty() { .Some(move thoughts) } else { .None }
+        .Qwen35 => if recent { .Some(move thoughts) } else { .None }
+        .Qwen4 => .Some(if recent || opts.old_thoughts { move thoughts } else { "" })
     }
 }
 

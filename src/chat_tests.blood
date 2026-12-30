@@ -471,9 +471,17 @@ test "a reply that has begun goes on" {
     ]
     provide { TextSystem } {
         for item in expected { std.test.assert_eq_str("begun", prompt_text(item.0, body)?, item.1) }
-        // Some clients keep an empty place for the reply.
+        // Some clients keep an empty place for the reply. The model can still
+        // think before it.
         for form in FORMS {
-            for empty in ["null", "\"\"", "[]"] { assert prompt_text(form, body.replace("\"Hello, \"", empty))? == prompt_text(form, r#"{"messages":[{"role":"user","content":"Hi"}]}"#)? }
+            for empty in ["null", "\"\"", "[]"] {
+                for effort in ["off", "high"] {
+                    let extra = ",\"reasoning_effort\":\"$effort\""
+                    let wanted = prompt_text(form, talk([("user", "Hi")], extra, ""))?
+                    assert wanted.trim().ends_with("«think»") == (effort == "high" && form != .Qwen2)
+                    std.test.assert_eq_str(effort, prompt_text(form, body.replace("\"Hello, \"}]", "$empty}]$extra"))?, wanted)
+                }
+            }
         }
         let called = r#"[{"role":"user","content":"Hi"},{"role":"assistant","tool_calls":[{"function":{"name":"a"}}]}]"#
         std.test.assert_eq_str("called", prompt_error(.Qwen4, called), "the last message calls tools, and their results are missing")

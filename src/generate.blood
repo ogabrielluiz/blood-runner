@@ -185,7 +185,7 @@ priv fn turn(engine: Engine, t: Tokenizer, opts: Options, mut chat: Conversation
     std.sys.Stdio.write_out("\n")?
     if opts.chat {
         chat.said.push(user_message(text, shown))
-        chat.said.push(Message { role: .Assistant, parts: [.Text { text: reply.text.clone() }], thoughts: reply.thinking.clone() })
+        chat.said.push(Message { role: .Assistant, parts: [.Text { text: reply.text.clone() }], thoughts: .Some(reply.thinking.clone()) })
     }
     if opts.stats { print_stats(reply, chat.state) }
 }

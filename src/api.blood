@@ -74,7 +74,8 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
         if size > MOST_STOPS { fail Problem { message: "the texts to stop at are longer than ${MOST_STOPS/1024} KiB together" } }
     }
     let pictures: Vec<Picture> = []
-    let messages = read_messages(j.field("messages")?, form, base, mut pictures)?
+    let messages = read_messages(j.field("messages")?, base, mut pictures)?
+    if form == .Qwen3 || form == .Qwen35 { split_thoughts(mut messages) }
     if messages.is_empty() { fail Problem { message: "a conversation needs a message" } }
     if !messages[messages.len()-1].calls.is_empty() { fail Problem { message: "the last message calls tools, and their results are missing" } }
     let tools = read_tools(t, form, j)?
@@ -129,14 +130,14 @@ priv fn is_off(value: std.json.Cursor) -> bool fails { std.json.Bad } {
     }
 }
 
-priv fn read_messages(list: std.json.Cursor, form: Form, opts: Options, mut pictures: Vec<Picture>) -> Vec<Message> fails { Problem, std.json.Bad } {
+priv fn read_messages(list: std.json.Cursor, opts: Options, mut pictures: Vec<Picture>) -> Vec<Message> fails { Problem, std.json.Bad } {
     let messages: Vec<Message> = []
     let left = list
-    while left.next_elem()? is .Some(m) { messages.push(read_message(m, form, opts, mut pictures)?) }
+    while left.next_elem()? is .Some(m) { messages.push(read_message(m, opts, mut pictures)?) }
     move messages
 }
 
-priv fn read_message(m: std.json.Cursor, form: Form, opts: Options, mut pictures: Vec<Picture>) -> Message fails { Problem, std.json.Bad } {
+priv fn read_message(m: std.json.Cursor, opts: Options, mut pictures: Vec<Picture>) -> Message fails { Problem, std.json.Bad } {
     let name = m.field("role")?.as_str()?
     let role = match name {
         // A newer name for the same role.
@@ -157,10 +158,7 @@ priv fn read_message(m: std.json.Cursor, form: Form, opts: Options, mut pictures
     if m.opt_field("content")? is .Some(content) { parts = message_parts(content, role, opts, mut pictures)? }
     else if !(role is .Assistant) { fail Problem { message: "a message with the role '$name' has no content" } }
     let message = Message { role, parts: move parts, calls: move calls, call: m.str_or("tool_call_id", "")? }
-    if role is .Assistant {
-        if read_thoughts(m)? is .Some(thoughts) { message.thoughts = thoughts.clone() }
-        else if form == .Qwen3 || form == .Qwen35 { split_thoughts(mut message) }
-    }
+    if role is .Assistant { message.thoughts = read_thoughts(m)? }
     move message
 }
 

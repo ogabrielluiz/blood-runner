@@ -20,8 +20,8 @@ priv enum Content {
 priv struct Message {
     priv role: Role
     priv parts: Vec<Content>
-    // What the model thought before it.
-    priv thoughts: str = ""
+    // What the model thought before it, if somebody has kept that.
+    priv thoughts: Option<str> = .None
     priv calls: Vec<ToolCall> = []
     // The ID of the call that this is the result of.
     priv call: str = ""
@@ -195,9 +195,15 @@ priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, me
     let asked = last_question(messages)
     let system = w.ids.len()
     let user: u64 = 0
-    // The last message can be the start of the reply, which then goes on from there.
+    // The last message can be the start of the reply, which then goes on from
+    // there. Some clients only keep an empty place for it.
     let whole = messages.len()
-    if whole > 0 && messages[whole-1].role is .Assistant { whole -= 1 }
+    let goes_on = false
+    if whole > 0 && messages[whole-1].role is .Assistant {
+        whole -= 1
+        let last = messages[whole]
+        goes_on = !message_words(last).is_empty() || !(last.thoughts.clone() ?? "").is_empty()
+    }
     for i in first..whole {
         let m = messages[i]
         let at = w.ids.len()
@@ -211,9 +217,9 @@ priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, me
     open_message(t, form, mut w, "assistant")?
     let begun = ""
     let thinking = Thinking {}
-    if whole < messages.len() {
+    if goes_on {
         let m = messages[whole]
-        if form != .Qwen2 { write_thoughts(t, form, mut w, m.thoughts)? }
+        if form != .Qwen2 { write_thoughts(t, form, mut w, m.thoughts.clone() ?? "")? }
         begun = message_words(m)
         write_parts(t, form, mut w, m.parts)?
     } else if form != .Qwen2 {

@@ -136,12 +136,13 @@ More.«/think»«tool_call»
 
 test "a reply that has begun is past its thoughts" {
     provide { TextSystem } {
-        for thoughts in ["", "Hm."] {
-            let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"A\"},{\"role\":\"assistant\",\"reasoning_content\":\"$thoughts\",\"content\":\"So\"}],\"reasoning_effort\":\"low\"}"
+        for case in [("", "So"), ("Hm.", "So"), ("Hm.", "")] {
+            let (thoughts, text) = case
+            let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"A\"},{\"role\":\"assistant\",\"reasoning_content\":\"$thoughts\",\"content\":\"$text\"}],\"reasoning_effort\":\"low\"}"
             for form in [Form.Qwen3, Form.Qwen35] {
-                std.test.assert_eq_str(thoughts, prompt_text(form, body)?, "«im_start»user\nA«im_end»\n«im_start»assistant\n«think»\n$thoughts\n«/think»\n\nSo")
+                std.test.assert_eq_str(thoughts, prompt_text(form, body)?, "«im_start»user\nA«im_end»\n«im_start»assistant\n«think»\n$thoughts\n«/think»\n\n$text")
             }
-            std.test.assert_eq_str(thoughts, prompt_text(.Qwen4, body)?, "«im_start»system\nReasoning effort is set to low.«im_end»\n«im_start»user\nA«im_end»\n«im_start»assistant\n«think»$thoughts«/think»So")
+            std.test.assert_eq_str(thoughts, prompt_text(.Qwen4, body)?, "«im_start»system\nReasoning effort is set to low.«im_end»\n«im_start»user\nA«im_end»\n«im_start»assistant\n«think»$thoughts«/think»$text")
         }
     }
 }
@@ -170,11 +171,17 @@ test "thoughts inside an old answer stand where the model expects them" {
             let whole = prompt_text(.Qwen3, body.replace("\"content\":\"<think>\\nOld", "$field,\"content\":\"<think>\\nOld"))?
             assert whole.contains("assistant\n<think>\nOld.\n</think>\n\nB«im_end»")
         }
-        // The last message can be the start of the reply.
-        let begun = r#"{"messages":[{"role":"user","content":"A"},{"role":"assistant","content":"<think>\nHm.\n</think>\n\nSo"}]}"#
-        for form in [Form.Qwen3, Form.Qwen35] {
-            std.test.assert_eq_str("begun", prompt_text(form, begun)?, "${first}«think»\nHm.\n«/think»\n\nSo")
-            assert api_prompt(begun, form_tokenizer(form)?, Options { capacity: 32768, limit: 32768 }, true)?.prompt.begun == "So"
+        // The last message can be the start of the reply. Nothing of its text
+        // gets lost, even if that is about these tags.
+        for case in [
+            ("<think>\nHm.\n</think>\n\nSo", "Hm.", "So"), ("<think>A <think> B</think>C </think> D", "A <think> B", "C </think> D")
+            ("After </think> comes <think>A</think>", "", "After </think> comes <think>A</think>"), ("<think>A", "", "<think>A")
+        ] {
+            let begun = talk([("user", "A"), ("assistant", case.0.clone())])
+            for form in [Form.Qwen3, Form.Qwen35] {
+                std.test.assert_eq_str("begun", prompt_text(form, begun)?, "${first}«think»\n${case.1}\n«/think»\n\n${case.2}")
+                std.test.assert_eq_str("begun", api_prompt(begun, form_tokenizer(form)?, Options { capacity: 32768, limit: 32768 }, true)?.prompt.begun, case.2)
+            }
         }
     }
 }
@@ -523,6 +530,11 @@ test "a request can limit the thoughts, and the smallest limit counts" {
             let most = api_prompt(talk([("user", "Hi")], case.0, ""), t, base, true)?.prompt.thinking.most
             std.test.assert_msg(if case.1 == 4000 { most > 3900 && most < 4096 } else { most == case.1 }, "${case.0}: $most")
         }
+        // It can also allow more than usual.
+        let roomy = Options { effort: .Low, limit: 100000, capacity: 262144 }
+        for case in [("", 32768u64), (",\"thinking_budget\":80000", 80000)] {
+            std.test.assert_eq_str(case.0, "${api_prompt(talk([("user", "Hi")], case.0, ""), t, roomy, true)?.prompt.thinking.most}", "${case.1}")
+        }
     }
 }
 
@@ -667,14 +679,14 @@ test "the server and the command line keep thoughts and answers apart" {
             let line = std.sys.Stdio.Capture.stdout_text()?
             std.test.assert_eq_str("JSON", std.json.Cursor.new(line).field("thinking")?.as_str()?, reply.thinking)
             // Qwen4 needs them for the next message.
-            std.test.assert_eq_str("kept", chat.said[1].thoughts, reply.thinking)
+            std.test.assert_eq_str("kept", chat.said[1].thoughts.clone() ?? "nothing", reply.thinking)
             // Where nobody chose a temperature, Qwen's advice counts, and the thoughts differ.
             opts.given.clear()
             let tries: Vec<str> = []
             for seed in 1..3u64 {
                 chat = Conversation { state: session(c, 640)?, rng: std.rand.seeded(seed) }
                 turn(engine, t, opts, mut chat, "Hi", 0.0)?
-                tries.push(chat.said[1].thoughts.clone())
+                tries.push(chat.said[1].thoughts.clone() ?? "")
             }
             assert tries[0] != tries[1]
         }

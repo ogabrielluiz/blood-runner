@@ -693,6 +693,7 @@ def check_turns(port, log):
             assert told == (turn == 1), moved
             while "ms first token" not in moved:
                 moved = next_line(log)
+    print("Passed two conversations that take turns")
 
 
 def check_names(port, log):

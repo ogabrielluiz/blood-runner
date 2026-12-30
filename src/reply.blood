@@ -180,19 +180,20 @@ priv fn take_remarked(opts: Options, mut r: Reply) -> bool {
 // to. It can have no end, and then it fits no schema.
 priv fn last_value(text: [u8]) -> Option<u64> {
     let start: u64 = 0
-    let depth: u64 = 0
+    // The signs that end what is open.
+    let ends: Vec<u8> = []
     let quoted = false
     let i: u64 = 0
     while i < text.len() {
         let b = text[i]
         i += 1
-        if b == '"' && depth > 0 { quoted = !quoted }
+        if b == '"' && !ends.is_empty() { quoted = !quoted }
         else if quoted { if b == '\\' { i += 1 } }
         else if b == '{' || b == '[' {
-            if depth == 0 { start = i-1 }
-            depth += 1
-        } else if depth > 0 && (b == '}' || b == ']') {
-            depth -= 1
+            if ends.is_empty() { start = i-1 }
+            ends.push(if b == '{' { '}' } else { ']' })
+        } else if !ends.is_empty() && b == ends[ends.len()-1] {
+            ends.truncate(ends.len()-1)
             if i == text.len() { return .Some(start) }
         }
     }

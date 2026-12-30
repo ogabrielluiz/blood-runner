@@ -233,6 +233,8 @@ test "an answer at the end of such words is not written again" {
                 // The list or object around it has no end.
                 ("It is [{\"a\":[1]}", "nothing"),
                 ("It is {\"b\":{\"a\":[1]}", "nothing"),
+                ("It is [1, } {\"a\":[1]}", "nothing"),
+                ("It is {\"b\": 1] {\"a\":[1]}", "nothing"),
                 // Signs in a sentence are no JSON.
                 ("1] A 5\" pipe is {\"a\":[1]}", "{\"a\":[1]}"),
                 ("Hm. ```", "nothing"),

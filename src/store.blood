@@ -22,6 +22,9 @@ priv struct Point {
     priv rows: Vec<u64>
     priv state: Vec<u64>
     priv used: u64
+    // Whether the session still has this in memory. If it reads the same tokens
+    // again, it gets a state that is rounded differently.
+    priv live: bool = true
 }
 
 priv struct Store {
@@ -36,9 +39,8 @@ priv struct Store {
     priv live: Vec<u64> = []
     // Counts the uses of points.
     priv uses: u64 = 0
-    // The bytes written since then.
-    priv written: u64 = 0
-    priv since: u64 = 0
+    // The bytes written in the last 24 hours, each time with when that was.
+    priv written: Vec<(u64, u64)> = []
     // What the last request had written and read, and what went wrong.
     priv saved: Moved = Moved {}
     priv loaded: Moved = Moved {}
@@ -113,6 +115,7 @@ priv fn cut_live(mut store: Store, tokens: u64) {
     let left = store.live.slice(kept, store.live.len())
     leave_units(mut store, left)
     store.live.truncate(kept)
+    for i in 0..store.points.len() { if store.points[i].ids.len() > tokens { store.points[i].live = false } }
 }
 
 priv fn free_units(users: [u64]) -> Vec<u64> {
@@ -164,11 +167,10 @@ priv fn pieces_of(store: Store, memory: Vec<Extent>, units: [u64]) -> Vec<Piece>
 
 // Whether so many bytes may be written now, with this room on the disk.
 priv fn may_write(mut store: Store, room: u64, now: u64, bytes: u64) -> bool {
-    if now >= store.since+DAY_NS {
-        store.since = now
-        store.written = 0
-    }
-    room >= LEAST_FREE+bytes && store.written+bytes <= MOST_WRITTEN
+    store.written.retain({ w => now < w.0+DAY_NS })
+    let sum = bytes
+    for w in store.written { sum += w.1 }
+    room >= LEAST_FREE+bytes && sum <= MOST_WRITTEN
 }
 
 priv fn bytes_of(memory: Vec<Extent>) -> u64 {
@@ -181,11 +183,10 @@ priv fn bytes_of(memory: Vec<Extent>) -> u64 {
 /// have no room.
 priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch, std.Unsafe } fails { Problem } {
     let used = use_now(mut store)
-    for i in 0..store.points.len() {
-        if store.points[i].ids.view_of() == ids {
-            store.points[i].used = used
-            return
-        }
+    let old = std.Vec.find_index(store.points, { p => p.ids.view_of() == ids })
+    if old is .Some(i) && store.points[i].live {
+        store.points[i].used = used
+        return
     }
     let full = ids.len()/SECTION
     let known = std.num.min(store.live.len(), full)
@@ -193,13 +194,15 @@ priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch
     let state = bytes_of(from.state)
     let bytes = state
     for i in 0..more { bytes += bytes_of(from.rows[known+i]) }
-    if !may_write(mut store, Scratch.room(store.file), std.perf.now_ns(), bytes) { fail Problem { message: "the disk is nearly full or was written to enough today" } }
+    let now = std.perf.now_ns()
+    if !may_write(mut store, Scratch.room(store.file), now, bytes) { fail Problem { message: "the disk is nearly full or was written to enough today" } }
+    if old is .Some(i) { drop_point(mut store, i) }
     let .Some(taken) = take_units(mut store, more+(state+store.unit-1)/store.unit) else { return }
     errdefer leave_units(mut store, taken)
     let pieces = pieces_of(store, from.state, taken.view_of()[more..taken.len()])
     for i in 0..more { pieces.append_copy(pieces_of(store, from.rows[known+i], taken.view_of()[i..i+1])) }
     // If this fails, some of it may have reached the disk.
-    store.written += bytes
+    store.written.push((now, bytes))
     Scratch.write(store.file, pieces)?
     store.saved.bytes += bytes
     let rows = store.live.slice(0, known)
@@ -214,11 +217,12 @@ priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch
 
 /// Bring the first tokens of a point back into the memory of a session that has
 /// none.
-priv fn load_point(mut store: Store, p: Point, tokens: u64, to: InMemory) needs { Reader, std.Unsafe } fails { Problem } {
+priv fn load_point(mut store: Store, mut p: Point, tokens: u64, to: InMemory) needs { Reader, std.Unsafe } fails { Problem } {
     let pieces = pieces_of(store, to.state, p.state)
     for i in 0..(tokens+SECTION-1)/SECTION { pieces.append_copy(pieces_of(store, to.rows[i], p.rows.view_of()[i..i+1])) }
     Reader.copy(store.file, pieces)?
     for piece in pieces { store.loaded.bytes += piece.bytes }
+    p.live = tokens == p.ids.len()
     for u in p.rows.view_of()[0..tokens/SECTION] {
         store.users[u] += 1
         store.live.push(u)

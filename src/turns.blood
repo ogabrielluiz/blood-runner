@@ -54,11 +54,12 @@ priv fn save(engine: Engine, mut s: Session) needs { Scratch, Metal, std.Unsafe 
 
 // Bring back the first tokens of a point. The session must have forgotten its
 // conversation.
-priv fn load(engine: Engine, mut s: Session, p: Point, tokens: u64) needs { Reader, Metal, std.Unsafe } fails { Problem } {
+priv fn load(engine: Engine, mut s: Session, mut p: Point, tokens: u64) needs { Reader, Metal, std.Unsafe } fails { Problem } {
     let .Some(g) = s.gpu else { return }
     let state = state_extents(state_parts(g, s.lead.side, 0, tokens), .None)?
     // The last rows lie in the file as they did for all tokens of the point.
-    load_point(mut s.store, p, tokens, in_memory(g, engine.model.config, p.ids.len(), move state)?)?
+    let to = in_memory(g, engine.model.config, p.ids.len(), move state)?
+    load_point(mut s.store, mut p, tokens, to)?
     for i in 0..tokens { s.history[i] = p.ids[i] }
     s.pos = tokens
 }
@@ -74,7 +75,8 @@ priv fn turn_to(engine: Engine, mut s: Session, ids: [u64], marks: [u64]) needs 
     let here = known_tokens(s, ids)
     let (at, there) = best_point(s.store, s.rewinds, ids)
     let go = there >= here+WORTH
-    if !go && s.asked < here+LEAST_POINT { return }
+    let gone = s.asked >= shared_prefix(s.history.view_of()[0..s.pos], ids)+LEAST_POINT
+    if !go && !gone { return }
     let pool = Metal.pool()
     defer Metal.drain(pool)
     try { settle(engine, mut s)? } catch {
@@ -86,14 +88,14 @@ priv fn turn_to(engine: Engine, mut s: Session, ids: [u64], marks: [u64]) needs 
     // It must not make room for what is written now.
     let point: Option<Point> = if go { s.store.points.try_remove(at) } else { .None }
     let begun = std.perf.now_ns()
-    if s.asked >= LEAST_POINT {
+    if gone {
         try { save(engine, mut s)? } catch { Problem { message } => { s.store.trouble = "not everything was kept: $message" } }
     }
     let saved = std.perf.now_ns()
     s.store.saved.ns = saved-begun
     let .Some(p) = move point else { return }
     forget(mut s)
-    try { load(engine, mut s, p, there)? } catch {
+    try { load(engine, mut s, mut p, there)? } catch {
         Problem { .. } => {
             s.store.trouble = "a conversation could not be read"
             leave_units(mut s.store, units_of(p))

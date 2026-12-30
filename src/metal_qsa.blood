@@ -29,6 +29,13 @@ priv struct SparseIndex {
 // The bytes for the keys and values of four tokens in one layer.
 priv const POOL_BYTES: u64 = 2304
 
+// Where a layer has this pool. The last one can be incomplete.
+priv fn pool_place(capacity: u64, ordinal: u64, pool: u64) -> u64 { (ordinal*((capacity+3)/4)+pool)*POOL_BYTES }
+
+// Where the index has it, with a byte for each of 128 channels. It only gets
+// complete ones.
+priv fn index_place(capacity: u64, ordinal: u64, pool: u64) -> u64 { (ordinal*(capacity/4)+pool)*128 }
+
 // A context of at most 2,048 tokens never drops a pool, so it needs no
 // index.
 priv struct SparseAttention {
@@ -46,14 +53,14 @@ priv fn qsa_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u64>, c
     SparseAttention {
         index: if cap > 2048 { .Some(qsa_index_session(d, lib, src, full, cap, batch, copies)?) } else { .None }
         chosen: gpu_buffer(d, batch*512)?
-        pools: gpu_buffer(d, full.len()*((cap+3)/4)*POOL_BYTES/4)?
+        pools: gpu_buffer(d, pool_place(cap, full.len(), 0)/4)?
         add: gpu_pipeline(d, lib, "cache_add")?
         open: gpu_pipeline(d, lib, "cache_open")?
     }
 }
 
 priv fn bind_pools(e: GpuObject, g: GpuSession, a: SparseAttention, ordinal: u64, slot: u64) needs { Metal } {
-    Metal.bind(e, a.pools, ordinal*((g.capacity+3)/4)*POOL_BYTES, slot)
+    Metal.bind(e, a.pools, pool_place(g.capacity, ordinal, 0), slot)
 }
 
 // Keep the keys and values of n tokens. They come straight from their
@@ -88,7 +95,7 @@ priv fn qsa_index_session(d: GpuObject, lib: GpuObject, src: Source, full: Vec<u
         weights: move weights
         raw: gpu_buffer(d, full.len()*RAW_ROWS*128)?
         tails: move tails
-        pooled: gpu_buffer(d, full.len()*(cap/4)*32)?
+        pooled: gpu_buffer(d, index_place(cap, full.len(), 0)/4)?
         query: gpu_buffer(d, batch*512)?
         scores: gpu_buffer(d, batch*(cap/4))?
         pool: gpu_pipeline(d, lib, "qsa_pool")?
@@ -118,7 +125,7 @@ priv fn qsa_remember(e: GpuObject, g: GpuSession, q: GpuQwen4, a: SparseAttentio
     Metal.bind(e, s.raw, raw*4, 0)
     Metal.bind(e, w.k_norm, 0, 1)
     Metal.bind(e, g.rotary, 0, 2)
-    Metal.bind(e, s.pooled, ordinal*(g.capacity/4)*128, 3)
+    Metal.bind(e, s.pooled, index_place(g.capacity, ordinal, 0), 3)
     dispatch(e, s.pool, Args { a: (pos/4).to_u32(), b: c.eps.to_bits(), c: RING.to_u32() }, completed, 1, 32)
 }
 
@@ -135,7 +142,7 @@ priv fn qsa_choose(e: GpuObject, g: GpuSession, q: GpuQwen4, a: SparseAttention,
     q4_heads(e, g, q, c, s.query, w.q_norm, 4, 0, pos, n, 128)
     let args = Args { a: pos.to_u32(), b: stride.to_u32() }
     Metal.bind(e, s.query, 0, 0)
-    Metal.bind(e, s.pooled, ordinal*stride*128, 1)
+    Metal.bind(e, s.pooled, index_place(g.capacity, ordinal, 0), 1)
     Metal.bind(e, s.scores, 0, 2)
     if exact { dispatch(e, s.score, args, (count+3)/4, n, 128) }
     else { dispatch(e, q.prompt.kernel.score, Args { a: n.to_u32(), b: stride.to_u32() }, (count+31)/32, 1, 128) }

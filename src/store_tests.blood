@@ -132,7 +132,7 @@ test "points of a conversation come back as they were, and share the tokens that
                 cut_live(mut store, 0)
                 let p = store.points[i].clone()
                 assert p.ids.len() == tokens
-                load_point(mut store, p, tokens, toy_place(t, tokens)?)?
+                load_point(mut store, mut p, tokens, toy_place(t, tokens)?)?
                 assert toy_words(t, tokens) == saved[i].1
                 assert store.live.len() == tokens/SECTION && count_right(store)
             }
@@ -140,9 +140,52 @@ test "points of a conversation come back as they were, and share the tokens that
             toy_goes_on(t, 0, 2048, 5)?
             cut_live(mut store, 0)
             let p = store.points[1].clone()
-            load_point(mut store, p, 700, toy_place(t, 1300)?)?
-            assert words_of(t.rows, 16*700) == saved[1].1.slice(0, 16*700)
+            load_point(mut store, mut p, 700, toy_place(t, 1300)?)?
+            assert words_of(t.rows, 16*700) == saved[1].1.slice(0, 16*700) && !p.live
             assert store.live.len() == 2 && count_right(store)
+        })?
+    }
+}
+
+// Prompts are rounded differently from replies, so the same tokens can have
+// another state when they are read again.
+test "a point has what the session had last" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let t = toy()?
+        std.test.with_temp_dir("brunner", |dir| {
+            let file = open_scratch(dir)?
+            defer std.sys.Fs.close_quiet(move file)
+            let store = toy_store(file, 12)
+            let ids = small_tokens(600, 1)
+            toy_goes_on(t, 0, 600, 1)?
+            save_point(mut store, ids, toy_place(t, 600)?)?
+            // The first two units stay, and then nothing does.
+            for kept in [512u64, 0] {
+                cut_live(mut store, kept)
+                toy_goes_on(t, kept, 600, kept+2)?
+                let now = toy_words(t, 600)
+                // The second time, there is nothing new.
+                store.saved = Moved {}
+                for _ in 0..2 {
+                    save_point(mut store, ids, toy_place(t, 600)?)?
+                    assert store.saved.bytes == (600-kept)*64+40000 && store.points.len() == 1 && units_used(store) == 6 && count_right(store)
+                }
+                toy_goes_on(t, 0, 2048, 9)?
+                cut_live(mut store, 0)
+                let p = store.points[0].clone()
+                load_point(mut store, mut p, 600, toy_place(t, 600)?)?
+                assert toy_words(t, 600) == now && p.live
+                // Nor is there now, unless the session goes back.
+                store.points[0] = move p
+                save_point(mut store, ids, toy_place(t, 600)?)?
+                assert store.saved.bytes == (600-kept)*64+40000
+                cut_live(mut store, 600)
+                assert store.points[0].live
+                cut_live(mut store, 599)
+                assert !store.points[0].live
+            }
         })?
     }
 }
@@ -151,6 +194,7 @@ test "points of a conversation come back as they were, and share the tokens that
 priv fn kept_seeds(store: Store) -> Vec<u64> {
     let found: Vec<u64> = []
     for p in store.points { for seed in 1..9 { if p.ids[0..8] == small_tokens(8, seed).view_of() { found.push(seed) } } }
+    found.sort()
     move found
 }
 
@@ -170,9 +214,10 @@ test "what was used longest ago makes room, and never what the session still has
             }
             assert kept_seeds(store) == [1, 2, 3, 4] && units_used(store) == 20
             // The first one is needed once more, so the second is the oldest.
-            cut_live(mut store, 0)
-            save_point(mut store, small_tokens(512, 1), toy_place(t, 512)?)?
-            save_point(mut store, small_tokens(512, 5), toy_place(t, 512)?)?
+            for seed in [1u64, 5] {
+                cut_live(mut store, 0)
+                save_point(mut store, small_tokens(512, seed), toy_place(t, 512)?)?
+            }
             assert kept_seeds(store) == [1, 3, 4, 5] && units_used(store) == 20 && count_right(store)
             // A request begins like the third one, up to a mark of its own. It
             // also begins like the fourth, but goes on before the end of that.
@@ -222,22 +267,27 @@ test "a point that cannot be written leaves nothing behind" {
             assert store.points.len() == 1 && units_used(store) == used && store.live.len() == 2 && count_right(store)
             // Some of it may have reached the SSD. Of the second conversation
             // that would be 388 tokens and the state.
-            assert store.saved.bytes == 600*64+40000 && store.written == store.saved.bytes+388*64+40000
+            assert store.saved.bytes == 600*64+40000 && written_bytes(store) == store.saved.bytes+388*64+40000
         })?
     }
 }
 
 test "an SSD keeps some room and is not worn out" {
-    let day: u64 = 86400000000000
-    let store = Store { since: 1000, written: 99999999000 }
-    assert may_write(mut store, 10000001000, 1001, 1000) && !may_write(mut store, 10000000999, 1001, 1000)
-    assert !may_write(mut store, 50000000000, 1001, 1001)
-    store.written = 100000000000
-    assert !may_write(mut store, 50000000000, day+999, 1)
-    // What was written on another day does not count.
-    assert may_write(mut store, 50000000000, day+1000, 1) && store.written == 0
-    store.written = 100000000000
-    assert !may_write(mut store, 50000000000, 2*day+999, 1) && may_write(mut store, 50000000000, 2*day+1000, 1)
+    let hour: u64 = 3600000000000
+    let written: Vec<(u64, u64)> = [(1000, 60000000000), (1000+9*hour, 39999999000)]
+    let store = Store { written: move written }
+    assert may_write(mut store, 10000001000, 1000+23*hour, 1000) && !may_write(mut store, 10000000999, 1000+23*hour, 1000)
+    assert !may_write(mut store, 90000000000, 999+24*hour, 1001)
+    // After 24 hours the first part does not count any longer, but the second
+    // still does.
+    assert may_write(mut store, 90000000000, 1000+24*hour, 60000001000)
+    assert !may_write(mut store, 90000000000, 1000+24*hour, 60000001001)
+}
+
+priv fn written_bytes(store: Store) -> u64 {
+    let sum: u64 = 0
+    for w in store.written { sum += w.1 }
+    sum
 }
 
 // Only 600 tokens and a state may still go to this disk.
@@ -259,9 +309,9 @@ test "what would cross a limit is not begun, and nothing makes room for it" {
             save_point(mut store, small_tokens(600, 1), toy_place(t, 600)?)?
             cut_live(mut store, 0)
             provide { ScarceDisk } {
-                let written = store.written
+                let written = written_bytes(store)
                 assert (try save_point(mut store, small_tokens(601, 2), toy_place(t, 601)?)).is_err()
-                assert kept_seeds(store) == [1] && store.written == written && count_right(store)
+                assert kept_seeds(store) == [1] && written_bytes(store) == written && count_right(store)
                 save_point(mut store, small_tokens(600, 3), toy_place(t, 600)?)?
                 assert kept_seeds(store) == [3] && count_right(store)
             }

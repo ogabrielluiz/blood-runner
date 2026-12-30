@@ -29,8 +29,9 @@ priv fn scale_byte(x: [f32]) -> u64 {
     nearest(scale.to_f64(), 127, { b => byte_value(b) })
 }
 
+// Far above the largest step, all of them would look equally far away.
 priv fn channel_code(x: f32, scale: f64) -> u64 {
-    nearest(std.f64.abs(x.to_f64()), 8, { i => scale*code_value(i) }) | ((x.to_bits() >> 31) << 3).to_u64()
+    nearest(std.num.min(std.f64.abs(x.to_f64()), 6.0*scale), 8, { i => scale*code_value(i) }) | ((x.to_bits() >> 31) << 3).to_u64()
 }
 
 // The index has a byte for each channel, with its sign in the highest bit.
@@ -112,7 +113,11 @@ priv fn hard_group(i: u64, mut rng: std.rand.Rng) -> Vec<f32> {
         }
         5 => { for _ in 0..16 { x.push(rng.range_f32(-6.0, 6.0)*unit) } }
         6 => { for _ in 0..16 { x.push(rng.range_f32(-6.0, 6.0)/1048576.0) } }
-        _ => { for _ in 0..16 { x.push(rng.range_f32(-20000.0, 20000.0)) } }
+        _ => {
+            for _ in 0..16 { x.push(rng.range_f32(-20000.0, 20000.0)) }
+            // The largest of all numbers.
+            x[i%16] = std.f32.MAX
+        }
     }
     move x
 }

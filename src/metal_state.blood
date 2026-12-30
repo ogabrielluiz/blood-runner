@@ -67,8 +67,12 @@ priv fn row_extents(g: GpuSession, c: Config, first: u64, n: u64) -> Vec<Extent>
     }
     if g.qwen4 is .Some(q) && q.draft.is_some() { layers += 1 }
     for k in 0..layers {
-        found.push(extent(a.pools, (k*((g.capacity+3)/4)+first/4)*POOL_BYTES, ((first+n+3)/4-first/4)*POOL_BYTES)?)
-        if a.index is .Some(s) { found.push(extent(s.pooled, (k*(g.capacity/4)+first/4)*128, ((first+n)/4-first/4)*128)?) }
+        let from = pool_place(g.capacity, k, first/4)
+        found.push(extent(a.pools, from, pool_place(g.capacity, k, (first+n+3)/4)-from)?)
+        if a.index is .Some(s) {
+            let from = index_place(g.capacity, k, first/4)
+            found.push(extent(s.pooled, from, index_place(g.capacity, k, (first+n)/4)-from)?)
+        }
     }
     move found
 }

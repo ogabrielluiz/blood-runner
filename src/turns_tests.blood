@@ -49,6 +49,41 @@ test "a small Qwen4 comes back to a conversation as if it had never left" {
     }
 }
 
+// A client can ask for that. The file has the conversation already, but with
+// the state that the model had after its own replies, and those are rounded
+// differently.
+@tag("slow")
+test "a conversation that was read again comes back as it was then" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let file = open_scratch(std.sys.temp_dir())?
+            defer std.sys.Fs.close_quiet(move file)
+            keep_others(mut s, engine.model.config, file.borrow().raw_fd(), 2000000000)?
+            let talk = small_tokens(700, 21)
+            let _ = read_prompt(engine, mut s, Prompt { ids: talk.clone() })?
+            for _ in 0..14 { small_reply(engine, mut s, mut talk)? }
+            let other = Prompt { ids: small_tokens(400, 22) }
+            turn_to(engine, mut s, other.ids, [])
+            let next = talk.clone()
+            next.append_copy(small_tokens(60, 23))
+            let ways: Vec<WentOn> = []
+            for leaves in [false, true] {
+                forget(mut s)
+                let _ = read_prompt(engine, mut s, Prompt { ids: talk.clone() })?
+                if leaves {
+                    turn_to(engine, mut s, other.ids, [])
+                    let _ = read_prompt(engine, mut s, other)?
+                    spoil_small(s, 0)?
+                    turn_to(engine, mut s, next, [])
+                    assert s.store.points.len() == 1 && count_right(s.store)
+                }
+                ways.push(goes_on(engine, mut s, Prompt { ids: next.clone() }, talk.len())?)
+            }
+            assert ways_differ(ways[0], ways[1], small_guesses(s)?) == 0
+        })?
+    }
+}
+
 // The marks lie before, on and behind the ends of units and pools. From 2,048
 // tokens on, the index decides what a token sees.
 @tag("slow")
@@ -238,6 +273,10 @@ test "trouble with the file costs time and nothing else" {
             // The one that went wrong is gone, and the first one is there.
             let again = ask(engine, t, mut s, asked[0])?
             assert again.output_ids == whole[0] && again.cached_tokens > 900
+            // Its reply was made again, so its state may differ from the one in
+            // the file.
+            turn_to(engine, mut s, [], [])
+            assert s.store.saved.bytes > 0 && s.store.trouble.is_empty()
 
             // A disk that is nearly full gives back what is there, and takes
             // nothing new.
@@ -362,16 +401,43 @@ test "nothing moves for a few tokens" {
                 let next = ids.slice(0, item.0)
                 next.append_copy(small_tokens(400, item.0).map({ id => (id+1)%250 }))
                 next[item.0] = (ids[item.0]+1)%250
-                turn_to(engine, mut s, next, [])
-                assert s.store.points.len() == item.1 && s.pos == 1000
+                // A request that ends there is no different, although the model
+                // has to read its last two tokens again.
+                for size in [item.0, next.len()] {
+                    turn_to(engine, mut s, next.view_of()[0..size], [])
+                    assert s.store.points.len() == item.1 && s.pos == 1000
+                }
             }
-            // The file knows 63 tokens more than the session, and then 64.
-            for item in [(937u64, false), (936, true)] {
+            // The file knows 63 tokens more than the session, and then 64. The
+            // session loses none for that, or 511, or 512.
+            for item in [(937u64, 0u64), (936, 0), (936, 511), (936, 512)] {
                 forget(mut s)
-                let _ = read_prompt(engine, mut s, Prompt { ids: ids.slice(0, item.0) })?
+                let last = ids.slice(0, item.0)
+                last.append_copy(small_tokens(item.1, item.0).map({ id => (id+1)%250 }))
+                if item.1 > 0 { last[item.0] = (ids[item.0]+1)%250 }
+                let _ = read_prompt(engine, mut s, Prompt { ids: move last })?
                 turn_to(engine, mut s, ids, [])
-                assert (s.store.loaded.bytes > 0) == item.1 && s.pos == if item.1 { 1000 } else { 937 }
+                assert (s.store.loaded.bytes > 0) == (item.0 == 936) && s.pos == if item.0 == 936 { 1000 } else { 937 }
+                assert (s.store.saved.bytes > 0) == (item.1 == 512)
             }
+        })?
+    }
+}
+
+// This one can only go back to a mark, however much both have in common.
+@tag("slow")
+test "a question that was changed belongs to the same conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let file = open_scratch(std.sys.temp_dir())?
+            defer std.sys.Fs.close_quiet(move file)
+            keep_others(mut s, engine.model.config, file.borrow().raw_fd(), 2000000000)?
+            let ids = small_tokens(1000, 24)
+            let _ = read_prompt(engine, mut s, Prompt { ids: ids.clone(), marks: [300] })?
+            let next = ids.slice(0, 900)
+            next.append_copy(small_tokens(50, 25))
+            turn_to(engine, mut s, next, [300])
+            assert known_tokens(s, next) == 300 && s.store.points.is_empty() && s.pos == 1000
         })?
     }
 }

@@ -249,10 +249,11 @@ priv fn last_question(messages: Vec<Message>) -> Option<u64> {
 // The models learn only from the order which result belongs to which call. So
 // it is the one of the calls, if the IDs tell it.
 priv fn sort_results(mut messages: Vec<Message>) {
+    // The calls that wait for their results. Several messages can have some.
     let calls: Vec<str> = []
     let i: u64 = 0
     while i < messages.len() {
-        if messages[i].role is .Assistant { calls = messages[i].calls.map({ c => c.id.clone() }) }
+        for c in messages[i].calls { calls.push(c.id.clone()) }
         let end = i
         let places: Vec<u64> = []
         while end < messages.len() && messages[end].role is .Tool {
@@ -270,6 +271,7 @@ priv fn sort_results(mut messages: Vec<Message>) {
                 }
             }
         }
+        if end > i { calls.clear() }
         i = std.num.max(end, i+1)
     }
 }

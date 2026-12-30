@@ -51,8 +51,10 @@ test "a text and the calls after it are one message" {
     let first = r#"{"type":"function_call","id":"fc_1","status":"completed","call_id":"x","name":"f","arguments":"{\"a\": 1}"}"#
     let second = r#"{"type":"function_call","call_id":"y","name":"g","arguments":"{}"}"#
     let results = r#"{"type":"function_call_output","id":"fco_1","call_id":"y","output":"two"},{"type":"function_call_output","call_id":"x","output":[{"type":"input_text","text":"one"}]}"#
-    let calls = r#"{"id":"x","type":"function","function":{"name":"f","arguments":"{\"a\": 1}"}},{"id":"y","type":"function","function":{"name":"g","arguments":"{}"}}"#
+    let call = r#"{"id":"x","type":"function","function":{"name":"f","arguments":"{\"a\": 1}"}}"#
+    let calls = "$call,${r#"{"id":"y","type":"function","function":{"name":"g","arguments":"{}"}}"#}"
     let answers = r#"{"role":"tool","tool_call_id":"y","content":"two"},{"role":"tool","tool_call_id":"x","content":"one"}"#
+    let sorted = r#"{"role":"tool","tool_call_id":"x","content":"one"},{"role":"tool","tool_call_id":"y","content":"two"}"#
     let cases: Vec<(str, str)> = [
         ("$ask,{\"role\":\"assistant\",\"content\":\"I look.\"},$first,$second,$results", "$ask,{\"role\":\"assistant\",\"content\":\"I look.\",\"tool_calls\":[$calls]},$answers")
         ("$ask,$first,$second,$results", "$ask,{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$calls]},$answers")
@@ -61,6 +63,13 @@ test "a text and the calls after it are one message" {
          r#"{"role":"user","content":"A"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"one"},{"role":"assistant","tool_calls":[{"id":"y","function":{"name":"g","arguments":"{}"}}]},{"role":"tool","tool_call_id":"y","content":"two"}"#)
         (r#"{"role":"user","content":"A"},{"type":"function_call","call_id":"x","name":"f","arguments":"{}"},{"role":"assistant","content":"B"},{"type":"function_call_output","call_id":"x","output":"one"}"#,
          r#"{"role":"user","content":"A"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"f","arguments":"{}"}}]},{"role":"assistant","content":"B"},{"role":"tool","tool_call_id":"x","content":"one"}"#)
+        // The results come in the order of the calls, whatever stands between them.
+        ("$ask,$first,$second,{\"role\":\"assistant\",\"content\":\"B\"},$results", "$ask,{\"role\":\"assistant\",\"tool_calls\":[$calls]},{\"role\":\"assistant\",\"content\":\"B\"},$sorted")
+        ("$ask,$first,{\"type\":\"reasoning\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"T\"}]},$second,$results",
+         "$ask,{\"role\":\"assistant\",\"tool_calls\":[$call]},{\"role\":\"assistant\",\"reasoning_content\":\"T\",\"tool_calls\":[${calls[call.len()+1..calls.len()]}]},$sorted")
+        // Some clients use the same IDs again, here the other way around.
+        ("$ask,$first,$second,$results,$second,$first,${r#"{"type":"function_call_output","call_id":"x","output":"three"},{"type":"function_call_output","call_id":"y","output":"four"}"#}",
+         "$ask,{\"role\":\"assistant\",\"tool_calls\":[$calls]},$sorted,{\"role\":\"assistant\",\"tool_calls\":[${calls[call.len()+1..calls.len()]},$call]},${r#"{"role":"tool","content":"four"},{"role":"tool","content":"three"}"#}")
         // Two texts are two messages.
         (r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"assistant","content":"C"},{"role":"user","content":"D"}"#,
          r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"assistant","content":"C"},{"role":"user","content":"D"}"#)

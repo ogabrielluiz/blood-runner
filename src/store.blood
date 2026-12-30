@@ -135,16 +135,15 @@ priv fn renew_points(mut store: Store, ids: [u64], marks: [u64]) {
 
 // Take so many units. The points used longest ago make room for them, unless not
 // even that would be enough. One of them can be the first to go.
-priv fn take_units(mut store: Store, count: u64, first: Option<u64> = .None) -> Option<Vec<u64>> {
+priv fn take_units(mut store: Store, count: u64, first: Option<u64>) -> Option<Vec<u64>> {
     let others = store.users.clone()
     for p in store.points { for u in units_of(p) { others[u] -= 1 } }
     if free_units(others).len() < count { return .None }
-    let next = first
+    if first is .Some(i) && free_units(store.users).len() < count { drop_point(mut store, i) }
     while free_units(store.users).len() < count {
         let oldest: u64 = 0
         for i in 1..store.points.len() { if store.points[i].used < store.points[oldest].used { oldest = i } }
-        drop_point(mut store, next ?? oldest)
-        next = .None
+        drop_point(mut store, oldest)
     }
     let taken = free_units(store.users).slice(0, count)
     for u in taken { store.users[u] = 1 }

@@ -268,6 +268,40 @@ test "a point that cannot be written leaves nothing behind" {
             // Some of it may have reached the SSD. Of the second conversation
             // that would be 388 tokens and the state.
             assert store.saved.bytes == 600*64+40000 && written_bytes(store) == store.saved.bytes+388*64+40000
+            // A new state for a point that is there takes its place only once it
+            // is written, unless the file has no room for both.
+            for units in [12u64, 11] {
+                let small = toy_store(file, units)
+                toy_goes_on(t, 0, 600, 1)?
+                save_point(mut small, small_tokens(600, 1), toy_place(t, 600)?)?
+                let before = toy_words(t, 600)
+                cut_live(mut small, 0)
+                toy_goes_on(t, 0, 600, 2)?
+                let after = toy_words(t, 600)
+                provide { BrokenScratch } { assert (try save_point(mut small, small_tokens(600, 1), toy_place(t, 600)?)).is_err() }
+                assert count_right(small) && small.points.len() == if units == 12 { 1 } else { 0 }
+                if units == 12 {
+                    let p = small.points[0].clone()
+                    load_point(mut small, mut p, 600, toy_place(t, 600)?)?
+                    assert toy_words(t, 600) == before
+                    cut_live(mut small, 0)
+                    toy_goes_on(t, 0, 600, 2)?
+                }
+                save_point(mut small, small_tokens(600, 1), toy_place(t, 600)?)?
+                assert small.points.len() == 1 && units_used(small) == 6 && count_right(small)
+                toy_goes_on(t, 0, 600, 3)?
+                cut_live(mut small, 0)
+                let p = small.points[0].clone()
+                load_point(mut small, mut p, 600, toy_place(t, 600)?)?
+                assert toy_words(t, 600) == after
+            }
+            // Then the older state goes, and not another conversation.
+            let both = toy_store(file, 17)
+            for seed in [5u64, 1, 1] {
+                cut_live(mut both, 0)
+                save_point(mut both, small_tokens(600, seed), toy_place(t, 600)?)?
+            }
+            assert both.points.len() == 2 && count_right(both)
         })?
     }
 }

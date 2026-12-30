@@ -179,11 +179,13 @@ priv fn bytes_of(memory: Vec<Extent>) -> u64 {
     bytes
 }
 
+priv fn point_after(store: Store, ids: [u64]) -> Option<u64> { std.Vec.find_index(store.points, { p => p.ids.view_of() == ids }) }
+
 /// Keep the first tokens of the session's conversation, unless they are there or
 /// have no room.
 priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch, std.Unsafe } fails { Problem } {
     let used = use_now(mut store)
-    let old = std.Vec.find_index(store.points, { p => p.ids.view_of() == ids })
+    let old = point_after(store, ids)
     if old is .Some(i) && store.points[i].live {
         store.points[i].used = used
         return
@@ -196,7 +198,8 @@ priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch
     for i in 0..more { bytes += bytes_of(from.rows[known+i]) }
     let now = std.perf.now_ns()
     if !may_write(mut store, Scratch.room(store.file), now, bytes) { fail Problem { message: "the disk is nearly full or was written to enough today" } }
-    if old is .Some(i) { drop_point(mut store, i) }
+    // The older state stays until this one is written, unless its room is needed.
+    if old is .Some(i) { store.points[i].used = 0 }
     let .Some(taken) = take_units(mut store, more+(state+store.unit-1)/store.unit) else { return }
     errdefer leave_units(mut store, taken)
     let pieces = pieces_of(store, from.state, taken.view_of()[more..taken.len()])
@@ -205,6 +208,7 @@ priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch
     store.written.push((now, bytes))
     Scratch.write(store.file, pieces)?
     store.saved.bytes += bytes
+    if point_after(store, ids) is .Some(i) { drop_point(mut store, i) }
     let rows = store.live.slice(0, known)
     for u in rows { store.users[u] += 1 }
     for u in taken.view_of()[0..full-known] {

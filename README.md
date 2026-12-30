@@ -57,7 +57,7 @@ To update Blood Runner, run `git pull` and `./build.sh` in its folder. [Command 
 
 ## Use it from an app
 
-Close the chat first, because a Mac with 24 GB has room for only one Qwen4. Then start the server:
+Close the chat first with `/exit`, because a Mac with 24 GB has room for only one Qwen4. Then start the server:
 
 ```sh
 ./blood-runner --model qwen4 --metal --ctx 32768 --serve 8181

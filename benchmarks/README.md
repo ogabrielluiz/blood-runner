@@ -312,7 +312,7 @@ With a context in four bits, Qwen4 is a little less accurate. In 12 texts of 30,
 
 ## What these numbers do not tell
 
-- **They come from one Mac that is a little too small for the model.** llama.cpp estimates that it needs 19,667 MiB to run all of it on the GPU with a context of 32,768 tokens. On this Mac, Metal recommends 18,186 MiB at most. When it had to put everything there anyway (`--fit off -ngl all`), no run came to its end. Blood Runner was made for this case. With more memory, or with a higher limit, which an administrator can set (`iogpu.wired_limit_mb`), llama.cpp can keep the whole model on the GPU. The difference may then be smaller, or llama.cpp may be faster. Neither was measured.
+- **They come from one Mac that is a little too small for the model.** llama.cpp estimates that it needs 19,667 MiB to run all of it on the GPU with a context of 32,768 tokens. On this Mac, Metal recommends 18,186 MiB at most. When it had to put everything there anyway (`--fit off -ngl all`), no run came to its end. Blood Runner was tuned for this case. With more memory, or with a higher limit, which an administrator can set (`iogpu.wired_limit_mb`), llama.cpp can keep the whole model on the GPU. The difference may then be smaller, or llama.cpp may be faster. Neither was measured.
 - **They come from one version of one large model and from one client.** llama.cpp can answer several clients at once, and Blood Runner cannot.
 - **Guessing depends on the text.** A guess is right more often in code and lists than in a poem. That holds for both programs.
 - **The author of Blood Runner made this comparison.** Run it yourself if the result matters to you.

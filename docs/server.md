@@ -8,6 +8,8 @@ Blood Runner has a server that follows OpenAI's API. An app that lets you enter 
 ./blood-runner --model qwen4 --metal --ctx 32768 --serve 8181
 ```
 
+The other [models](models.md) work the same way. Write their name in place of `qwen4`.
+
 The server is ready when it prints `Blood Runner listening on http://127.0.0.1:8181/v1`. Until then, apps cannot connect. Qwen4 takes 3 to 7 seconds for that on a Mac mini with M5 Pro.
 
 Keep the Terminal window open. Ctrl-C ends the server. If the port is in use, take another number, or `--serve 0`, which picks a free port and prints it.
@@ -59,6 +61,8 @@ The context holds the whole conversation, with its instructions, tools and pictu
 | Hermes Agent, which only starts with at least 64,000 tokens | 65536 |
 
 A longer context leaves less memory for Qwen4's experts, so replies get a little slower. On a Mac mini with M5 Pro and 24 GB, Qwen4 answered questions at 93 tokens per second with a context of 32,768 tokens, and at 91 with one of 65,536.
+
+With a small model, a longer context takes more memory. Qwen3 takes 1.6 GB in all with a context of 8,192 tokens, and 4.4 GB with one of 32,768. Of the small models, only Qwen3.5 can have a context of 65,536.
 
 If a conversation does not fit any more, the server refuses it, and the message says how many tokens it has. Many apps know this error and then shorten the conversation. The server does not do that by itself.
 

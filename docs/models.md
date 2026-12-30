@@ -1,15 +1,15 @@
 # Models
 
-Blood Runner is tested with these four models. All of them can call [tools](tools.md) and [reply in JSON](json.md).
+So far, Blood Runner runs only models from the Qwen family. These four have been tested. All of them can call [tools](tools.md) and [reply in JSON](json.md).
 
 | Name | Model | Files | [Pictures](pictures.md) | [Thinking](thinking.md) | How to get it |
 | --- | --- | ---: | --- | --- | --- |
 | `qwen4` | Qwen4 35B A3B, [Unsloth UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/b068eeccbecff93347583944ec4d42bca763b8ce/UD-IQ4_XS) | 33 GB | yes | yes | `./tools/get-qwen4.sh` |
 | `qwen3.5` | [Qwen3.5 0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/2fc06364715b967f1860aea9cf38778875588b17) | 1.8 GB | yes | yes | [`hf download`](#download-a-small-model) |
-| `qwen3` | Qwen3 0.6B, [Unsloth Q4_K_M](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) | 397 MB | no | yes | `./tools/get-qwen3.sh` |
+| `qwen3` | Qwen3 0.6B, [Unsloth Q4_K_M](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) | 397&nbsp;MB | no | yes | `./tools/get-qwen3.sh` |
 | `qwen2.5` | [Qwen2.5 0.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775) | 1 GB | no | no | [`hf download`](#download-a-small-model) |
 
-Qwen4 and pictures need macOS 26 or later, because they use Metal 4. The program is built for macOS 15 or later, but it was only tested on macOS 27.
+Qwen4 and pictures need macOS 26 or later, because they use Metal 4. The program is built for macOS 15 or later, so the small models may also run there, but it has only been tested on macOS 27.
 
 ## Download a small model
 
@@ -44,7 +44,7 @@ Only this version of Qwen4 works. Blood Runner reads the formats that Unsloth ch
 
 Qwen4 was tested on a Mac with 24 GB of memory, which has room for one Qwen4 at a time. On the Mac mini with M5 Pro, it is ready 3 to 7 seconds after the start.
 
-The context has 2,048 tokens unless you ask for more with `--ctx`, up to 262,144. [How Qwen4 fits](how-it-works.md) shows what a longer context costs.
+The context has 2,048 tokens unless you ask for more with `--ctx`, up to 262,144. [How a large model fits](how-it-works.md) shows what a longer context costs.
 
 ## Other files of the small models
 

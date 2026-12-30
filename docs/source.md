@@ -24,7 +24,7 @@ They run [on the CPU](../src/inference.blood), with [the recurrent part](../src/
 - **Speed.** Prompts take [one path](../src/qwen4_prompt.blood) with [its own kernels](../src/shaders_prompt.blood), and generated tokens take [another](../src/qwen4_step.blood) with [theirs](../src/shaders_step.blood).
 - **Experts and guesses.** [The CPU keeps the set of experts](../src/qwen4_experts.blood), [the GPU asks for them](../src/shaders_ask.blood), and [the extra block guesses](../src/qwen4_draft.blood).
 
-[How Qwen4 35B fits](how-it-works.md) explains the ideas behind these files.
+[How a large model fits](how-it-works.md) explains the ideas behind these files.
 
 ## Tests
 

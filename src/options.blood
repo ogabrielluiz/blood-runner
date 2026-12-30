@@ -1,7 +1,7 @@
 namespace brunner
 
 priv const HELP: str = """
-Blood Runner • Local Qwen inference
+Blood Runner • Runs language models on your Mac
 
   blood-runner --metal "Give one example of a prime number."
   blood-runner --metal --model PATH --chat

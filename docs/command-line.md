@@ -6,7 +6,7 @@ This sends one prompt and prints the reply:
 ./blood-runner --model qwen4 --metal "Qual é a capital do Brasil?"
 ```
 
-Most examples below leave out `--model`. Blood Runner then uses the model in the variable `BLOOD_MODEL`, or [the first one it finds](models.md#choose-a-model).
+`--model` takes the name of [a tested model](models.md), or the path of a model file or folder. Most examples below leave it out. Blood Runner then uses the model in the variable `BLOOD_MODEL`, or [the first one it finds](models.md#choose-a-model).
 
 ## Chat
 

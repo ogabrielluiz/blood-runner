@@ -1,11 +1,11 @@
-# How Qwen4 35B fits and what makes it fast
+# How a large model fits and what makes it fast
 
-Qwen4 35B has 40 layers, and every token passes through all of them. Each layer has 256 small networks called experts, which makes 10,240 in all, and a token uses only eight of them in each layer. Such a model is called a mixture of experts. The files of Qwen4 35B take 33 GB, but it runs on a Mac with 24 GB of memory, because the parts that do not fit stay on the disk until a token needs them.
+This page is about Qwen4 35B, the largest model that Blood Runner runs so far. It has 40 layers, and every token passes through all of them. Each layer has 256 small networks called experts, which makes 10,240 in all, and a token uses only eight of them in each layer. Such a model is called a mixture of experts. The files take 33 GB, but the model runs on a Mac with 24 GB of memory, because the parts that do not fit stay on the disk until a token needs them.
 
 | Part of the files | Size | Where it is while the model runs |
 | --- | ---: | --- |
-| Experts | 17.45 GB | In memory as far as they fit, and the others on the disk |
-| A lookup table | 11.52 GB | On the disk. Only the rows that a token needs are read |
+| Experts | 17.45&nbsp;GB | In memory as far as they fit, and the others on the disk |
+| A lookup table | 11.52&nbsp;GB | On the disk. Only the rows that a token needs are read |
 | All other weights | 2.71 GB | In memory |
 | Picture encoder | 0.90 GB | On the disk. It is read for each new picture |
 | Input embeddings, which turn tokens into numbers | 0.35 GB | On the disk. Only the rows that a token needs are read |
@@ -28,7 +28,7 @@ How many experts fit depends on the context. This table is for a single prompt o
 
 When a token needs an expert that is not in memory, the kernel on the GPU asks the CPU for it and waits in the middle of its work. That relies on a memory scope that Apple's compiler accepts but does not document. Without it, Blood Runner still works but is slower.
 
-The picture at the top of the [README](../README.md) shows one reply. The question had 35 tokens and the reply 121, with a context of 32,768 tokens:
+The picture at the top of the [README](../README.md) shows the model during one reply. The question had 35 tokens and the reply 121, with a context of 32,768 tokens. Each row is one of the 40 layers, the first at the top. The experts in it stand in the order of their last use, the latest on the left. Those that were not needed come after them:
 
 | Experts | Color | What they did |
 | ---: | --- | --- |

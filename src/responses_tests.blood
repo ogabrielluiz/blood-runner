@@ -119,6 +119,9 @@ test "instructions come before the conversation" {
 
 test "both addresses take the same settings" {
     provide { TextSystem } {
+        // The model reads the same words about the form of its answer.
+        let form = r#""name":"x","description":"A place.","schema":{"type":"object","properties":{"a":{"type":"integer"}}}"#
+        check_same("\"input\":\"Hi\",\"text\":{\"format\":{\"type\":\"json_schema\",$form}}", "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{$form}}")?
         let request = items_read(r#","max_output_tokens":700,"temperature":0.5,"top_p":0.25,"top_k":3,"seed":9,"stop":["x"],"cache_prompt":false,"stream":true"#)?
         let opts = request.options
         assert opts.limit == 700 && opts.temperature == 0.5 && opts.top_p == 0.25 && opts.top_k == 3 && opts.seed == .Some(9) && opts.stop == ["x"]

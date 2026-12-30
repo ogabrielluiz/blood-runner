@@ -952,7 +952,7 @@ def check_cli(exe):
             assert row["finish_reason"] == "stop" and row["stop_id"] is None
             check_place(row["text"])
         file.write_text('{"type":"string","minLength":2000}')
-        for limit, reason in ((["-n", "5"], "length"), (["--ctx", "64"], "context")):
+        for limit, reason in ((["-n", "5"], "length"), (["--ctx", "128"], "context")):
             cut = cli(exe, "--schema", str(file), *limit, "--json", "Tell a story.")
             assert json.loads(cut)["finish_reason"] == reason
     print(

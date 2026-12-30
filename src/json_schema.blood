@@ -35,6 +35,9 @@ priv struct Schema {
     priv shapes: Vec<Shape>
     priv patterns: Vec<regex.Scanner>
     priv root: u64
+    // What the model reads: the schema itself, if there is one, and what it is for.
+    priv source: str = ""
+    priv about: str = ""
 }
 
 // The first shapes of every schema. No value fits the last one.
@@ -149,7 +152,9 @@ priv fn read_schema(schema: std.json.Cursor) -> Schema fails { Problem, std.json
     let b = schema_builder()
     let root = read_shape(schema.raw()?, schema, "#", mut b, 0)?
     mix_shapes(mut b, 0)?
-    finish_schema(move b, root)?
+    let done = finish_schema(move b, root)?
+    done.source = spaced_json(schema.raw()?)
+    move done
 }
 
 priv fn any_object() -> Schema fails { Problem } { finish_schema(schema_builder(), ANY_OBJECT)? }

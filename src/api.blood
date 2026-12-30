@@ -269,7 +269,9 @@ priv fn read_format(format: std.json.Cursor) -> Option<Schema> fails { Problem, 
         "json_schema" => format.opt_field("json_schema")? ?? format
         _ => { fail Problem { message: "unknown response format '$kind'" } }
     }
-    .Some(if holder.opt_field("schema")? is .Some(schema) { read_schema(schema)? } else { any_object()? })
+    let schema = if holder.opt_field("schema")? is .Some(given) { read_schema(given)? } else { any_object()? }
+    schema.about = holder.str_or("description", "")?
+    .Some(move schema)
 }
 
 /// Start the reply to a request that came at this time: bring back what the

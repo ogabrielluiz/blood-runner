@@ -25,18 +25,21 @@ priv fn check_json_talk(engine: Engine, mut s: Session) needs { std.test.Asserts
     }
     assert texts[1] != texts[2]
 
-    // The conversation goes on from such a reply, with or without a schema.
+    // The conversation goes on from such a reply. The schema stands with the rules at its start, so with another one,
+    // or none, a model may have to read all of it again.
     let next = list.clone()
     next.push(("assistant", texts[0].clone()))
     next.push(("user", SECOND))
-    for body in [talk(next), json_request(next, r#"{"type":"integer","minimum":1,"maximum":50}"#)] {
+    for case in [(json_request(next, PERSON), true), (talk(next), false), (json_request(next, r#"{"type":"integer","minimum":1,"maximum":50}"#), false)] {
+        let (body, same) = case
         let known = ask(engine, t, mut s, body)?
-        assert known.cached_tokens > 0
+        assert known.cached_tokens > 0 || !same
         assert ask(engine, t, mut s, body.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == known.output_ids
     }
 
     // A reply that began in the request is one value together with its start.
-    for start in ["{\"name\": \"", " {\n  \"name\":\"a\", \"age\": 1", texts[1][0..texts[1].len()-1].clone(), texts[1].clone(), " "] {
+    let open = texts[1][0..texts[1].len()-1].trim_end()
+    for start in ["{\"name\": \"", " {\n  \"name\":\"a\", \"age\": 1", open.clone(), texts[1].clone(), " "] {
         let begun = list.clone()
         begun.push(("assistant", start.clone()))
         let reply = ask(engine, t, mut s, json_request(begun, PERSON))?
@@ -58,8 +61,8 @@ priv fn check_json_talk(engine: Engine, mut s: Session) needs { std.test.Asserts
     std.test.assert_eq_str("stuck", ask_failure(engine, t, mut s, stuck, 1000)?, "the reply cannot go on, because no token fits the schema here")
     assert s.pos == 0
     // The first bracket has too many meanings here, so the caller never sees it.
-    let choices = "{\"const\":{}}"
-    for i in 0..256 { choices.push(",{\"properties\":{\"f$i\":{}},\"required\":[\"f$i\"]}") }
+    let choices = "{\"const\":[]}"
+    for i in 0..256 { choices.push(",{\"minItems\":$i}") }
     let crowded = json_request(list, "{\"anyOf\":[$choices]}")
     std.test.assert_eq_str("crowded", ask_failure(engine, t, mut s, crowded, 0)?, "the schema leaves more than 256 ways to read the reply")
     assert ask(engine, t, mut s, json_request(list, PERSON))?.text == texts[0]
@@ -80,11 +83,11 @@ test "every reply under a schema is whole and fits" {
     provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         for kind in 0..3 {
             let c = talk_config(kind)
-            c.limit = 1024
+            c.limit = 8192
             let f = talk_fixture(c)?
             let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
             let engine = Engine { model: model_from_source(src, c)? }
-            let s = session(c, 1024)?
+            let s = session(c, 8192)?
             check_json_talk(engine, mut s)?
         }
     }
@@ -99,12 +102,12 @@ test "every reply under a schema is whole and fits on Metal too" {
         let _ = owned_gpu(found, "find a GPU")?
         for kind in 0..3 {
             let c = talk_config(kind)
-            c.limit = 1024
+            c.limit = 8192
             let f = talk_fixture(c)?
             let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
             let engine = Engine { model: model_from_source(src, c)? }
-            let s = session(c, 1024, true)?
-            s.gpu = .Some(gpu_session(move src, c, 1024)?)
+            let s = session(c, 8192, true)?
+            s.gpu = .Some(gpu_session(move src, c, 8192)?)
             check_json_talk(engine, mut s)?
         }
     }

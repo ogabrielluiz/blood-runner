@@ -598,7 +598,7 @@ priv fn check_thinking_talk(engine: Engine, form: Form, mut s: Session) needs { 
         // another question, and so are the tokens behind them. A text can come back in other tokens than the model
         // chose, but not if every token is a byte.
         let same = form == .Qwen4 && t.pieces.len() == form_tokenizer(form)?.pieces.len()
-        let next = talk(list, think).replace("}],\"reasoning", "},${api_message(reply.text, [], reply.thinking)},{\"role\":\"user\",\"content\":\"$SECOND\"}],\"reasoning")
+        let next = body.replace("}],\"response_format", "},${api_message(reply.text, [], reply.thinking)},{\"role\":\"user\",\"content\":\"$SECOND\"}],\"response_format")
         let known = ask(engine, t, mut s, next)?
         let read = reply.cached_tokens+reply.input_ids.len()
         std.test.assert_msg(if same { known.cached_tokens == read+reply.output_ids.len()-1 } else { known.cached_tokens > read-60 && known.cached_tokens < read }, "${known.cached_tokens} of $read")

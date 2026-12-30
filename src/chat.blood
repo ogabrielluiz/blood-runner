@@ -273,28 +273,47 @@ priv fn sort_results(mut messages: Vec<Message>) {
     }
 }
 
+// What the model reads about the form of its answers. A model that does not know
+// it wants to write a sentence, and the guide leaves it no way to do that but to
+// call one more tool.
+priv fn answer_rules(schema: Schema) -> str {
+    let about = if schema.about.is_empty() { "" } else { "${schema.about}\n\n" }
+    let form = if schema.source.is_empty() { "a JSON object." } else { "JSON that follows this schema:\n${schema.source}" }
+    "# Response format\n\n${about}When you answer the user, the answer has to be $form"
+}
+
 // A conversation without rules gets those of the command line. Qwen2.5 has some
 // of its own. Qwen3.5 has only learned to see one system message at the start.
+// The form of the answers stands behind all of them.
 priv fn add_system(opts: Options, form: Form, move messages: Vec<Message>) -> Vec<Message> {
-    if !messages.is_empty() && messages[0].role is .System {
-        if form == .Qwen35 {
-            let last: u64 = 0
-            while last+1 < messages.len() && messages[last+1].role is .System {
-                last += 1
-                let more = std.mem.take(mut messages[last].parts)
-                messages[0].parts.push(.Text { text: "\n\n" })
-                messages[0].parts.append_move(move more)
-            }
-            messages.swap(0, last)
-            messages.drop_front(last)
-        }
-        return move messages
+    let rules: Vec<Content> = if opts.schema is .Some(s) { [.Text { text: answer_rules(s) }] } else { [] }
+    let all: Vec<Message> = []
+    if messages.is_empty() || !(messages[0].role is .System) {
+        let text = opts.system ?? (if form == .Qwen2 { DEFAULT_SYSTEM } else { "" })
+        if text.is_empty() && rules.is_empty() { return move messages }
+        all.push(Message { role: .System, parts: if text.is_empty() { [] } else { [.Text { text: text.clone() }] } })
     }
-    let text = opts.system ?? (if form == .Qwen2 { DEFAULT_SYSTEM } else { "" })
-    if text.is_empty() { return move messages }
-    let all: Vec<Message> = [text_message(.System, text)]
     all.append_move(move messages)
+    let last: u64 = 0
+    while last+1 < all.len() && all[last+1].role is .System {
+        last += 1
+        if form == .Qwen35 {
+            let more = std.mem.take(mut all[last].parts)
+            add_paragraph(mut all[0], move more)
+        }
+    }
+    if form == .Qwen35 {
+        all.swap(0, last)
+        all.drop_front(last)
+        last = 0
+    }
+    if !rules.is_empty() { add_paragraph(mut all[last], move rules) }
     move all
+}
+
+priv fn add_paragraph(mut m: Message, move parts: Vec<Content>) {
+    if !m.parts.is_empty() { m.parts.push(.Text { text: "\n\n" }) }
+    m.parts.append_move(move parts)
 }
 
 /// The prompt for a new message on the command line, after what was said before.

@@ -195,8 +195,9 @@ priv fn thinking_after(t: Tokenizer, form: Form, opts: Options, prompt: u64) -> 
 priv fn allow_remark(t: Tokenizer, opts: Options, prompt: u64, mut plan: Thinking) needs { TextSystem } fails { Problem } {
     let .Some(rules) = opts.calls else { return }
     if opts.schema.is_none() || rules.schema.is_none() { return }
-    plan.remark = answer_room(reply_room(opts, prompt))/2
     plan.pause = template_tokens(t, "\n\n")?
+    let most = answer_room(reply_room(opts, prompt))/2
+    plan.remark = most-std.num.min(most, REST_OF_CHARACTER+plan.pause.len())
 }
 
 /// What the model has thought so far.
@@ -206,10 +207,19 @@ priv struct Thoughts {
     priv text: std.bytes.Bytes
     // How much of the text the caller has.
     priv sent: u64 = 0
+    priv now: Stretch = Stretch {}
+}
+
+/// What counts for the thoughts and then again for a remark.
+@derive(Copy)
+priv struct Stretch {
+    // How many thoughts there are in all when it has to end.
+    priv until: u64 = 0
     // How long the model has only repeated itself.
     priv circles: u64 = 0
     // How many tokens a character that has begun has held up the end.
     priv late: u64 = 0
+    // Whether only tokens that are due come after it.
     priv over: bool = false
 }
 
@@ -231,8 +241,9 @@ priv fn circling(mut thoughts: Thoughts) -> bool {
             if times == 3 { break }
         }
     }
-    thoughts.circles = if times == 3 { thoughts.circles+1 } else { thoughts.circles-std.num.min(thoughts.circles, 3) }
-    thoughts.circles >= CIRCLES
+    let circles = thoughts.now.circles
+    thoughts.now.circles = if times == 3 { circles+1 } else { circles-std.num.min(circles, 3) }
+    thoughts.now.circles >= CIRCLES
 }
 
 /// Whether the next words of the reply can be a remark.
@@ -243,8 +254,7 @@ priv fn may_remark(r: Reply) -> bool {
 /// A remark comes behind the thoughts, and it counts as one of them.
 priv fn begin_remark(mut r: Reply) {
     r.stage = .Remark
-    r.thoughts.over = false
-    r.thoughts.plan.most = r.thoughts.ids.len()+r.thoughts.plan.remark
+    r.thoughts.now = Stretch { until: r.thoughts.ids.len()+r.thoughts.plan.remark }
     let end = thoughts_end(r)
     r.thoughts.text.truncate(end)
     if end > 0 { r.thoughts.text.push_str("\n\n") }
@@ -253,7 +263,7 @@ priv fn begin_remark(mut r: Reply) {
 /// The model has said what it wanted, or enough. Only the answer is missing now.
 priv fn end_remark(mut r: Reply) {
     r.remarked = true
-    r.thoughts.over = true
+    r.thoughts.now.over = true
     r.due = r.thoughts.plan.pause.clone()
 }
 
@@ -261,26 +271,26 @@ priv fn end_remark(mut r: Reply) {
 /// part of the thoughts, and neither are the tokens that end them.
 priv fn take_thought(mut r: Reply, id: u64, piece: [u8]) {
     if r.stage is .Thinking && id == r.thoughts.plan.end[0] {
-        r.thoughts.over = true
+        r.thoughts.now.over = true
         r.due = r.thoughts.plan.end.slice(1, r.thoughts.plan.end.len())
-    } else if !r.thoughts.over {
+    } else if !r.thoughts.now.over {
         r.thoughts.ids.push(id)
-        let enough = circling(mut r.thoughts) || r.thoughts.ids.len() >= r.thoughts.plan.most
+        let enough = circling(mut r.thoughts) || r.thoughts.ids.len() >= r.thoughts.now.until
         for b in piece { if !r.thoughts.text.is_empty() || !std.bytes.is_space(b) { r.thoughts.text.push_byte(b) } }
         if r.due.is_empty() && enough {
             let size = r.thoughts.text.len()
             let whole = std.bytes.utf8_safe_prefix_len(r.thoughts.text, size)
-            if whole == size || r.thoughts.late >= REST_OF_CHARACTER {
+            if whole == size || r.thoughts.now.late >= REST_OF_CHARACTER {
                 r.thoughts.text.truncate(whole)
                 if r.stage is .Remark { end_remark(mut r) } else {
                     r.due = r.thoughts.plan.hurry.clone()
                     r.due.append_copy(r.thoughts.plan.end)
                 }
             }
-            r.thoughts.late += 1
+            r.thoughts.now.late += 1
         }
     }
-    if r.thoughts.over && r.due.is_empty() { r.stage = .Text }
+    if r.thoughts.now.over && r.due.is_empty() { r.stage = .Text }
 }
 
 // Where the thoughts end without a part of a character or white space behind them.

@@ -44,7 +44,7 @@ priv fn new_reply(opts: Options, started: u64, thinking: Thinking = Thinking {})
     let stops: Vec<Stop> = []
     for text in opts.stop { if !text.is_empty() { stops.push(stop_at(text)) } }
     Reply {
-        thoughts: Thoughts { plan: thinking.clone(), text: std.bytes.Bytes.new() }
+        thoughts: Thoughts { plan: thinking.clone(), text: std.bytes.Bytes.new(), now: Stretch { until: thinking.most } }
         text: std.bytes.Bytes.new()
         stops: move stops
         guide: guide(if opts.schema is .Some(s) { s.root } else { ANYTHING })

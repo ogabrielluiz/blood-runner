@@ -73,8 +73,9 @@ test "a model that ends after such words still has to answer" {
 test "words before the answer end at their limit, after a whole character" {
     provide { std.Unsafe, Metal, TextSystem } {
         let t = form_tokenizer(.Qwen4)?
-        // A quarter of the room is for them.
-        for case in [(40u64, "abcdefghijkl", "abcdefghij"), (40, "abcdefgh😀!", "abcdefgh😀"), (12, "abcd", "abc"), (4, "ab", "a")] {
+        // A quarter of the room is for them, with three tokens for the rest of a
+        // character and two for the empty line behind them.
+        for case in [(40u64, "abcdefgh", "abcde"), (40, "abcd😀!", "abcd😀"), (24, "ab", "a"), (20, "ab", "")] {
             let opts = Options { limit: case.0 }
             let r = seven(t, .Qwen4, mut opts)?
             let _ = wished(t, opts, mut r, cut_tokens(mut t, case.1, 1))?
@@ -84,14 +85,14 @@ test "words before the answer end at their limit, after a whole character" {
         // The context can leave less room than the request.
         let opts = Options { limit: 2048, capacity: 100 }
         let prompt = chat_prompt(t, .Qwen4, opts, [], [text_message(.User, "Hi")], 10000)?.ids.len()
-        opts.capacity = prompt+20
+        opts.capacity = prompt+40
         let r = seven(t, .Qwen4, mut opts)?
         let _ = wished(t, opts, mut r, cut_tokens(mut t, "abcdefgh", 1))?
         std.test.assert_eq_str("context", reply_thoughts(r), "abcde")
         // In a large one, they get half of what is kept for the answer.
         opts = Options { limit: 100000, capacity: 200000 }
         r = seven(t, .Qwen4, mut opts)?
-        assert r.thoughts.plan.remark == 4096
+        assert r.thoughts.plan.remark == 4096-5
         // A model that only repeats itself does not get that far.
         let _ = wished(t, opts, mut r, Vec.filled(600, 65))?
         std.test.assert_eq_str("circles", reply_thoughts(r), "A".repeat(266))
@@ -109,8 +110,8 @@ test "a reply has no room for such words where nothing could follow them" {
                 let r = seven(t, form, mut opts, case.0)?
                 std.test.assert_eq_str(case.0, fitting(t, opts, mut r), case.1)
             }
-            // Three tokens are too few to say anything but the answer.
-            let opts = Options { limit: 3 }
+            // So few tokens are for the answer.
+            let opts = Options { limit: 20 }
             let r = seven(t, form, mut opts)?
             std.test.assert_eq_str("limit", fitting(t, opts, mut r), "<")
             // Without tools, or without a schema.
@@ -120,6 +121,13 @@ test "a reply has no room for such words where nothing could follow them" {
             for ask in [Options { limit: 2048, schema }, Options { limit: 2048, calls }] {
                 assert chat_prompt(t, form, ask, [], [text_message(.User, "Hi")], 10000)?.thinking.remark == 0
             }
+            // The request has begun the reply, if only with a new line.
+            for case in [("", true), ("\n", false), (" 7", false)] {
+                let list: Vec<Message> = [text_message(.User, "Hi"), text_message(.Assistant, case.0)]
+                assert (chat_prompt(t, form, plain, [], list, 10000)?.thinking.remark > 0) == case.1
+            }
+            let thought: Vec<Message> = [text_message(.User, "Hi"), Message { role: .Assistant, parts: [], thoughts: .Some("Hm.") }]
+            assert chat_prompt(t, form, plain, [], thought, 10000)?.thinking.remark > 0
             // The answer has begun, by the model or in the request.
             let object = Options { limit: 2048 }
             let one = seven(t, form, mut object)?
@@ -153,7 +161,19 @@ test "such words follow the thoughts of a model that thinks" {
             std.test.assert_eq_str("no end", wished(t, opts, mut r, [end, 33])?, "(</think>)|(!)|")
             // Their limit is their own.
             let _ = wished(t, opts, mut r, Vec.filled(250, 65))?
-            assert r.thoughts.ids.len() == 2+200 && r.done && reply_text(r) == "7"
+            assert r.thoughts.ids.len() == 2+195 && r.done && reply_text(r) == "7"
+            // So is the rest of a character, and how long the model repeats itself.
+            let brief = Options { limit: 400, effort: .High, thought_limit: .Some(1) }
+            r = seven(t, form, mut brief)?
+            let most = r.thoughts.plan.remark
+            let _ = wished(t, brief, mut r, cut_tokens(mut t, "😀${"a".repeat(most-1)}é!", 1))?
+            assert reply_thoughts(r).ends_with("aé") && reply_text(r) == "7"
+            r = seven(t, form, mut opts)?
+            ids = Vec.filled(210, 65)
+            ids.push(end)
+            ids.append_move(Vec.filled(100, 66))
+            let _ = wished(t, opts, mut r, ids)?
+            assert r.thoughts.ids.len() == 310
             // A model that only ever begins a character comes to an end of both, too.
             let stuck = seven(t, form, mut opts)?
             let _ = wished(t, opts, mut stuck, Vec.filled(900, 0xc3))?
@@ -172,8 +192,8 @@ priv fn check_remark_talk(engine: Engine, t: Tokenizer, mut s: Session) needs { 
         let reply = ask(engine, t, mut s, body)?
         assert reply.finish_reason == "stop" && reply.tool_calls.is_empty()
         std.test.assert_eq_str(extra, judged(person, reply.text)?, reply.text)
-        // A quarter of 800 tokens, and what a character still needs.
-        std.test.assert_msg(reply.thinking_tokens >= 200 && reply.thinking_tokens <= 200+REST_OF_CHARACTER, "${reply.thinking_tokens}")
+        // A quarter of 800 tokens, of which the last five are for the end.
+        std.test.assert_msg(reply.thinking_tokens >= 195 && reply.thinking_tokens <= 195+REST_OF_CHARACTER, "${reply.thinking_tokens}")
         assert ask(engine, t, mut s, body.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == reply.output_ids
 
         // The conversation goes on from the start of the reply, at the latest.

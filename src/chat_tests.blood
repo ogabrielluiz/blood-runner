@@ -792,6 +792,11 @@ test "messages that make no conversation are refused with a reason" {
         (r#"[{"role":"tool"}]"#, "a message with the role 'tool' has no content")
         (r#"[{"role":"assistant","function_call":{"name":"a","arguments":"{}"}},{"role":"user","content":"a"}]"#, "a message has a 'function_call'. Use 'tool_calls'")
         (r#"[{"role":"assistant","tool_calls":[{"type":"custom"}]},{"role":"user","content":"a"}]"#, "a tool call has the type 'custom', and only 'function' is supported")
+        // What is wrong in a list has the place of its entry.
+        (r#"[{"role":"user","content":"a"},{"content":"a"}]"#, "the field 'role' is missing in messages[1]")
+        (r#"[{"role":"user","content":[{"text":"a"}]}]"#, "the field 'type' is missing in messages[0]")
+        (r#"[{"role":5,"content":"a"}]"#, "expected str in messages[0]")
+        ("[\"a\"]", "expected an object in messages[0]")
     ]
     provide { TextSystem } {
         for case in cases { std.test.assert_eq_str(case.0, prompt_error(.Qwen4, case.0), case.1) }

@@ -1,0 +1,434 @@
+namespace brunner
+
+// /v1/responses, the newer interface of OpenAI's service and the only one that
+// Codex speaks. A conversation is a list of items there: messages, thoughts,
+// calls and their results. This server keeps no answers, so every request has
+// to bring all of them.
+
+/// Read a request, and find out how to answer it. The answer gets this number
+/// and time.
+priv fn items_request(body: [u8], t: Tokenizer, base: Options, qwen3: bool, id: u64, created: i64) -> (ApiPrompt, ItemVoice) needs { TextSystem } fails { Problem, std.json.Bad } {
+    let j = open_request(body, base)?
+    for name in ["previous_response_id", "conversation"] {
+        let .Some(given) = j.opt_field(name)? else { continue }
+        if !is_off(given)? { fail Problem { message: "this server keeps no answers, so it cannot go on from '$name'. Send the whole conversation in 'input'" } }
+    }
+    let form = chat_form(t, qwen3)
+    let places: Vec<(std.json.Cursor, str)> = []
+    if j.opt_field("reasoning")? is .Some(reasoning) {
+        check_fields(reasoning, "reasoning.", ["effort", "summary", "generate_summary", "context"])?
+        places.push((reasoning, "effort"))
+    }
+    let own: Vec<str> = ["input", "instructions", "text", "reasoning", "include", "truncation", "stream_options", "client_metadata", "prompt_cache_options"]
+    let opts = read_settings(j, form, base, own, ["max_output_tokens"], move places)?
+    if j.opt_field("text")? is .Some(text) {
+        check_fields(text, "text.", ["format", "verbosity"])?
+        if text.opt_field("format")? is .Some(format) { opts.schema = read_format(format)? }
+    }
+    if j.opt_field("include")? is .Some(list) {
+        let logs = "message.output_text.logprobs"
+        if read_strings(list)?.contains(logs) { fail Problem { message: "unsupported request field 'include: $logs'" } }
+    }
+    let names: Vec<ToolName> = []
+    let offers = read_offers(j, mut names)?
+    let pictures: Vec<Picture> = []
+    let rules = j.str_or("instructions", "")?
+    let messages: Vec<Message> = if rules.is_empty() { [] } else { [text_message(.System, rules)] }
+    read_items(j.field("input")?, base, mut messages, mut pictures)?
+    // Codex asks for this to have a model loaded. Ours always is.
+    let bare = messages.is_empty() && opts.limit == 1 && !j.bool_or("stream", false)?
+    let request = if bare { ApiPrompt { model: j.str_or("model", opts.names[0])?, options: move opts, prompt: Prompt { ids: [] }, pictures: [], fresh: false, stream: false } } else {
+        finish_request(j, t, form, move opts, move messages, move pictures, offers)?
+    }
+    let voice = item_voice(j, request, move names, id, created)?
+    (move request, move voice)
+}
+
+/// Find out how to answer a request. An answer repeats some of its settings.
+priv fn item_voice(j: std.json.Cursor, request: ApiPrompt, move names: Vec<ToolName>, id: u64, created: i64) -> ItemVoice fails { std.json.Bad } {
+    let about = "\"id\":\"resp_$id\",\"object\":\"response\",\"created_at\":$created,\"model\":${std.json.encode(request.model)}"
+    // With what they are if a request does not say it.
+    for (name, usual) in [
+        ("instructions", "null"), ("max_output_tokens", "null"), ("metadata", "{}"), ("parallel_tool_calls", "true"), ("reasoning", r#"{"effort":null,"summary":null}"#)
+        ("text", r#"{"format":{"type":"text"}}"#), ("tool_choice", "\"auto\""), ("truncation", "\"disabled\"")
+    ] {
+        // Line breaks between the fields would end the event.
+        let value = if j.opt_field(name)? is .Some(given) { spaced_json(given.raw()?) } else { usual.clone() }
+        about.push(",\"$name\":$value")
+    }
+    about.push(",\"temperature\":${request.options.temperature},\"top_p\":${request.options.top_p},\"tools\":[],\"store\":false,\"previous_response_id\":null")
+    let summary = false
+    if j.opt_field("reasoning")? is .Some(reasoning) { summary = reasoning.opt_field("summary")?.is_some() || reasoning.opt_field("generate_summary")?.is_some() }
+    let sealed = if j.opt_field("include")? is .Some(list) { read_strings(list)?.contains("reasoning.encrypted_content") } else { false }
+    ItemVoice { id, about: move about, names: move names, summary, sealed }
+}
+
+/// Add the input of a request to its messages. Thoughts, a text and calls that
+/// follow each other are one message of the model.
+priv fn read_items(input: std.json.Cursor, opts: Options, mut messages: Vec<Message>, mut pictures: Vec<Picture>) fails { Problem, std.json.Bad } {
+    if input.kind()? is .Str {
+        let text = input.as_str()?
+        if !text.is_empty() { messages.push(text_message(.User, text)) }
+        return
+    }
+    let left = input
+    let i: u64 = 0
+    while left.next_elem()? is .Some(item) {
+        read_item(item, opts, mut messages, mut pictures) catch {
+            std.json.Bad { field, expected, .. } => { fail wrong_entry("input", i, field, expected) }
+            _ => ?
+        }
+        i += 1
+    }
+}
+
+priv fn read_item(item: std.json.Cursor, opts: Options, mut messages: Vec<Message>, mut pictures: Vec<Picture>) fails { Problem, std.json.Bad } {
+    // Many clients leave out the type of a message.
+    let kind = item.str_or("type", "message")?
+    match kind {
+        "message" => {
+            let message = read_message(item, opts, mut pictures)?
+            let begun: Option<u64> = if message.role is .Assistant { only_thought(messages) } else { .None }
+            if begun is .Some(i) {
+                message.thoughts = messages[i].thoughts.clone()
+                messages[i] = move message
+            } else { messages.push(move message) }
+        }
+        "reasoning" => {
+            let thoughts = item_thoughts(item)?
+            if thoughts.is_empty() { return }
+            if only_thought(messages) is .Some(i) { messages[i].thoughts = .Some("${messages[i].thoughts ?? ""}\n\n$thoughts") }
+            else { messages.push(Message { role: .Assistant, parts: [], thoughts: .Some(move thoughts) }) }
+        }
+        "function_call" | "custom_tool_call" => {
+            if messages.is_empty() || !(messages[messages.len()-1].role is .Assistant) { messages.push(Message { role: .Assistant, parts: [] }) }
+            let last = messages.len()-1
+            messages[last].calls.push(ToolCall {
+                id: item.str_or("call_id", "")?, name: full_name(item)?
+                arguments: if kind == "function_call" { said_arguments(item)? } else { "{\"input\":${std.json.encode(item.field("input")?.as_str()?)}}" }
+            })
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            messages.push(Message { role: .Tool, parts: message_parts(item.field("output")?, .Tool, opts, mut pictures)?, call: item.str_or("call_id", "")? })
+        }
+        "item_reference" => {
+            fail Problem { message: "this server keeps no answers, so it does not know the item '${item.str_or("id", "")?}'. Send the item itself. Vercel's AI SDK does that with the setting store: false" }
+        }
+        _ => { fail Problem { message: "the input has an item of the type '$kind', which is not supported" } }
+    }
+}
+
+// The last message, if it only has thoughts so far and waits for the rest.
+priv fn only_thought(messages: Vec<Message>) -> Option<u64> {
+    if messages.is_empty() { return .None }
+    let last = messages.len()-1
+    let m = messages[last]
+    if m.thoughts.is_some() && m.parts.is_empty() && m.calls.is_empty() { .Some(last) } else { .None }
+}
+
+// Some servers send only a summary of the thoughts, and some send neither.
+priv fn item_thoughts(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    for name in ["content", "summary"] {
+        let .Some(left) = item.opt_field(name)? else { continue }
+        let texts: Vec<str> = []
+        while left.next_elem()? is .Some(part) { texts.push(part.str_or("text", "")?) }
+        let thoughts = trimmed(std.text.join(texts, "\n\n"))
+        if !thoughts.is_empty() { return move thoughts }
+    }
+    ""
+}
+
+/// A tool as the client knows it.
+priv struct ToolName {
+    // What the model calls it.
+    priv shown: str
+    // Its group, if it is in one, and its own name.
+    priv space: str
+    priv name: str
+    // Whether it takes a text of its own form instead of JSON.
+    priv free: bool
+}
+
+/// The tools of a request, and what the client calls them.
+priv fn read_offers(request: std.json.Cursor, mut names: Vec<ToolName>) -> Vec<Offered> fails { Problem, std.json.Bad } {
+    let offers: Vec<Offered> = []
+    let .Some(left) = request.opt_field("tools")? else { return move offers }
+    let i: u64 = 0
+    while left.next_elem()? is .Some(tool) {
+        add_offers(tool, mut offers, mut names) catch {
+            std.json.Bad { field, expected, .. } => { fail wrong_entry("tools", i, field, expected) }
+            _ => ?
+        }
+        i += 1
+    }
+    move offers
+}
+
+priv fn add_offers(tool: std.json.Cursor, mut offers: Vec<Offered>, mut names: Vec<ToolName>) fails { Problem, std.json.Bad } {
+    match tool.field("type")?.as_str()? {
+        // Codex always sends this one. It would run on OpenAI's servers.
+        "web_search" => {}
+        "namespace" => {
+            let space = tool.field("name")?.as_str()?
+            // The model reads about the group where it begins.
+            let about = tool.str_or("description", "")?
+            let members = tool.field("tools")?
+            while members.next_elem()? is .Some(member) {
+                offers.push(read_offer(member, space, about, mut names)?)
+                about = ""
+            }
+        }
+        _ => { offers.push(read_offer(tool, "", "", mut names)?) }
+    }
+}
+
+// Models have learned the form that tools have in chat completions, with these
+// three fields.
+priv fn read_offer(tool: std.json.Cursor, space: str, group: str, mut names: Vec<ToolName>) -> Offered fails { Problem, std.json.Bad } {
+    let kind = tool.field("type")?.as_str()?
+    if kind != "function" && kind != "custom" {
+        let (more, place) = if space.is_empty() { (", 'custom' and 'namespace'", "") } else { (" and 'custom'", " in a namespace") }
+        fail Problem { message: "a tool has the type '$kind', and only 'function'$more are supported$place" }
+    }
+    let free = kind == "custom"
+    let name = tool.field("name")?.as_str()?
+    let shown = if space.is_empty() { name.clone() } else { "$space.$name" }
+    let about: Vec<str> = [group.clone(), tool.str_or("description", "")?]
+    let parameters: Option<str> = .None
+    if free {
+        parameters = .Some(FREE_TEXT)
+        if tool.opt_field("format")? is .Some(format) {
+            // Nothing makes the model keep to it.
+            if format.opt_field("definition")? is .Some(rules) { about.push("The input has to follow this ${format.str_or("syntax", "")?} grammar:\n${rules.as_str()?}") }
+        }
+    } else if tool.opt_field("parameters")? is .Some(schema) { parameters = .Some(std.text.from_utf8_lossy(schema.raw()?)) }
+    about.retain({ text => !text.is_empty() })
+    let fields = "\"name\":${std.json.encode(shown)}"
+    if !about.is_empty() { fields.push(",\"description\":${std.json.encode(std.text.join(about, "\n\n"))}") }
+    if parameters is .Some(schema) { fields.push(",\"parameters\":$schema") }
+    names.push(ToolName { shown: shown.clone(), space: space.clone(), name: move name, free })
+    Offered { shown: spaced_json("{\"type\":\"function\",\"function\":{$fields}}"), name: move shown, parameters: move parameters, strict: tool.bool_or("strict", false)? }
+}
+
+// What a free text is for the model: the only argument of a function.
+priv const FREE_TEXT: str = r#"{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}"#
+
+/// The voice of /v1/responses. Each item of an answer begins, grows and ends
+/// before the next one begins.
+priv struct ItemVoice {
+    priv id: u64
+    // What the answer says of itself from its first event to its last one.
+    priv about: str
+    priv names: Vec<ToolName>
+    // Whether thoughts go out as their own summary, and whether their item has
+    // a place for a sealed copy. Some clients only send it back if it does.
+    priv summary: bool
+    priv sealed: bool
+    priv events: u64 = 0
+    // The items that are done, and the one that is not: its text so far, and for
+    // a call its ID and its tool.
+    priv items: Vec<str> = []
+    priv open: Option<ItemKind> = .None
+    priv text: str = ""
+    priv call: str = ""
+    priv tool: ToolName = ToolName { shown: "", space: "", name: "", free: false }
+}
+
+@derive(Copy, Eq)
+priv enum ItemKind {
+    Thoughts
+    Summary
+    Text
+    Call
+    Free
+}
+
+/// How OpenAI's service names an item, its text and its events.
+priv struct ItemWords {
+    // The start of its ID.
+    priv mark: str
+    priv kind: str
+    // The events for the text, and the field for all of it in the last one.
+    priv text: str
+    priv field: str
+    // What else these events have.
+    priv more: str = ""
+    // The events for the part of the item that has the text, and the field for
+    // its place. Calls have no parts.
+    priv part: str = ""
+    priv index: str = ""
+}
+
+priv fn item_words(kind: ItemKind) -> ItemWords {
+    match kind {
+        .Thoughts => ItemWords { mark: "rs", kind: "reasoning", text: "reasoning_text", field: "text", part: "content_part", index: "content_index" }
+        .Summary => ItemWords { mark: "rs", kind: "reasoning", text: "reasoning_summary_text", field: "text", part: "reasoning_summary_part", index: "summary_index" }
+        .Text => ItemWords { mark: "msg", kind: "message", text: "output_text", field: "text", more: ",\"logprobs\":[]", part: "content_part", index: "content_index" }
+        .Call => ItemWords { mark: "fc", kind: "function_call", text: "function_call_arguments", field: "arguments" }
+        .Free => ItemWords { mark: "ctc", kind: "custom_tool_call", text: "custom_tool_call_input", field: "input" }
+    }
+}
+
+// The part of an item that has this text, which is JSON already.
+priv fn item_part(kind: ItemKind, text: str) -> str {
+    match kind {
+        .Thoughts => "{\"type\":\"reasoning_text\",\"text\":$text}"
+        .Summary => "{\"type\":\"summary_text\",\"text\":$text}"
+        .Text => "{\"type\":\"output_text\",\"text\":$text,\"annotations\":[],\"logprobs\":[]}"
+        .Call | .Free => ""
+    }
+}
+
+priv impl Voice for ItemVoice {
+    fn opening(mut v: Self) -> str {
+        let out = ""
+        for name in ["created", "in_progress"] { add_event(mut v, mut out, name, "\"response\":${whole_answer(v, "in_progress")}") }
+        move out
+    }
+    fn news(mut v: Self, part: Output) -> str {
+        let out = ""
+        match part {
+            .Thought { text } => { grow_item(mut v, mut out, if v.summary { .Summary } else { .Thoughts }, text) }
+            .Text { text } => { grow_item(mut v, mut out, .Text, text) }
+            .Call { id, name, .. } => {
+                end_item(mut v, mut out, false)
+                v.call = id.clone()
+                v.tool = ToolName { shown: name.clone(), space: "", name: name.clone(), free: false }
+                for known in v.names { if known.shown == name { v.tool = known.clone() } }
+                begin_item(mut v, mut out, if v.tool.free { .Free } else { .Call })
+            }
+            .Arguments { text, .. } => { grow_item(mut v, mut out, if v.tool.free { .Free } else { .Call }, text) }
+        }
+        move out
+    }
+    fn ending(mut v: Self, reply: Completion) -> str {
+        let out = ""
+        let status = end_items(mut v, mut out, reply)
+        add_event(mut v, mut out, status, "\"response\":${whole_answer(v, status, items_usage(reply))}")
+        move out
+    }
+    fn broken(mut v: Self, reason: str) -> str {
+        let out = ""
+        let error = "{\"code\":\"server_error\",\"message\":${std.json.encode(reason)}}"
+        add_event(mut v, mut out, "failed", "\"response\":${whole_answer(v, "failed", "null", error)}")
+        move out
+    }
+    fn whole(mut v: Self, reply: Completion) -> str {
+        if !reply.thinking.is_empty() { let _ = v.news(.Thought { text: reply.thinking.clone() }) }
+        if !reply.text.is_empty() { let _ = v.news(.Text { text: reply.text.clone() }) }
+        for index in 0..reply.tool_calls.len() {
+            let ToolCall { id, name, arguments } = reply.tool_calls[index].clone()
+            let _ = v.news(.Call { index, id: move id, name: move name })
+            let _ = v.news(.Arguments { index, text: move arguments })
+        }
+        let unheard = ""
+        let status = end_items(mut v, mut unheard, reply)
+        whole_answer(v, status, items_usage(reply))
+    }
+}
+
+priv fn add_event(mut v: ItemVoice, mut out: str, name: str, fields: str) {
+    out.push("event: response.$name\ndata: {\"type\":\"response.$name\",\"sequence_number\":${v.events},$fields}\n\n")
+    v.events += 1
+}
+
+priv fn begin_item(mut v: ItemVoice, mut out: str, kind: ItemKind) {
+    v.open = .Some(kind)
+    v.text = ""
+    let words = item_words(kind)
+    add_event(mut v, mut out, "output_item.added", "\"output_index\":${v.items.len()},\"item\":${item_json(v, kind, "in_progress", "")}")
+    if !words.part.is_empty() { add_event(mut v, mut out, "${words.part}.added", "${item_place(v, words)},\"part\":${item_part(kind, "\"\"")}") }
+}
+
+/// Add a text to the open item, or begin one of this kind.
+priv fn grow_item(mut v: ItemVoice, mut out: str, kind: ItemKind, text: str) {
+    if v.open != .Some(kind) {
+        end_item(mut v, mut out, false)
+        begin_item(mut v, mut out, kind)
+    }
+    v.text.push(text)
+    // The text of a free call is only known when its JSON is whole.
+    if kind != .Free { add_text(mut v, mut out, kind, text) }
+}
+
+priv fn add_text(mut v: ItemVoice, mut out: str, kind: ItemKind, text: str) {
+    let words = item_words(kind)
+    add_event(mut v, mut out, "${words.text}.delta", "${item_place(v, words)},\"delta\":${std.json.encode(text)}${words.more}")
+}
+
+/// End the open item, if there is one. A limit can have `cut` it short.
+priv fn end_item(mut v: ItemVoice, mut out: str, cut: bool) {
+    let .Some(kind) = v.open else { return }
+    v.open = .None
+    let words = item_words(kind)
+    let status = if cut { "incomplete" } else { "completed" }
+    if kind == .Call || kind == .Free {
+        let fields = call_fields(ToolCall { id: "", name: "", arguments: v.text.clone() })
+        // The limit can also come right after the last brace.
+        let half = cut && (fields.is_none() || v.text.is_empty())
+        if kind == .Free { v.text = free_text(fields) }
+        // Clients run every call that is done, so half a call only stands in the whole answer.
+        if half { v.items.push(item_json(v, kind, status, "")); return }
+        status = "completed"
+        if kind == .Free { let text = v.text.clone(); add_text(mut v, mut out, kind, text) }
+    }
+    let text = std.json.encode(v.text)
+    add_event(mut v, mut out, "${words.text}.done", "${item_place(v, words)},\"${words.field}\":$text${words.more}")
+    let part = item_part(kind, text)
+    if !words.part.is_empty() { add_event(mut v, mut out, "${words.part}.done", "${item_place(v, words)},\"part\":$part") }
+    let item = item_json(v, kind, status, part)
+    add_event(mut v, mut out, "output_item.done", "\"output_index\":${v.items.len()},\"item\":$item")
+    v.items.push(move item)
+}
+
+// The only argument of a call that takes a free text.
+priv fn free_text(fields: Option<Vec<(str, str)>>) -> str {
+    let .Some(list) = fields else { return "" }
+    for f in list { if f.0 == "input" { return said_text(f.1[1..f.1.len()-1]) } }
+    ""
+}
+
+/// End a reply, and return what became of it. Some clients expect an item in
+/// every answer that is complete.
+priv fn end_items(mut v: ItemVoice, mut out: str, reply: Completion) -> str {
+    let cut = reply.finish_reason == "length" || reply.finish_reason == "context"
+    end_item(mut v, mut out, cut)
+    if cut { return "incomplete" }
+    if reply.text.is_empty() && reply.tool_calls.is_empty() {
+        begin_item(mut v, mut out, .Text)
+        end_item(mut v, mut out, false)
+    }
+    "completed"
+}
+
+priv fn item_id(v: ItemVoice, words: ItemWords) -> str { "${words.mark}_${v.id}_${v.items.len()}" }
+
+priv fn item_place(v: ItemVoice, words: ItemWords) -> str {
+    "\"item_id\":\"${item_id(v, words)}\",\"output_index\":${v.items.len()}${if words.index.is_empty() { "" } else { ",\"${words.index}\":0" }}"
+}
+
+priv fn item_json(v: ItemVoice, kind: ItemKind, status: str, part: str) -> str {
+    let words = item_words(kind)
+    let head = "\"id\":\"${item_id(v, words)}\",\"type\":\"${words.kind}\""
+    let sealed = "\"encrypted_content\":${if v.sealed { "\"\"" } else { "null" }}"
+    match kind {
+        .Thoughts => "{$head,\"summary\":[],\"content\":[$part],$sealed}"
+        .Summary => "{$head,\"summary\":[$part],$sealed}"
+        .Text => "{$head,\"status\":\"$status\",\"role\":\"assistant\",\"content\":[$part]}"
+        .Call | .Free => {
+            let space = if v.tool.space.is_empty() { "" } else { ",\"namespace\":${std.json.encode(v.tool.space)}" }
+            "{$head,\"status\":\"$status\",\"call_id\":\"${v.call}\"$space,\"name\":${std.json.encode(v.tool.name)},\"${words.field}\":${std.json.encode(v.text)}}"
+        }
+    }
+}
+
+priv fn whole_answer(v: ItemVoice, status: str, usage: str = "null", error: str = "null") -> str {
+    let reason = if status == "incomplete" { "{\"reason\":\"max_output_tokens\"}" } else { "null" }
+    "{${v.about},\"status\":\"$status\",\"error\":$error,\"incomplete_details\":$reason,\"output\":[${std.text.join(v.items, ",")}],\"usage\":$usage}"
+}
+
+priv fn items_usage(reply: Completion) -> str {
+    let input = reply.cached_tokens+reply.input_ids.len()
+    let output = sampled_count(reply)
+    "{\"input_tokens\":$input,\"input_tokens_details\":{\"cached_tokens\":${reply.cached_tokens}},\"output_tokens\":$output,\"output_tokens_details\":{\"reasoning_tokens\":${reply.thinking_tokens}},\"total_tokens\":${input+output}}"
+}

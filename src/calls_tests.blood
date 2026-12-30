@@ -159,7 +159,7 @@ priv fn tools_error(form: Form, tools: str, extra: str = "") -> str {
         ""
     } catch {
         Problem { message } => message
-        std.json.Bad { at, expected, .. } => "expected $expected near byte $at"
+        std.json.Bad { at, field, expected, .. } => wrong_json(field, expected, "near byte $at")
     }
 }
 
@@ -215,6 +215,8 @@ test "tools that no call could use are refused with a reason" {
         ("[${tool("a", "[]")}]", "the tool 'a': expected a schema at #")
         ("[${tool("ok", "{}")},${tool("a", r#"{"required":5}"#)}]", "the tool 'a': expected an array near byte 12 of its parameters")
         ("[${tool("a", r##"{"properties":{"x":{"$ref":"#/$defs/x"}}}"##)}]", "the tool 'a': the schema has nothing at '#/$$defs/x'")
+        ("[${tool("a", "{}")},5]", "expected an object in tools[1]")
+        ("[{\"type\":\"function\",\"name\":\"a\"}]", "the field 'function' is missing in tools[0]")
     ]
     for case in cases { for form in FORMS { std.test.assert_eq_str(case.0, tools_error(form, case.0), case.1) } }
     for name in ["", "a b", "a\\n", "a\\\"b", "a>", "<a", "a\\\\b", "a\\u007f"] {
@@ -227,7 +229,7 @@ test "tools that no call could use are refused with a reason" {
         assert tools_error(.Qwen4, tools).starts_with("the tool 'f': a parameter cannot have the name '")
         std.test.assert_eq_str(name, tools_error(.Qwen3, tools), "")
     }
-    assert !tools_error(.Qwen4, "5").is_empty() && !tools_error(.Qwen4, "[5]").is_empty() && !tools_error(.Qwen4, r#"[{"type":"function"}]"#).is_empty()
+    assert !tools_error(.Qwen4, "5").is_empty()
 }
 
 test "only a strict tool insists on rules that the guide cannot promise" {

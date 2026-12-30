@@ -11,7 +11,7 @@ priv fn request_error(extra: str, base: Options = Options {}) -> str needs { Tex
         ""
     } catch {
         Problem { message } => message
-        std.json.Bad { at, expected, .. } => "expected $expected near byte $at"
+        std.json.Bad { at, field, expected, .. } => wrong_json(field, expected, "near byte $at")
     }
 }
 
@@ -58,7 +58,7 @@ priv fn start_problem(start: str, schema: str, extra: str = "") -> str needs { T
         ""
     } catch {
         Problem { message } => message
-        std.json.Bad { at, expected, .. } => "expected $expected near byte $at"
+        std.json.Bad { at, field, expected, .. } => wrong_json(field, expected, "near byte $at")
     }
 }
 

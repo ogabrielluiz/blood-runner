@@ -1,7 +1,7 @@
 namespace brunner
 
-priv fn posted(body: str, lines: str = "") -> str {
-    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${lines}Content-Length: ${body.len()}\r\n\r\n$body"
+priv fn posted(body: str, lines: str = "", path: str = "/v1/chat/completions") -> str {
+    "POST $path HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${lines}Content-Length: ${body.len()}\r\n\r\n$body"
 }
 
 // Send a request over a real connection and return the whole answer. A client
@@ -19,7 +19,7 @@ priv fn served(engine: Engine, t: Tokenizer, opts: Options, mut s: Session, requ
         let fd = std.sys.Net.accept_nonblocking(listener)?
         defer std.sys.Net.close_quiet(move fd)
         let data = std.bytes.Bytes.new()
-        if hear(fd, listener, model_list(opts.names, opts.capacity), mut data)? is .Some(chat) { answer(Client { fd, page: chat.page }, data.view_span(chat.body), engine, t, opts, mut s)? }
+        if hear(fd, listener, model_list(opts.names, opts.capacity), mut data)? is .Some(chat) { answer(Client { fd, page: chat.page }, chat.address, data.view_span(chat.body), engine, t, opts, mut s)? }
     }
     let answer = std.bytes.Bytes.new()
     while std.sys.Net.recv(client, mut answer)? > 0 {}
@@ -152,7 +152,7 @@ test "a client that has gone before its turn costs no work" {
             let data = std.bytes.Bytes.new()
             let .Some(chat) = hear(fd, listener, "", mut data)? else { std.test.fail_msg("no request"); return }
             if leaves { std.sys.Net.shutdown_write(client)? }
-            let got: Option<()> = try answer(Client { fd }, data.view_span(chat.body), engine, byte_tokenizer()?, Options { capacity: 512 }, mut s)
+            let got: Option<()> = try answer(Client { fd }, chat.address, data.view_span(chat.body), engine, byte_tokenizer()?, Options { capacity: 512 }, mut s)
             assert got.is_none() == leaves && (s.pos == 0) == leaves
         }
     }
@@ -289,6 +289,70 @@ test "an error looks the same in every reply" {
         assert whole.starts_with("HTTP/1.1 500 ") && whole.ends_with("\r\n\r\n$object")
         let parts = served(engine, byte_tokenizer()?, Options { capacity: 512 }, mut s, posted(json_request([("user", "Hi")], stuck, ",\"stream\":true")))?
         assert parts.starts_with("HTTP/1.1 200 ") && parts.ends_with("\n\ndata: $object\n\ndata: [DONE]\n\n")
+    }
+}
+
+test "the newer address answers like the older one" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let c = talk_config(0)
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let t = byte_tokenizer()?
+        let s = session(c, 512)?
+        let opts = Options { capacity: 512 }
+        let to = "/v1/responses"
+        let chat = served(engine, t, opts, mut s, posted(talk([("user", "Hi")])))?.split("\r\n\r\n")[1].clone()
+        let choices = std.json.Cursor.new(chat).field("choices")?
+        let .Some(first) = choices.next_elem()? else { std.test.fail_msg(chat); return }
+        let said = first.field("message")?.field("content")?.as_str()?
+
+        let hi = r#"{"max_output_tokens":8,"input":"Hi"}"#
+        let whole = served(engine, t, opts, mut s, posted(hi, "Origin: app://obsidian.md\r\n", to))?
+        assert whole.starts_with("HTTP/1.1 200 ") && whole.contains("\r\nContent-Type: application/json; charset=utf-8\r\n") && whole.contains("\r\nAccess-Control-Allow-Origin: app://obsidian.md\r\n")
+        let answer = whole.split("\r\n\r\n")[1].clone()
+        assert raw_field(answer, "object")? == "\"response\"" && raw_field(answer, "status")? == "\"incomplete\""
+        std.test.assert_msg(raw_field(answer, "output")?.contains(",\"text\":${std.json.encode(said)},"), answer)
+        assert raw_field(raw_field(answer, "usage")?, "input_tokens")? == raw_field(raw_field(chat, "usage")?, "prompt_tokens")?
+
+        let stream = served(engine, t, opts, mut s, posted(hi.replace("{", "{\"stream\":true,"), "", to))?
+        let head = stream.split("\r\n\r\n")[0].clone()
+        assert head.starts_with("HTTP/1.1 200 ") && head.contains("\r\nContent-Type: text/event-stream\r\n")
+        let events = events_of(stream[head.len()+4..stream.len()])
+        let items = followed(events.slice(2, events.len()-1))?
+        // Every answer has a number and a time of its own.
+        let id = raw_field(items[0], "id")?
+        assert items.len() == 1 && events[events.len()-1].starts_with("incomplete ") && items[0].contains(",\"text\":${std.json.encode(said)},")
+        assert id.starts_with("\"msg_") && id != raw_field(answer, "output")?.split(",")[0].replace("[{\"id\":", "")
+        for event in events { assert !event.contains("\"response\":") || event.contains(id.replace("msg_", "resp_").replace("_0\"", "\"")) }
+
+        for case in [
+            (posted("{", "", to), "400", "expected"), (posted("{}", "", to), "400", "\"the field 'input' is missing near byte 1\""), (posted(r#"{"input":"Hi","n":2}"#, "", to), "400", "unsupported request field 'n'")
+            (posted(hi, "", to).replace("application/json", "text/plain"), "415", "application/json"), (posted(hi, "Origin: https://example.com\r\n", to), "403", "web pages")
+            (posted(talk([("user", FIRST.repeat(8))]).replace("max_tokens", "max_output_tokens").replace("messages", "input"), "", to), "400", "\"code\":\"context_length_exceeded\"")
+            // There is nothing here that could be fetched later.
+            ("GET /v1/responses/resp_1 HTTP/1.1\r\nHost: localhost\r\n\r\n", "404", "/v1/chat/completions, /v1/responses, /v1/models and /health"), (posted(hi, "", "/v1/responses/compact"), "404", "unknown route")
+            // Codex adds its version.
+            ("GET /v1/models?client_version=0.180.0 HTTP/1.1\r\nHost: localhost\r\n\r\n", "200", "\"data\":")
+        ] {
+            let got = served(engine, t, opts, mut s, case.0)?
+            std.test.assert_msg(got.starts_with("HTTP/1.1 ${case.1} ") && got.contains(case.2), got)
+        }
+
+        // No text of two characters matches this pattern.
+        let stuck = r#"{"max_output_tokens":800,"input":"Hi","text":{"format":{"type":"json_schema","schema":{"type":"string","pattern":"^abc$","maxLength":2}}}}"#
+        let reason = "the reply cannot go on, because no token fits the schema here"
+        let failed = served(engine, t, opts, mut s, posted(stuck, "", to))?
+        assert failed.starts_with("HTTP/1.1 500 ") && failed.contains(reason)
+        let broken = events_of(served(engine, t, opts, mut s, posted(stuck.replace("{\"max", "{\"stream\":true,\"max"), "", to))?.split("\r\n\r\n")[1])
+        let last = broken[broken.len()-1].clone()
+        assert last.starts_with("failed ") && raw_field(raw_field(event_json(last), "response")?, "error")? == "{\"code\":\"server_error\",\"message\":\"$reason\"}"
+
+        // Codex sends this before it starts. The model keeps what it has read.
+        let _ = served(engine, t, opts, mut s, posted(hi, "", to))?
+        let known = s.pos
+        let ready = served(engine, t, opts, mut s, posted(r#"{"model":"blood-runner","input":"","max_output_tokens":1}"#, "", to))?
+        assert ready.starts_with("HTTP/1.1 200 ") && ready.contains("\"status\":\"completed\"") && ready.contains("\"total_tokens\":0}") && known > 0 && s.pos == known
     }
 }
 

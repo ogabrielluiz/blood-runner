@@ -43,25 +43,36 @@ priv fn read_choice(request: std.json.Cursor) -> ToolChoice fails { Problem, std
         "none" => .Never
         "auto" => .Free
         "required" => .Some
-        "function" => .Named { name: given.field("function")?.field("name")?.as_str()? }
+        "function" | "custom" => .Named { name: full_name(given.opt_field(kind)? ?? given)? }
         _ => { fail Problem { message: "unknown tool_choice '$kind'" } }
     }
+}
+
+// The name of a tool as the model sees it, with that of its group, if it is in
+// one. Chat completions have no groups.
+priv fn full_name(tool: std.json.Cursor) -> str fails { std.json.Bad } {
+    let name = tool.field("name")?.as_str()?
+    if tool.opt_field("namespace")? is .Some(space) { "${space.as_str()?}.$name" } else { move name }
 }
 
 priv fn read_tools(request: std.json.Cursor) -> Vec<Offered> fails { Problem, std.json.Bad } {
     let tools: Vec<Offered> = []
     let .Some(left) = request.opt_field("tools")? else { return move tools }
     while left.next_elem()? is .Some(tool) {
-        let kind = tool.str_or("type", "function")?
-        if kind != "function" { fail Problem { message: "a tool has the type '$kind', and only 'function' is supported" } }
-        tools.push(offered(tool.field("function")?, spaced_json(tool.raw()?))?)
+        tools.push(read_tool(tool) catch {
+            std.json.Bad { field, expected, .. } => { fail wrong_entry("tools", tools.len(), field, expected) }
+            _ => ?
+        })
     }
     move tools
 }
 
-priv fn offered(function: std.json.Cursor, shown: str) -> Offered fails { std.json.Bad } {
+priv fn read_tool(tool: std.json.Cursor) -> Offered fails { Problem, std.json.Bad } {
+    let kind = tool.str_or("type", "function")?
+    if kind != "function" { fail Problem { message: "a tool has the type '$kind', and only 'function' is supported" } }
+    let function = tool.field("function")?
     let parameters: Option<str> = if function.opt_field("parameters")? is .Some(schema) { .Some(std.text.from_utf8_lossy(schema.raw()?)) } else { .None }
-    Offered { shown: shown.clone(), name: function.field("name")?.as_str()?, parameters: move parameters, strict: function.bool_or("strict", false)? }
+    Offered { shown: spaced_json(tool.raw()?), name: function.field("name")?.as_str()?, parameters: move parameters, strict: function.bool_or("strict", false)? }
 }
 
 /// Turn the tools of a request into rules for calls. It also says whether the

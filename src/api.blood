@@ -32,6 +32,17 @@ priv fn too_long(prompt: Prompt, capacity: u64) -> Option<str> {
     .Some("This model's maximum context length is $capacity tokens. However, your messages and tools resulted in $count, so the prompt is too long. Shorten them, or start the server with a larger --ctx")
 }
 
+/// What is wrong with a request that is valid JSON, and where.
+priv fn wrong_json(field: Option<str>, expected: str, place: str) -> str {
+    if field is .Some(name) { "the field '$name' is missing $place" } else { "expected $expected $place" }
+}
+
+// The same for an entry of a list. Its bytes are counted from its own start, so
+// its number says more.
+priv fn wrong_entry(list: str, i: u64, field: Option<str>, expected: str) -> Problem {
+    Problem { message: wrong_json(field, expected, "in ${list}[$i]") }
+}
+
 /// A request to chat completions. HTTP requests always bring all their history.
 /// The session finds out which part of it the model has already read.
 priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiPrompt needs { TextSystem } fails { Problem, std.json.Bad } {
@@ -165,7 +176,12 @@ priv fn is_off(value: std.json.Cursor) -> bool fails { std.json.Bad } {
 priv fn read_messages(list: std.json.Cursor, opts: Options, mut pictures: Vec<Picture>) -> Vec<Message> fails { Problem, std.json.Bad } {
     let messages: Vec<Message> = []
     let left = list
-    while left.next_elem()? is .Some(m) { messages.push(read_message(m, opts, mut pictures)?) }
+    while left.next_elem()? is .Some(m) {
+        messages.push(read_message(m, opts, mut pictures) catch {
+            std.json.Bad { field, expected, .. } => { fail wrong_entry("messages", messages.len(), field, expected) }
+            _ => ?
+        })
+    }
     move messages
 }
 
@@ -194,7 +210,8 @@ priv fn read_message(m: std.json.Cursor, opts: Options, mut pictures: Vec<Pictur
     move message
 }
 
-// A message is one text or a list of texts and pictures.
+// A message is one text or a list of texts and pictures. The two addresses have
+// different names for the same parts.
 priv fn message_parts(content: std.json.Cursor, role: Role, opts: Options, mut pictures: Vec<Picture>) -> Vec<Content> fails { Problem, std.json.Bad } {
     if !(content.kind()? is .Array) { return [.Text { text: content.as_str()? }] }
     let parts: Vec<Content> = []
@@ -202,10 +219,12 @@ priv fn message_parts(content: std.json.Cursor, role: Role, opts: Options, mut p
     while left.next_elem()? is .Some(part) {
         let kind = part.field("type")?.as_str()?
         match kind {
-            "text" => { parts.push(.Text { text: part.field("text")?.as_str()? }) }
-            "image_url" => {
+            "text" | "input_text" | "output_text" => { parts.push(.Text { text: part.field("text")?.as_str()? }) }
+            "refusal" => { parts.push(.Text { text: part.field("refusal")?.as_str()? }) }
+            "image_url" | "input_image" => {
                 if role is .System | .Assistant { fail Problem { message: "only messages of the user and of tools can have pictures" } }
-                parts.push(.Picture { shown: message_picture(part.field("image_url")?, opts, mut pictures)? })
+                let shown = if kind == "image_url" { message_picture(part.field("image_url")?, "url", opts, mut pictures)? } else { message_picture(part, "image_url", opts, mut pictures)? }
+                parts.push(.Picture { shown })
             }
             _ => { fail Problem { message: "a message has a part of the type '$kind', and only texts and pictures are supported" } }
         }
@@ -213,7 +232,7 @@ priv fn message_parts(content: std.json.Cursor, role: Role, opts: Options, mut p
     move parts
 }
 
-priv fn message_picture(source: std.json.Cursor, opts: Options, mut pictures: Vec<Picture>) -> Shown fails { Problem, std.json.Bad } {
+priv fn message_picture(source: std.json.Cursor, place: str, opts: Options, mut pictures: Vec<Picture>) -> Shown fails { Problem, std.json.Bad } {
     let detail = source.str_or("detail", "auto")?
     let most = match detail {
         "auto" | "high" | "original" => most_picture(opts)
@@ -222,37 +241,35 @@ priv fn message_picture(source: std.json.Cursor, opts: Options, mut pictures: Ve
         _ => { fail Problem { message: "unknown picture detail '$detail'" } }
     }
     if !opts.blind.is_empty() { fail Problem { message: opts.blind.clone() } }
-    add_picture(mut pictures, read_data_url(source.field("url")?.as_str()?)?, most)?
+    add_picture(mut pictures, read_data_url(source.str_or(place, "")?)?, most)?
 }
 
-// A call that the model made before. Its arguments are a JSON object, mostly as
-// a text that has one.
+// A call that the model made before.
 priv fn read_call(call: std.json.Cursor) -> ToolCall fails { Problem, std.json.Bad } {
     let kind = call.str_or("type", "function")?
     if kind != "function" { fail Problem { message: "a tool call has the type '$kind', and only 'function' is supported" } }
     let function = call.field("function")?
-    let arguments = ""
-    if function.opt_field("arguments")? is .Some(given) {
-        arguments = if given.kind()? is .Str { given.as_str()? } else { std.text.from_utf8_lossy(given.raw()?) }
-    }
-    ToolCall { id: call.str_or("id", "")?, name: function.field("name")?.as_str()?, arguments: move arguments }
+    ToolCall { id: call.str_or("id", "")?, name: function.field("name")?.as_str()?, arguments: said_arguments(function)? }
+}
+
+// The arguments of a call are a JSON object, mostly as a text that has one.
+priv fn said_arguments(call: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(given) = call.opt_field("arguments")? else { return "" }
+    if given.kind()? is .Str { given.as_str()? } else { std.text.from_utf8_lossy(given.raw()?) }
 }
 
 // The schema for a reply, which follows it whether the request calls it strict
-// or not. As with llama.cpp, "json_object" can bring a schema too, and any
-// object will do if there is none.
+// or not. It stands one level deeper in chat completions. As with llama.cpp,
+// "json_object" can bring a schema too, and any object will do if there is none.
 priv fn read_format(format: std.json.Cursor) -> Option<Schema> fails { Problem, std.json.Bad } {
     let kind = format.field("type")?.as_str()?
-    let holder: Option<std.json.Cursor> = match kind {
+    let holder = match kind {
         "text" => { return .None }
-        "json_object" => .Some(format)
-        "json_schema" => format.opt_field("json_schema")?
+        "json_object" => format
+        "json_schema" => format.opt_field("json_schema")? ?? format
         _ => { fail Problem { message: "unknown response format '$kind'" } }
     }
-    if holder is .Some(at) {
-        if at.opt_field("schema")? is .Some(schema) { return .Some(read_schema(schema)?) }
-    }
-    .Some(any_object()?)
+    .Some(if holder.opt_field("schema")? is .Some(schema) { read_schema(schema)? } else { any_object()? })
 }
 
 /// Start the reply to a request that came at this time: bring back what the

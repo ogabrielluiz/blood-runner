@@ -199,6 +199,11 @@ priv fn print_part(part: Output) needs { std.sys.Stdio } fails { std.sys.IoError
     }
 }
 
+/// The reply to a request without a prompt.
+priv fn no_reply() -> Completion {
+    Completion { text: "", input_ids: [], output_ids: [], stop_id: .None, finish_reason: "stop", cached_tokens: 0, load_ms: 0.0, ttft_ms: 0.0, decode_tps: 0.0 }
+}
+
 priv fn sampled_count(reply: Completion) -> u64 {
     reply.output_ids.len() + if reply.stop_id.is_some() { 1 } else { 0 }
 }

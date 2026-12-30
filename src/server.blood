@@ -65,19 +65,28 @@ priv fn break_off<V: Voice>(to: Client, opts: Options, stream: bool, mut voice: 
     if stream { send_bytes(to.fd, voice.broken(reason))? } else { send_json(to, "500 Internal Server Error", error_body("server_error", reason))? }
 }
 
-/// Answer a request.
-priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
+/// Answer a request to this address.
+priv fn answer(to: Client, address: Address, body: [u8], engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { std.sys.IoError } {
     let start = std.perf.now_ns()
     // Some leave before it is their turn.
     check_client(to.fd)?
     let created = std.sys.Clock.wall().ns/1000000000
+    let qwen3 = engine.model.config.qk_norm
     try {
-        let (request, voice) = chat_request(body, t, opts, engine.model.config.qk_norm, start, created)?
-        speak(to, engine, t, opts, mut s, move request, move voice, start)?
+        match address {
+            .Chat => {
+                let (request, voice) = chat_request(body, t, opts, qwen3, start, created)?
+                speak(to, engine, t, opts, mut s, move request, move voice, start)?
+            }
+            .Responses => {
+                let (request, voice) = items_request(body, t, opts, qwen3, start, created)?
+                speak(to, engine, t, opts, mut s, move request, move voice, start)?
+            }
+        }
     } catch {
         Problem { message } => { reject(to, "400 Bad Request", message)? }
-        std.json.Bad { at, expected, .. } => { reject(to, "400 Bad Request", "expected $expected near byte $at")? }
+        std.json.Bad { at, field, expected, .. } => { reject(to, "400 Bad Request", wrong_json(field, expected, "near byte $at"))? }
         _ => ?
     }
 }
@@ -91,6 +100,7 @@ priv fn speak<V: Voice>(to: Client, engine: Engine, t: Tokenizer, opts: Options,
         reject(to, "400 Bad Request", reason, "\"context_length_exceeded\"")?
         return
     }
+    if request.prompt.ids.is_empty() { send_json(to, "200 OK", voice.whole(no_reply()))?; return }
     let begun = start_reply(engine, t, mut request, mut s, start)?
     let stream = request.stream
     if stream { send_head(to, "200 OK", "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n", voice.opening())? }
@@ -158,10 +168,19 @@ priv fn cut_off(fd: std.os.Fd, data: [u8], status: u16) needs { std.sys.Net, std
     reject(to, "$status $words", reason)?
 }
 
+/// The places where a client can ask for a reply, and with that the forms of
+/// the request and the answer.
+@derive(Copy, Eq)
+priv enum Address {
+    Chat
+    Responses
+}
+
 /// A request for a reply: the page that asks, if one does, and where its body
 /// is in what the client sent.
 priv struct Chat {
     priv page: Option<str>
+    priv address: Address
     priv body: std.bytes.Span
 }
 
@@ -180,12 +199,12 @@ priv fn respond(fd: std.os.Fd, data: [u8], req: http.WireRequest, models: str) -
         }
         .Get if path == "/health" => { send_json(to, "200 OK", r#"{"status":"ok"}"#)? }
         .Get if path == "/v1/models" => { send_json(to, "200 OK", models)? }
-        .Post if path == "/v1/chat/completions" => {
+        .Post if path == "/v1/chat/completions" || path == "/v1/responses" => {
             let mime = std.text.ascii_lower_str(http.request_header(req, data, "content-type") ?? "")
-            if mime == "application/json" || mime.starts_with("application/json;") { return .Some(Chat { page: to.page, body: req.body }) }
+            if mime == "application/json" || mime.starts_with("application/json;") { return .Some(Chat { page: to.page, address: if path == "/v1/responses" { .Responses } else { .Chat }, body: req.body }) }
             reject(to, "415 Unsupported Media Type", "send an application/json request")?
         }
-        _ => { reject(to, "404 Not Found", "unknown route. This server has /v1/chat/completions, /v1/models and /health")? }
+        _ => { reject(to, "404 Not Found", "unknown route. This server has /v1/chat/completions, /v1/responses, /v1/models and /health")? }
     }
     .None
 }
@@ -325,7 +344,7 @@ priv fn serve_next(guests: std.sync.Channel<Guest>, engine: Engine, t: Tokenizer
     match guests.recv_timeout(ms*1000000) {
         .Ok(guest) => {
             let Guest { fd, data, chat } = move guest
-            answer(Client { fd, page: chat.page }, data.view_span(chat.body), engine, t, opts, mut s) catch {
+            answer(Client { fd, page: chat.page }, chat.address, data.view_span(chat.body), engine, t, opts, mut s) catch {
                 std.sys.IoError { .. } => { if opts.stats { std.sys.Stdio.eprintln("the client left") } }
             }
             std.sys.Net.close_quiet(move fd)

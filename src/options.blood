@@ -19,7 +19,8 @@ Blood Runner • Local Qwen inference
                      that has no reply gives an error, and the others go on
   --chat             Keep a conversation in memory. A line is a message, except for
                      /image FILE, /reset and /exit
-  --serve PORT       Serve /v1/chat/completions on 127.0.0.1 (0 picks a free port)
+  --serve PORT       Serve /v1/chat/completions and /v1/responses on 127.0.0.1
+                     (0 picks a free port)
   --alias NAMES      Model names for --serve to answer to, separated by commas
                      (default blood-runner)
   --remember N       Gigabytes of the disk for conversations that wait while --serve

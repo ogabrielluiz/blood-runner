@@ -1,0 +1,648 @@
+namespace brunner
+
+priv const ROOMY: Options = Options { capacity: 32768, limit: 32768 }
+
+priv fn items_text(form: Form, body: str, base: Options = ROOMY) -> str needs { TextSystem } fails { Problem, std.json.Bad } {
+    let t = form_tokenizer(form)?
+    let (request, _) = items_request(body, t, base, form != .Qwen2, 7, 5)?
+    shown(t, request.prompt.ids)
+}
+
+// What Qwen4 gets if a request also has this.
+priv fn items_read(extra: str) -> ApiPrompt needs { TextSystem } fails { Problem, std.json.Bad } {
+    let (request, _) = items_request("{\"input\":\"Hi\"$extra}", form_tokenizer(.Qwen4)?, ROOMY, true, 7, 5)?
+    move request
+}
+
+// Why a request is refused, or nothing.
+priv fn items_error(body: str, base: Options = ROOMY) -> str needs { TextSystem } {
+    try {
+        let _ = items_text(.Qwen4, body, base)?
+        ""
+    } catch {
+        Problem { message } => message
+        std.json.Bad { at, field, expected, .. } => wrong_json(field, expected, "near byte $at")
+    }
+}
+
+// The same request to both addresses gives the same prompt.
+priv fn check_same(items: str, chat: str, base: Options = ROOMY) needs { std.test.Asserts, TextSystem } fails { Problem, std.json.Bad } {
+    for form in FORMS { std.test.assert_eq_str(items, items_text(form, "{$items}", base)?, prompt_text(form, "{$chat}", base)?) }
+}
+
+test "a conversation gives the same prompt at both addresses" {
+    let cases: Vec<(str, str)> = [
+        ("\"Hi\"", r#"{"role":"user","content":"Hi"}"#)
+        (r#"[{"role":"user","content":"Hi"}]"#, r#"{"role":"user","content":"Hi"}"#)
+        // Clients send all that they got with a message.
+        (r#"[{"type":"message","id":"msg_1","status":"completed","role":"user","content":[{"type":"input_text","text":"Hi "},{"type":"text","text":"you"}],"phase":null}]"#, r#"{"role":"user","content":"Hi you"}"#)
+        (r#"[{"role":"developer","content":[{"type":"input_text","text":"Be brief."}]},{"role":"system","content":"Be kind."},{"role":"user","content":"Hi"}]"#,
+         r#"{"role":"system","content":"Be brief."},{"role":"system","content":"Be kind."},{"role":"user","content":"Hi"}"#)
+        (r#"[{"role":"user","content":"A"},{"type":"message","id":"msg_7_0","status":"completed","role":"assistant","content":[{"type":"output_text","text":"B","annotations":[],"logprobs":[]}]},{"role":"user","content":"C"},{"role":"assistant","content":[{"type":"refusal","refusal":"No."}]},{"role":"user","content":"D"}]"#,
+         r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"user","content":"C"},{"role":"assistant","content":"No."},{"role":"user","content":"D"}"#)
+        // A message of the assistant at the end is the start of the reply.
+        (r#"[{"role":"user","content":"A"},{"role":"assistant","content":"B"}]"#, r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"}"#)
+    ]
+    provide { TextSystem } { for case in cases { check_same("\"input\":${case.0}", "\"messages\":[${case.1}]")? } }
+}
+
+test "a text and the calls after it are one message" {
+    let ask = r#"{"role":"user","content":"A"}"#
+    let first = r#"{"type":"function_call","id":"fc_1","status":"completed","call_id":"x","name":"f","arguments":"{\"a\": 1}"}"#
+    let second = r#"{"type":"function_call","call_id":"y","name":"g","arguments":"{}"}"#
+    let results = r#"{"type":"function_call_output","id":"fco_1","call_id":"y","output":"two"},{"type":"function_call_output","call_id":"x","output":[{"type":"input_text","text":"one"}]}"#
+    let calls = r#"{"id":"x","type":"function","function":{"name":"f","arguments":"{\"a\": 1}"}},{"id":"y","type":"function","function":{"name":"g","arguments":"{}"}}"#
+    let answers = r#"{"role":"tool","tool_call_id":"y","content":"two"},{"role":"tool","tool_call_id":"x","content":"one"}"#
+    let cases: Vec<(str, str)> = [
+        ("$ask,{\"role\":\"assistant\",\"content\":\"I look.\"},$first,$second,$results", "$ask,{\"role\":\"assistant\",\"content\":\"I look.\",\"tool_calls\":[$calls]},$answers")
+        ("$ask,$first,$second,$results", "$ask,{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[$calls]},$answers")
+        // The next call is a new message, and so is a text after a call.
+        (r#"{"role":"user","content":"A"},{"type":"function_call","call_id":"x","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"x","output":"one"},{"type":"function_call","call_id":"y","name":"g","arguments":"{}"},{"type":"function_call_output","call_id":"y","output":"two"}"#,
+         r#"{"role":"user","content":"A"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"one"},{"role":"assistant","tool_calls":[{"id":"y","function":{"name":"g","arguments":"{}"}}]},{"role":"tool","tool_call_id":"y","content":"two"}"#)
+        (r#"{"role":"user","content":"A"},{"type":"function_call","call_id":"x","name":"f","arguments":"{}"},{"role":"assistant","content":"B"},{"type":"function_call_output","call_id":"x","output":"one"}"#,
+         r#"{"role":"user","content":"A"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"f","arguments":"{}"}}]},{"role":"assistant","content":"B"},{"role":"tool","tool_call_id":"x","content":"one"}"#)
+        // Two texts are two messages.
+        (r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"assistant","content":"C"},{"role":"user","content":"D"}"#,
+         r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"assistant","content":"C"},{"role":"user","content":"D"}"#)
+        // The model sees the group of a tool in its name, and a free text as an argument.
+        (r#"{"role":"user","content":"A"},{"type":"function_call","call_id":"x","namespace":"goals","name":"get","arguments":"{}"},{"type":"custom_tool_call","id":"ctc_1","status":"completed","call_id":"y","name":"patch","input":"*** \"a\"\n+é"},{"type":"function_call_output","call_id":"x","output":"one"},{"type":"custom_tool_call_output","call_id":"y","output":"two"}"#,
+         r#"{"role":"user","content":"A"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"goals.get","arguments":"{}"}},{"id":"y","function":{"name":"patch","arguments":"{\"input\":\"*** \\\"a\\\"\\n+é\"}"}}]},{"role":"tool","tool_call_id":"x","content":"one"},{"role":"tool","tool_call_id":"y","content":"two"}"#)
+    ]
+    provide { TextSystem } { for case in cases { check_same("\"input\":[${case.0}]", "\"messages\":[${case.1}]")? } }
+}
+
+test "thoughts belong to the message that follows them" {
+    let ask = r#"{"role":"user","content":"A"}"#
+    let said = r#"{"role":"assistant","content":"B"}"#
+    let call = r#"{"type":"function_call","call_id":"x","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"x","output":"one"}"#
+    let cases: Vec<(str, str)> = [
+        // As this server sends them, with and without a summary, and as others do.
+        (r#"{"type":"reasoning","id":"rs_7_0","summary":[],"content":[{"type":"reasoning_text","text":"Hm.\n"}],"encrypted_content":null}"#, "Hm.")
+        (r#"{"type":"reasoning","id":"rs_7_0","summary":[{"type":"summary_text","text":"Hm."}],"encrypted_content":""}"#, "Hm.")
+        (r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"Short."}],"content":[{"type":"text","text":"Long."}]}"#, "Long.")
+        (r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"One."},{"type":"summary_text","text":"Two."}],"content":[]}"#, "One.\\n\\nTwo.")
+        (r#"{"type":"reasoning","summary":[{"type":"summary_text","text":"One."}]},{"type":"reasoning","summary":[]},{"type":"reasoning","summary":[{"type":"summary_text","text":"Two."}]}"#, "One.\\n\\nTwo.")
+        // Nobody else can read these.
+        (r#"{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAAAABm"}"#, "")
+        (r#"{"type":"reasoning","id":"rs_1","summary":[]}"#, "")
+    ]
+    provide { TextSystem } {
+        for case in cases {
+            let kept = if case.1.is_empty() { "" } else { "\"reasoning_content\":\"${case.1}\"," }
+            check_same("\"input\":[$ask,${case.0},$said,$ask]", "\"messages\":[$ask,{\"role\":\"assistant\",$kept\"content\":\"B\"},$ask]")?
+            let done = "\"tool_calls\":[{\"id\":\"x\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":\"one\"}"
+            check_same("\"input\":[$ask,${case.0},$call]", "\"messages\":[$ask,{\"role\":\"assistant\",$kept$done]")?
+            // They never belong to what came before them.
+            check_same("\"input\":[$ask,$said,${case.0},$said,$call]", "\"messages\":[$ask,$said,{\"role\":\"assistant\",$kept\"content\":\"B\",$done]")?
+            check_same("\"input\":[$ask,${case.0},$call,${case.0},$said,$ask]", "\"messages\":[$ask,{\"role\":\"assistant\",$kept$done,{\"role\":\"assistant\",$kept\"content\":\"B\"},$ask]")?
+            // Only to one of them, and to none of the user's.
+            check_same("\"input\":[$ask,${case.0},$said,$said,$ask]", "\"messages\":[$ask,{\"role\":\"assistant\",$kept\"content\":\"B\"},$said,$ask]")?
+            let begun = call.replace("},{", "},$said,{")
+            check_same("\"input\":[$ask,${case.0},$begun]", "\"messages\":[$ask,{\"role\":\"assistant\",$kept${done.replace("},{\"role\"", "},$said,{\"role\"")}]")?
+            if !case.1.is_empty() { check_same("\"input\":[$ask,${case.0},$ask]", "\"messages\":[$ask,{\"role\":\"assistant\",${kept[0..kept.len()-1]}},$ask]")? }
+        }
+        // Alone at the end, they are the start of the reply.
+        check_same("\"input\":[$ask,${cases[0].0}]", "\"messages\":[$ask,{\"role\":\"assistant\",\"reasoning_content\":\"Hm.\"}]")?
+    }
+}
+
+test "instructions come before the conversation" {
+    provide { TextSystem } {
+        let hi = r#"{"role":"user","content":"Hi"}"#
+        check_same(r#""instructions":"Be brief.","input":"Hi""#, "\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},$hi]")?
+        check_same(r#""instructions":"Be brief.","input":[{"role":"developer","content":"Be kind."},{"role":"user","content":"Hi"}]"#, "\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"system\",\"content\":\"Be kind.\"},$hi]")?
+        // Without them, those of the command line count.
+        let base = Options { capacity: 32768, limit: 32768, system: .Some("Be nice.") }
+        for none in ["null", "\"\""] { check_same("\"instructions\":$none,\"input\":\"Hi\"", "\"messages\":[$hi]", base)? }
+    }
+}
+
+test "both addresses take the same settings" {
+    provide { TextSystem } {
+        let request = items_read(r#","max_output_tokens":700,"temperature":0.5,"top_p":0.25,"top_k":3,"seed":9,"stop":["x"],"cache_prompt":false,"stream":true"#)?
+        let opts = request.options
+        assert opts.limit == 700 && opts.temperature == 0.5 && opts.top_p == 0.25 && opts.top_k == 3 && opts.seed == .Some(9) && opts.stop == ["x"]
+        assert request.fresh && request.stream && request.model == "blood-runner"
+        let bare = items_read("")?
+        assert !bare.stream && !bare.fresh && bare.options.limit == 32768
+        // Codex always wants a summary, but that alone is no wish to think.
+        let efforts: Vec<(str, Effort)> = [
+            ("", .Off), (r#","reasoning":null"#, .Off), (r#","reasoning":{}"#, .Off), (r#","reasoning":{"summary":"auto"}"#, .Off), (r#","reasoning":{"effort":null,"summary":null}"#, .Off)
+            (r#","reasoning":{"effort":"none"}"#, .Off), (r#","reasoning":{"effort":"minimal"}"#, .Low), (r#","reasoning":{"effort":"medium","summary":"detailed"}"#, .High)
+            (r#","reasoning":{"effort":"xhigh"}"#, .XHigh), (r#","reasoning_effort":"low""#, .Low), (r#","chat_template_kwargs":{"enable_thinking":true}"#, .High)
+            (r#","reasoning":{"effort":"high"},"chat_template_kwargs":{"enable_thinking":false}"#, .Off)
+        ]
+        for case in efforts { std.test.assert_eq_str(case.0, effort_name(items_read(case.0)?.options.effort), effort_name(case.1)) }
+        assert items_read(r#","reasoning":{"effort":"high"},"thinking_budget":300"#)?.prompt.thinking.most == 300
+        // These are notes for OpenAI's own service, or change nothing here.
+        for note in [
+            "\"store\":true", "\"metadata\":{\"a\":\"b\"}", "\"client_metadata\":{\"a\":\"b\"}", "\"prompt_cache_key\":\"a\"", "\"prompt_cache_options\":{\"a\":1}", "\"prompt_cache_retention\":\"24h\""
+            "\"safety_identifier\":\"a\"", "\"service_tier\":\"auto\"", "\"user\":\"a\"", "\"stream_options\":{\"include_obfuscation\":false}", "\"include\":[\"reasoning.encrypted_content\"]"
+            "\"include\":[]", "\"truncation\":\"auto\"", "\"text\":{\"verbosity\":\"low\"}", "\"reasoning\":{\"context\":\"all\",\"generate_summary\":\"auto\"}", "\"background\":false", "\"top_logprobs\":0", "\"previous_response_id\":null", "\"previous_response_id\":\"\"", "\"conversation\":null"
+        ] { std.test.assert_eq_str(note, items_error("{\"input\":\"Hi\",$note}"), "") }
+    }
+}
+
+test "the schema of a reply stands one level higher" {
+    provide { TextSystem } {
+        for free in ["null", "{}", r#"{"format":null}"#, r#"{"format":{"type":"text"}}"#] { std.test.assert_msg(items_read(",\"text\":$free")?.options.schema.is_none(), free) }
+        for strict in ["", ",\"strict\":true", ",\"strict\":false"] {
+            let .Some(s) = items_read(",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"n\"$strict,\"schema\":{\"type\":\"integer\"}}}")?.options.schema else { std.test.fail_msg("no schema"); return }
+            assert judged(s, "1")? == "1" && judged(s, "{}")? == "¦{}"
+        }
+        let .Some(s) = items_read(r#","text":{"format":{"type":"json_object"}}"#)?.options.schema else { std.test.fail_msg("no schema"); return }
+        assert judged(s, "{}")? == "{}" && judged(s, "1")? == "¦1"
+    }
+}
+
+// Tools as Codex offers them: one alone, two in a group, and one that takes a
+// free text.
+priv const OFFERS: str = r#"[{"type":"function","name":"f","description":"Do é.","strict":false,"parameters":{"type":"object","properties":{"a":{"type":"integer"}}}},{"type":"namespace","name":"goals","description":"What to reach.","tools":[{"type":"function","name":"get","description":"Get it.","strict":false,"parameters":{"type":"object","properties":{}}},{"type":"function","name":"set","parameters":{"type":"object","properties":{"to":{"type":"string"}},"required":["to"]}}]},{"type":"web_search","external_web_access":true},{"type":"custom","name":"patch","description":"Edit files.","format":{"type":"grammar","syntax":"lark","definition":"start: \"a\"\n"}}]"#
+
+test "the model sees every tool as a function" {
+    let free = r#""parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}"#
+    let cases: Vec<(str, str)> = [
+        (r#"[{"type":"function","name":"f","description":"Do é.","strict":false,"parameters":{"type":"object","properties":{"a":{"type":"integer"}}}}]"#,
+         r#"{"name":"f","description":"Do é.","parameters":{"type":"object","properties":{"a":{"type":"integer"}}}}"#)
+        // Clients have an order of their own, and fields that no model needs.
+        (r#"[{"parameters":{},"strict":true,"description":"D","name":"f","defer_loading":false,"type":"function"}]"#, r#"{"name":"f","description":"D","parameters":{}}"#)
+        (r#"[{"type":"function","name":"f","description":null,"parameters":null,"strict":null}]"#, r#"{"name":"f"}"#)
+        (r#"[{"type":"namespace","name":"goals","description":"What to reach.","tools":[{"type":"function","name":"get","description":"Get it.","parameters":{}},{"type":"function","name":"set","description":"Set it.","parameters":{}}]},{"type":"namespace","name":"b","tools":[{"type":"function","name":"get"}]}]"#,
+         r#"{"name":"goals.get","description":"What to reach.\n\nGet it.","parameters":{}}|{"name":"goals.set","description":"Set it.","parameters":{}}|{"name":"b.get"}"#)
+        (r#"[{"type":"custom","name":"patch","description":"Edit files.","format":{"type":"grammar","syntax":"lark","definition":"start: \"a\"\n"}},{"type":"custom","name":"say"},{"type":"custom","name":"sing","description":"Sing.","format":{"type":"text"}}]"#,
+         "{\"name\":\"patch\",\"description\":\"Edit files.\\n\\nThe input has to follow this lark grammar:\\nstart: \\\"a\\\"\\n\",$free}|{\"name\":\"say\",$free}|{\"name\":\"sing\",\"description\":\"Sing.\",$free}")
+        // Nothing here can search the web.
+        (r#"[{"type":"web_search","external_web_access":true}]"#, "")
+        (r#"[{"type":"function","name":"f"},{"type":"web_search"},{"type":"function","name":"g"}]"#, r#"{"name":"f"}|{"name":"g"}"#)
+        ("[]", ""), ("null", "")
+    ]
+    provide { TextSystem } {
+        for case in cases {
+            let list: Vec<str> = if case.1.is_empty() { [] } else { std.text.split(case.1, "|").map({ f => "{\"type\":\"function\",\"function\":$f}" }) }
+            check_same("\"input\":\"Hi\",\"tools\":${case.0}", "\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"tools\":[${std.text.join(list, ",")}]")?
+        }
+    }
+}
+
+test "the rules for calls know every tool by the name that the model sees" {
+    provide { TextSystem } {
+        let .Some(rules) = items_read(",\"tools\":$OFFERS")?.options.calls else { std.test.fail_msg("no calls"); return }
+        assert !rules.must && rules.many
+        let .Some(s) = rules.schema else { std.test.fail_msg("no schema"); return }
+        for call in [
+            "\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n", "\n<function=f>\n<parameter=a>\n¦x"
+            "\n<function=goals.get>\n</function>\n", "\n<function=g¦et>\n", "\n<function=goals.set>\n<parameter=to>\nx\n</parameter>\n</function>\n"
+            "\n<function=patch>\n<parameter=input>\n*** \"a\"\n+é\n</parameter>\n</function>\n", "\n<function=patch>\n<¦/function>", "\n<function=¦web_search>"
+        ] { std.test.assert_eq_str("call", judged(s, call.replace("¦", ""))?, call) }
+        for (choice, name) in [
+            (r#"{"type":"function","name":"f"}"#, "f"), (r#"{"type":"function","namespace":"goals","name":"get"}"#, "goals.get")
+            (r#"{"type":"custom","name":"patch"}"#, "patch"), (r#"{"type":"function","name":"f","namespace":null}"#, "f")
+        ] {
+            let .Some(named) = items_read(",\"tools\":$OFFERS,\"tool_choice\":$choice")?.options.calls else { std.test.fail_msg("no calls"); return }
+            let .Some(one) = named.schema else { std.test.fail_msg("no schema"); return }
+            std.test.assert_msg(named.must && !named.many && judged(one, "\n<function=$name>\n")? == "\n<function=$name>\n…", choice)
+            std.test.assert_msg(judged(one, "\n<function=${if name == "f" { "p" } else { "f" }}")?.contains("¦"), choice)
+        }
+        let .Some(all) = items_read(",\"tools\":$OFFERS,\"tool_choice\":\"required\",\"parallel_tool_calls\":false")?.options.calls else { std.test.fail_msg("no calls"); return }
+        assert all.must && !all.many
+        let .Some(none) = items_read(",\"tools\":$OFFERS,\"tool_choice\":\"none\"")?.options.calls else { std.test.fail_msg("no calls"); return }
+        assert none.schema.is_none()
+    }
+}
+
+// The same picture as items have it.
+priv fn flat(part: str) -> str { part.replace("{\"type\":\"image_url\",\"image_url\":{\"url\":", "{\"type\":\"input_image\",\"image_url\":").replace("}}", "}") }
+
+test "pictures come as a text, also from tools" {
+    let (first, second) = (picture_part(256, 256)?, picture_part(1024, 1024, ",\"detail\":\"low\"")?)
+    provide { TextSystem } {
+        for form in [Form.Qwen35, .Qwen4] {
+            let items = "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Look.\"},${flat(first)}]},{\"type\":\"function_call\",\"call_id\":\"x\",\"name\":\"view\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"x\",\"output\":[${flat(second)}]}]}"
+            let chat = "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Look.\"},$first]},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"x\",\"function\":{\"name\":\"view\",\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":[$second]}]}"
+            let got = items_text(form, items, SEEING)?
+            assert got.contains("«image_pad 64»") && got.contains("«image_pad 256»")
+            std.test.assert_eq_str("pictures", got, prompt_text(form, chat, SEEING)?)
+        }
+        std.test.assert_eq_str("file", items_error(r#"{"input":[{"role":"user","content":[{"type":"input_image","file_id":"file_1"}]}]}"#, SEEING), "a picture has to come in the request, as a data: URL with base64. Other addresses are not loaded")
+        std.test.assert_eq_str("blind", items_error("{\"input\":[{\"role\":\"user\",\"content\":[${flat(first)}]}]}", Options { capacity: 4096, blind: "this model reads only texts" }), "this model reads only texts")
+    }
+}
+
+test "what a server without memory cannot do is refused with a way out" {
+    let hi = r#"{"role":"user","content":"Hi"}"#
+    let cases: Vec<(str, str)> = [
+        (r#"{"input":"Hi","previous_response_id":"resp_1"}"#, "this server keeps no answers, so it cannot go on from 'previous_response_id'. Send the whole conversation in 'input'")
+        (r#"{"input":"Hi","conversation":{"id":"conv_1"}}"#, "this server keeps no answers, so it cannot go on from 'conversation'. Send the whole conversation in 'input'")
+        ("{\"input\":[$hi,{\"type\":\"item_reference\",\"id\":\"msg_1\"},$hi]}", "this server keeps no answers, so it does not know the item 'msg_1'. Send the item itself. Vercel's AI SDK does that with the setting store: false")
+        ("{\"input\":[{\"type\":\"web_search_call\",\"id\":\"ws_1\"}]}", "the input has an item of the type 'web_search_call', which is not supported")
+        (r#"{"input":[{"role":"user","content":[{"type":"input_file","file_id":"f"}]}]}"#, "a message has a part of the type 'input_file', and only texts and pictures are supported")
+        (r#"{"input":[{"role":"critic","content":"Hi"}]}"#, "unknown role 'critic'")
+        (r#"{"input":"Hi","background":true}"#, "unsupported request field 'background'")
+        (r#"{"input":"Hi","messages":[{"role":"user"}]}"#, "unsupported request field 'messages'")
+        (r#"{"input":"Hi","max_tokens":5}"#, "unsupported request field 'max_tokens'")
+        (r#"{"input":"Hi","text":{"tone":"warm"}}"#, "unsupported request field 'text.tone'")
+        (r#"{"input":"Hi","reasoning":{"max_tokens":5}}"#, "unsupported request field 'reasoning.max_tokens'")
+        (r#"{"input":"Hi","reasoning":{"effort":"huge"}}"#, "unknown effort 'huge'. It can be none, low, high or xhigh")
+        (r#"{"input":"Hi","include":["message.output_text.logprobs"]}"#, "unsupported request field 'include: message.output_text.logprobs'")
+        (r#"{"input":"Hi","max_output_tokens":0}"#, "a reply needs a limit of at least 1 token")
+        (r#"{"input":"Hi","model":"gpt"}"#, "use model 'blood-runner'")
+        (r#"{"input":""}"#, "a conversation needs a message"), (r#"{"input":[]}"#, "a conversation needs a message")
+        (r#"{"input":[{"type":"reasoning","summary":[]}]}"#, "a conversation needs a message")
+        ("{\"input\":[$hi,{\"type\":\"function_call\",\"call_id\":\"x\",\"name\":\"f\",\"arguments\":\"{}\"}]}", "the last message calls tools, and their results are missing")
+        (r#"{"input":"Hi","tools":[{"type":"file_search"}]}"#, "a tool has the type 'file_search', and only 'function', 'custom' and 'namespace' are supported")
+        (r#"{"input":"Hi","tools":[{"type":"namespace","name":"a","tools":[{"type":"namespace","name":"b","tools":[]}]}]}"#, "a tool has the type 'namespace', and only 'function' and 'custom' are supported in a namespace")
+        (r#"{"input":"Hi","tools":[{"type":"namespace","name":"a","tools":[{"type":"function","name":"b"}]},{"type":"function","name":"a.b"}]}"#, "two tools have the name 'a.b'")
+        (r#"{"input":"Hi","tools":[{"type":"function","name":"a b"}]}"#, "a tool cannot have the name 'a b'")
+        // This is the form of chat completions.
+        (r#"{"input":"Hi","tools":[{"type":"function","function":{"name":"a"}}]}"#, "the field 'name' is missing in tools[0]")
+        (r#"{"input":"Hi","tools":[{"type":"web_search"},{"type":"namespace","name":"a","tools":[{"type":"function"}]}]}"#, "the field 'name' is missing in tools[1]")
+        (r#"{"input":[{"role":"user","content":"Hi"},{"type":"reasoning","content":[]},{"type":"function_call_output","call_id":"x"}]}"#, "the field 'output' is missing in input[2]")
+        (r#"{"input":[5]}"#, "expected an object in input[0]")
+        ("{}", "the field 'input' is missing near byte 1")
+        (r#"{"input":"Hi","text":{"format":{}}}"#, "the field 'type' is missing near byte 32")
+        (r#"{"input":"Hi","instructions":5}"#, "expected str near byte 29")
+        (r#"{"input":"Hi","tools":[{"type":"web_search"}],"tool_choice":"required"}"#, "there is no tool to call")
+        // Only a function that asks for it gets every rule or none.
+        (r#"{"input":"Hi","tools":[{"type":"function","name":"a","strict":true,"parameters":{"type":"object","properties":{"b":{"not":{"type":"null"}}}}}]}"#, "the tool 'a': the schema uses 'not' at #/properties/b, which is not supported")
+        (r#"{"input":"Hi","tools":[{"type":"function","name":"a","parameters":{"type":"object","properties":{"b":{"not":{"type":"null"}}}}}]}"#, "")
+        (r#"{"input":"Hi","tools":[{"type":"function","name":"a"}],"tool_choice":{"type":"allowed_tools","tools":[]}}"#, "unknown tool_choice 'allowed_tools'")
+    ]
+    provide { TextSystem } {
+        for case in cases { std.test.assert_eq_str(case.0, items_error(case.0), case.1) }
+        for body in ["", "[]", "{}", "{\"input\":5}", "{\"input\":[5]}", "{\"input\":[{\"content\":\"Hi\"}]}", "{\"input\":[{\"role\":\"user\"}]}", "{\"input\":[$hi,{\"type\":\"function_call_output\",\"call_id\":\"x\"}]}"] {
+            std.test.assert_msg(!items_error(body).is_empty(), body)
+        }
+    }
+}
+
+test "a request that only loads the model has nothing to read" {
+    provide { TextSystem } {
+        let t = form_tokenizer(.Qwen4)?
+        let (request, _) = items_request(r#"{"model":"blood-runner","input":"","max_output_tokens":1}"#, t, ROOMY, true, 7, 5)?
+        assert request.prompt.ids.is_empty() && !request.stream
+        // With a message, it is like any other.
+        assert !items_read(r#","max_output_tokens":1"#)?.prompt.ids.is_empty()
+        // Anything else without a message is a mistake.
+        for body in [r#"{"input":"","max_output_tokens":2}"#, r#"{"input":"","max_output_tokens":1,"stream":true}"#] {
+            std.test.assert_eq_str(body, items_error(body), "a conversation needs a message")
+        }
+    }
+}
+
+priv fn items_voice(extra: str) -> ItemVoice needs { TextSystem } fails { Problem, std.json.Bad } {
+    let (_, voice) = items_request("{\"input\":\"Hi\"$extra}", form_tokenizer(.Qwen4)?, ROOMY, true, 7, 5)?
+    move voice
+}
+
+// The finished reply that came in these parts.
+priv fn reply_of(parts: Vec<Output>, finish: str) -> Completion {
+    let reply = Completion {
+        text: "", input_ids: [1, 2, 3], output_ids: [1, 2, 3, 4], stop_id: .Some(5), finish_reason: finish.clone()
+        thinking_tokens: 2, cached_tokens: 40, load_ms: 0.0, ttft_ms: 0.0, decode_tps: 0.0
+    }
+    for part in parts {
+        match part {
+            .Thought { text } => { reply.thinking.push(text) }
+            .Text { text } => { reply.text.push(text) }
+            .Call { id, name, .. } => { reply.tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), arguments: "" }) }
+            .Arguments { index, text } => { reply.tool_calls[index].arguments.push(text) }
+        }
+    }
+    move reply
+}
+
+// The events of a stream, without what all of them have: their name twice, and
+// a number that counts up.
+priv fn events_of(stream: str) -> Vec<str> needs { std.test.Asserts } {
+    let blocks = stream.split("\n\n")
+    assert blocks[blocks.len()-1].is_empty()
+    let events: Vec<str> = []
+    for i in 0..blocks.len()-1 {
+        let lines = blocks[i].split("\n")
+        std.test.assert_msg(lines.len() == 2 && lines[0].starts_with("event: response."), blocks[i])
+        let name = lines[0][16..lines[0].len()].clone()
+        let start = "data: {\"type\":\"response.$name\",\"sequence_number\":$i,"
+        std.test.assert_msg(lines[1].starts_with(start), blocks[i])
+        events.push("$name {${lines[1][start.len()..lines[1].len()]}")
+    }
+    move events
+}
+
+// What a client hears of a reply in these parts, event by event. Clients that
+// do not read along get what stands at the end.
+priv fn spoken(extra: str, parts: Vec<Output>, finish: str = "stop") -> Vec<str> needs { std.test.Asserts, TextSystem } fails { Problem, std.json.Bad } {
+    let v = items_voice(extra)?
+    let stream = v.opening()
+    for part in parts { stream.push(v.news(part)) }
+    stream.push(v.ending(reply_of(parts, finish)))
+    let events = events_of(stream)
+    let other = items_voice(extra)?
+    let status = if finish == "length" || finish == "context" { "incomplete" } else { "completed" }
+    std.test.assert_eq_str("whole", events[events.len()-1], "$status {\"response\":${other.whole(reply_of(parts, finish))}}")
+    move events
+}
+
+// What an event has in it.
+priv fn event_json(event: str) -> str {
+    let at = std.text.find(event, " ") catch { std.NotFound {} => event.len() }
+    event[at..event.len()].clone()
+}
+
+priv fn raw_field(json: str, name: str) -> str fails { std.json.Bad } { std.text.from_utf8_lossy(std.json.Cursor.new(json).field(name)?.raw()?) }
+
+// Compare the events about the items, and then the items of the whole answer.
+priv fn check_items(extra: str, parts: Vec<Output>, finish: str, events: Vec<str>, items: Vec<str>) needs { std.test.Asserts, TextSystem } fails { Problem, std.json.Bad } {
+    let got = spoken(extra, parts, finish)?
+    std.test.assert_eq_str("events", std.text.join(got.slice(2, got.len()-1), "\n"), std.text.join(events, "\n"))
+    std.test.assert_eq_str("items", raw_field(raw_field(event_json(got[got.len()-1]), "response")?, "output")?, "[${std.text.join(items, ",")}]")
+}
+
+test "a client hears how an answer begins, grows and ends" {
+    provide { TextSystem } {
+        let about = r#""id":"resp_7","object":"response","created_at":5,"model":"blood-runner","instructions":null,"max_output_tokens":null,"metadata":{},"parallel_tool_calls":true,"reasoning":{"effort":null,"summary":null},"text":{"format":{"type":"text"}},"tool_choice":"auto","truncation":"disabled","temperature":0.0,"top_p":1.0,"tools":[],"store":false,"previous_response_id":null"#
+        let place = r#""item_id":"msg_7_0","output_index":0,"content_index":0"#
+        let item = r#"{"id":"msg_7_0","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Hé\n","annotations":[],"logprobs":[]}]}"#
+        let expected: Vec<str> = [
+            "created {\"response\":{$about,\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"output\":[],\"usage\":null}}"
+            "in_progress {\"response\":{$about,\"status\":\"in_progress\",\"error\":null,\"incomplete_details\":null,\"output\":[],\"usage\":null}}"
+            r#"output_item.added {"output_index":0,"item":{"id":"msg_7_0","type":"message","status":"in_progress","role":"assistant","content":[]}}"#
+            "content_part.added {$place,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]}}"
+            "output_text.delta {$place,\"delta\":\"H\",\"logprobs\":[]}"
+            "output_text.delta {$place,\"delta\":\"é\\n\",\"logprobs\":[]}"
+            "output_text.done {$place,\"text\":\"Hé\\n\",\"logprobs\":[]}"
+            "content_part.done {$place,\"part\":{\"type\":\"output_text\",\"text\":\"Hé\\n\",\"annotations\":[],\"logprobs\":[]}}"
+            "output_item.done {\"output_index\":0,\"item\":$item}"
+            "completed {\"response\":{$about,\"status\":\"completed\",\"error\":null,\"incomplete_details\":null,\"output\":[$item],\"usage\":{\"input_tokens\":43,\"input_tokens_details\":{\"cached_tokens\":40},\"output_tokens\":5,\"output_tokens_details\":{\"reasoning_tokens\":2},\"total_tokens\":48}}}"
+        ]
+        let got = spoken("", [.Text { text: "H" }, .Text { text: "é\n" }])?
+        std.test.assert_eq_str("events", std.text.join(got, "\n"), std.text.join(expected, "\n"))
+    }
+}
+
+// A text as an item, and what a client hears of it if it comes at once.
+priv fn text_item(index: u64, text: str, status: str = "completed") -> str {
+    "{\"id\":\"msg_7_$index\",\"type\":\"message\",\"status\":\"$status\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":${std.json.encode(text)},\"annotations\":[],\"logprobs\":[]}]}"
+}
+
+priv fn text_events(index: u64, text: str, status: str = "completed") -> Vec<str> {
+    let place = "\"item_id\":\"msg_7_$index\",\"output_index\":$index,\"content_index\":0"
+    let said = std.json.encode(text)
+    let events: Vec<str> = [
+        "output_item.added {\"output_index\":$index,\"item\":{\"id\":\"msg_7_$index\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}"
+        "content_part.added {$place,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[],\"logprobs\":[]}}"
+    ]
+    if !text.is_empty() { events.push("output_text.delta {$place,\"delta\":$said,\"logprobs\":[]}") }
+    events.push("output_text.done {$place,\"text\":$said,\"logprobs\":[]}")
+    events.push("content_part.done {$place,\"part\":{\"type\":\"output_text\",\"text\":$said,\"annotations\":[],\"logprobs\":[]}}")
+    events.push("output_item.done {\"output_index\":$index,\"item\":${text_item(index, text, status)}}")
+    move events
+}
+
+test "thoughts are an item before the text" {
+    provide { TextSystem } {
+        let parts: Vec<Output> = [.Thought { text: "Hm" }, .Thought { text: ".\n" }, .Text { text: "A" }]
+        let item = r#"{"id":"rs_7_0","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Hm.\n"}],"encrypted_content":null}"#
+        let place = r#""item_id":"rs_7_0","output_index":0,"content_index":0"#
+        let events: Vec<str> = [
+            r#"output_item.added {"output_index":0,"item":{"id":"rs_7_0","type":"reasoning","summary":[],"content":[],"encrypted_content":null}}"#
+            "content_part.added {$place,\"part\":{\"type\":\"reasoning_text\",\"text\":\"\"}}"
+            "reasoning_text.delta {$place,\"delta\":\"Hm\"}"
+            "reasoning_text.delta {$place,\"delta\":\".\\n\"}"
+            "reasoning_text.done {$place,\"text\":\"Hm.\\n\"}"
+            "content_part.done {$place,\"part\":{\"type\":\"reasoning_text\",\"text\":\"Hm.\\n\"}}"
+            "output_item.done {\"output_index\":0,\"item\":$item}"
+        ]
+        events.append_move(text_events(1, "A"))
+        for extra in ["", r#","reasoning":{"effort":"high"}"#, r#","reasoning":{"effort":"high","summary":null},"include":[]"#] { check_items(extra, parts, "stop", events, [item.clone(), text_item(1, "A")])? }
+
+        // Codex and others ask for a summary, and some need a sign that they can send it back.
+        let short = r#"{"id":"rs_7_0","type":"reasoning","summary":[{"type":"summary_text","text":"Hm.\n"}],"encrypted_content":""}"#
+        let spot = r#""item_id":"rs_7_0","output_index":0,"summary_index":0"#
+        let others: Vec<str> = [
+            r#"output_item.added {"output_index":0,"item":{"id":"rs_7_0","type":"reasoning","summary":[],"encrypted_content":""}}"#
+            "reasoning_summary_part.added {$spot,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}"
+            "reasoning_summary_text.delta {$spot,\"delta\":\"Hm\"}"
+            "reasoning_summary_text.delta {$spot,\"delta\":\".\\n\"}"
+            "reasoning_summary_text.done {$spot,\"text\":\"Hm.\\n\"}"
+            "reasoning_summary_part.done {$spot,\"part\":{\"type\":\"summary_text\",\"text\":\"Hm.\\n\"}}"
+            "output_item.done {\"output_index\":0,\"item\":$short}"
+        ]
+        others.append_move(text_events(1, "A"))
+        for wish in ["summary", "generate_summary"] {
+            check_items(",\"reasoning\":{\"effort\":\"high\",\"$wish\":\"auto\"},\"include\":[\"reasoning.encrypted_content\"]", parts, "stop", others, [short.clone(), text_item(1, "A")])?
+        }
+    }
+}
+
+test "a client gets a call by the names that it knows" {
+    provide { TextSystem } {
+        let parts: Vec<Output> = [
+            .Text { text: "I look." }
+            .Call { index: 0, id: "call_7_0", name: "f" }, .Arguments { index: 0, text: "{\"a\"" }, .Arguments { index: 0, text: ": 1}" }
+            .Call { index: 1, id: "call_7_1", name: "goals.set" }, .Arguments { index: 1, text: r#"{"to": "é"}"# }
+            // A free text comes as a whole.
+            .Call { index: 2, id: "call_7_2", name: "patch" }, .Arguments { index: 2, text: r#"{"input": "*** \"a\"# }, .Arguments { index: 2, text: r#""\n+\u00e9"}"# }
+        ]
+        let first = r#"{"id":"fc_7_1","type":"function_call","status":"completed","call_id":"call_7_0","name":"f","arguments":"{\"a\": 1}"}"#
+        let second = r#"{"id":"fc_7_2","type":"function_call","status":"completed","call_id":"call_7_1","namespace":"goals","name":"set","arguments":"{\"to\": \"é\"}"}"#
+        let third = r#"{"id":"ctc_7_3","type":"custom_tool_call","status":"completed","call_id":"call_7_2","name":"patch","input":"*** \"a\"\n+é"}"#
+        let events = text_events(0, "I look.")
+        events.append_move([
+            r#"output_item.added {"output_index":1,"item":{"id":"fc_7_1","type":"function_call","status":"in_progress","call_id":"call_7_0","name":"f","arguments":""}}"#
+            r#"function_call_arguments.delta {"item_id":"fc_7_1","output_index":1,"delta":"{\"a\""}"#
+            r#"function_call_arguments.delta {"item_id":"fc_7_1","output_index":1,"delta":": 1}"}"#
+            r#"function_call_arguments.done {"item_id":"fc_7_1","output_index":1,"arguments":"{\"a\": 1}"}"#
+            "output_item.done {\"output_index\":1,\"item\":$first}"
+            r#"output_item.added {"output_index":2,"item":{"id":"fc_7_2","type":"function_call","status":"in_progress","call_id":"call_7_1","namespace":"goals","name":"set","arguments":""}}"#
+            r#"function_call_arguments.delta {"item_id":"fc_7_2","output_index":2,"delta":"{\"to\": \"é\"}"}"#
+            r#"function_call_arguments.done {"item_id":"fc_7_2","output_index":2,"arguments":"{\"to\": \"é\"}"}"#
+            "output_item.done {\"output_index\":2,\"item\":$second}"
+            r#"output_item.added {"output_index":3,"item":{"id":"ctc_7_3","type":"custom_tool_call","status":"in_progress","call_id":"call_7_2","name":"patch","input":""}}"#
+            r#"custom_tool_call_input.delta {"item_id":"ctc_7_3","output_index":3,"delta":"*** \"a\"\n+é"}"#
+            r#"custom_tool_call_input.done {"item_id":"ctc_7_3","output_index":3,"input":"*** \"a\"\n+é"}"#
+            "output_item.done {\"output_index\":3,\"item\":$third}"
+        ])
+        check_items(",\"tools\":$OFFERS", parts, "tool_calls", events, [text_item(0, "I look."), first, second, third])?
+        // A dot in a name is no sign of a group.
+        let tools = r#","tools":[{"type":"function","name":"a.b"},{"type":"namespace","name":"a.c","tools":[{"type":"custom","name":"d.e"}]}]"#
+        let dotted: Vec<Output> = [.Call { index: 0, id: "x", name: "a.b" }, .Arguments { index: 0, text: "{}" }, .Call { index: 1, id: "y", name: "a.c.d.e" }, .Arguments { index: 1, text: "{\"input\": \"\"}" }]
+        let last = spoken(tools, dotted, "tool_calls")?
+        std.test.assert_eq_str("names", raw_field(raw_field(event_json(last[last.len()-1]), "response")?, "output")?, r#"[{"id":"fc_7_0","type":"function_call","status":"completed","call_id":"x","name":"a.b","arguments":"{}"},{"id":"ctc_7_1","type":"custom_tool_call","status":"completed","call_id":"y","namespace":"a.c","name":"d.e","input":""}]"#)
+    }
+}
+
+test "a reply that a limit cuts short is incomplete, and half a call never counts as done" {
+    provide { TextSystem } {
+        for finish in ["length", "context"] {
+            let last = spoken("", [.Text { text: "A" }], finish)?
+            let answer = raw_field(event_json(last[last.len()-1]), "response")?
+            assert last[last.len()-1].starts_with("incomplete ") && raw_field(answer, "status")? == "\"incomplete\""
+            assert raw_field(answer, "incomplete_details")? == r#"{"reason":"max_output_tokens"}"# && raw_field(answer, "error")? == "null"
+            check_items("", [.Text { text: "A" }], finish, text_events(0, "A", "incomplete"), [text_item(0, "A", "incomplete")])?
+        }
+        // Thoughts have no such mark.
+        let thoughts = spoken("", [.Thought { text: "Hm" }], "length")?
+        assert thoughts.len() == 9 && thoughts[7].starts_with("output_item.done ")
+        std.test.assert_eq_str("thoughts", raw_field(raw_field(event_json(thoughts[8]), "response")?, "output")?, r#"[{"id":"rs_7_0","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Hm"}],"encrypted_content":null}]"#)
+
+        let begun: Vec<str> = [r#"output_item.added {"output_index":0,"item":{"id":"fc_7_0","type":"function_call","status":"in_progress","call_id":"x","name":"f","arguments":""}}"#]
+        check_items(",\"tools\":$OFFERS", [.Call { index: 0, id: "x", name: "f" }], "length", begun, [r#"{"id":"fc_7_0","type":"function_call","status":"incomplete","call_id":"x","name":"f","arguments":""}"#])?
+        let half = begun.clone()
+        half.push(r#"function_call_arguments.delta {"item_id":"fc_7_0","output_index":0,"delta":"{\"a\": 1"}"#)
+        check_items(",\"tools\":$OFFERS", [.Call { index: 0, id: "x", name: "f" }, .Arguments { index: 0, text: "{\"a\": 1" }], "length", half, [r#"{"id":"fc_7_0","type":"function_call","status":"incomplete","call_id":"x","name":"f","arguments":"{\"a\": 1"}"#])?
+        let free: Vec<str> = [r#"output_item.added {"output_index":0,"item":{"id":"ctc_7_0","type":"custom_tool_call","status":"in_progress","call_id":"x","name":"patch","input":""}}"#]
+        check_items(",\"tools\":$OFFERS", [.Call { index: 0, id: "x", name: "patch" }, .Arguments { index: 0, text: "{\"input\": \"*** B" }], "length", free, [r#"{"id":"ctc_7_0","type":"custom_tool_call","status":"incomplete","call_id":"x","name":"patch","input":""}"#])?
+
+        // The limit can come right after the last brace, and a call before the last one is always whole.
+        let whole = r#"{"id":"fc_7_0","type":"function_call","status":"completed","call_id":"x","name":"f","arguments":"{\"a\": 1}"}"#
+        let done = begun.clone()
+        done.push(r#"function_call_arguments.delta {"item_id":"fc_7_0","output_index":0,"delta":"{\"a\": 1}"}"#)
+        done.push(r#"function_call_arguments.done {"item_id":"fc_7_0","output_index":0,"arguments":"{\"a\": 1}"}"#)
+        done.push("output_item.done {\"output_index\":0,\"item\":$whole}")
+        let one: Vec<Output> = [.Call { index: 0, id: "x", name: "f" }, .Arguments { index: 0, text: "{\"a\": 1}" }]
+        check_items(",\"tools\":$OFFERS", one, "length", done, [whole.clone()])?
+        let two = one.clone()
+        two.push(.Call { index: 1, id: "y", name: "goals.get" })
+        done.push(r#"output_item.added {"output_index":1,"item":{"id":"fc_7_1","type":"function_call","status":"in_progress","call_id":"y","namespace":"goals","name":"get","arguments":""}}"#)
+        check_items(",\"tools\":$OFFERS", two, "length", done, [whole.clone(), r#"{"id":"fc_7_1","type":"function_call","status":"incomplete","call_id":"y","namespace":"goals","name":"get","arguments":""}"#])?
+    }
+}
+
+test "a whole answer has a text or a call, even if the text is empty" {
+    provide { TextSystem } {
+        check_items("", [], "stop", text_events(0, ""), [text_item(0, "")])?
+        let thought: Vec<Output> = [.Thought { text: "Hm" }]
+        let got = spoken("", thought)?
+        std.test.assert_eq_str("after thoughts", std.text.join(got.slice(8, got.len()-1), "\n"), std.text.join(text_events(1, ""), "\n"))
+        // Nobody knows what would have come here.
+        check_items("", [], "length", [], [])?
+        let calls = spoken(",\"tools\":$OFFERS", [.Call { index: 0, id: "x", name: "f" }, .Arguments { index: 0, text: "{}" }], "tool_calls")?
+        assert calls.len() == 7
+        // Only a limit can leave half a call, whatever its arguments look like.
+        let odd = spoken(",\"tools\":$OFFERS", [.Call { index: 0, id: "x", name: "f" }, .Arguments { index: 0, text: "{\"a\": ${"[".repeat(5000)}${"]".repeat(5000)}}" }], "tool_calls")?
+        assert odd.len() == 7 && odd[5].starts_with("output_item.done ") && odd[5].contains("\"status\":\"completed\"")
+    }
+}
+
+test "an answer repeats the settings of its request" {
+    provide { TextSystem } {
+        // A line break in the middle would end the event.
+        let extra = ",\"instructions\":\"Be\\nbrief.\",\"max_output_tokens\":700,\"metadata\":{\n\"a\":\"b\"},\"parallel_tool_calls\":false,\"reasoning\":{\"effort\":\"none\"},\"text\":{\"format\":\r\n{\"type\":\"json_object\"}},\"tool_choice\":\"none\",\"truncation\":\"auto\",\"temperature\":0.5,\"top_p\":0.25,\"tools\":$OFFERS"
+        for event in spoken(extra, [.Text { text: "{}" }])? {
+            if event.contains("output") && !event.contains("\"response\"") { continue }
+            let answer = raw_field(event_json(event), "response")?
+            for (name, value) in [
+                ("instructions", r#""Be\nbrief.""#), ("max_output_tokens", "700"), ("metadata", r#"{"a": "b"}"#), ("parallel_tool_calls", "false"), ("reasoning", r#"{"effort": "none"}"#)
+                ("text", r#"{"format": {"type": "json_object"}}"#), ("tool_choice", "\"none\""), ("truncation", "\"auto\""), ("temperature", "0.5"), ("top_p", "0.25"), ("tools", "[]")
+            ] { std.test.assert_eq_str(name, raw_field(answer, name)?, value) }
+        }
+        // What counts for the thoughts is chosen here.
+        let answer = raw_field(event_json(spoken(r#","reasoning":{"effort":"high"},"temperature":null"#, [])?[0]), "response")?
+        assert raw_field(answer, "temperature")? == "1.0" && raw_field(answer, "top_p")? == "0.95" && raw_field(answer, "reasoning")? == r#"{"effort": "high"}"#
+    }
+}
+
+test "a reply that breaks off ends with the reason" {
+    provide { TextSystem } {
+        let v = items_voice(",\"tools\":$OFFERS")?
+        let stream = v.opening()
+        stream.push(v.news(.Text { text: "A" }))
+        stream.push(v.news(.Call { index: 0, id: "x", name: "f" }))
+        stream.push(v.broken("no \"luck\""))
+        let events = events_of(stream)
+        assert events.len() == 10 && events[9].starts_with("failed ")
+        let answer = raw_field(event_json(events[9]), "response")?
+        for (name, value) in [("status", "\"failed\""), ("error", r#"{"code":"server_error","message":"no \"luck\""}"#), ("incomplete_details", "null"), ("output", "[${text_item(0, "A")}]"), ("usage", "null")] {
+            std.test.assert_eq_str(name, raw_field(answer, name)?, value)
+        }
+    }
+}
+
+// Put the items together from their events, as OpenAI's own library does. Each
+// one has to begin, grow and end before the next one begins.
+priv fn followed(events: Vec<str>) -> Vec<str> needs { std.test.Asserts } fails { std.json.Bad } {
+    let items: Vec<str> = []
+    // The start of the item that is open, its ID and its text.
+    let open: Option<str> = .None
+    let id = ""
+    let text = ""
+    for event in events {
+        let name = event[0..event.len()-event_json(event).len()].clone()
+        let j = std.json.Cursor.new(event_json(event))
+        std.test.assert_msg(j.field("output_index")?.as_u64()? == items.len(), event)
+        if name == "output_item.added" {
+            assert open.is_none()
+            open = .Some(name.clone())
+            id = j.field("item")?.field("id")?.as_str()?
+            text = ""
+            continue
+        }
+        std.test.assert_msg(open.is_some(), event)
+        if name == "output_item.done" {
+            let item = j.field("item")?
+            assert item.field("id")?.as_str()? == id
+            // The whole text stands in one of these places.
+            let said = ""
+            for place in ["content", "summary"] {
+                let .Some(parts) = item.opt_field(place)? else { continue }
+                while parts.next_elem()? is .Some(part) { said.push(part.field("text")?.as_str()?) }
+            }
+            for place in ["arguments", "input"] { said.push(item.str_or(place, "")?) }
+            std.test.assert_eq_str(event, said, text)
+            items.push(std.text.from_utf8_lossy(item.raw()?))
+            open = .None
+            continue
+        }
+        std.test.assert_msg(j.field("item_id")?.as_str()? == id, event)
+        if name.ends_with(".delta") { text.push(j.field("delta")?.as_str()?) }
+        else if name.ends_with("_part.added") { std.test.assert_eq_str(event, j.field("part")?.field("text")?.as_str()?, "") }
+        else if name.ends_with("_part.done") { std.test.assert_eq_str(event, j.field("part")?.field("text")?.as_str()?, text) }
+        else {
+            std.test.assert_msg(name.ends_with(".done"), event)
+            let said = ""
+            for place in ["text", "arguments", "input"] { said.push(j.str_or(place, "")?) }
+            std.test.assert_eq_str(event, said, text)
+        }
+    }
+    move items
+}
+
+test "a client that follows the events has the whole answer in the end" {
+    provide { TextSystem } {
+        let rng = std.rand.seeded(1)
+        let words: Vec<str> = ["a", "é", " \n", "\"", "\\", "</p>", "{", "日本", "\u{1f600}", "\r\n\r\n", "data: "]
+        for run in 0..300 {
+            let parts: Vec<Output> = []
+            for _ in 0..rng.below(3) { parts.push(.Thought { text: words[rng.below(words.len())].clone() }) }
+            for _ in 0..rng.below(4) { parts.push(.Text { text: words[rng.below(words.len())].clone() }) }
+            let count = rng.below(4)
+            for index in 0..count {
+                let (name, key) = [("f", "a"), ("goals.set", "to"), ("patch", "input"), ("goals.get", "")][rng.below(4)]
+                parts.push(.Call { index, id: "call_7_$index", name: name.clone() })
+                let text = ""
+                for _ in 0..rng.below(5) { text.push(words[rng.below(words.len())]) }
+                let arguments = if key.is_empty() { "{}" } else { "{\"$key\": ${std.json.encode(text)}}" }
+                // The limit can come anywhere in the last call.
+                let end = if run%2 == 0 && index+1 == count { arguments.floor_char_boundary(rng.below(arguments.len()+1)) } else { arguments.len() }
+                let at: u64 = 0
+                while at < end {
+                    let next = arguments.floor_char_boundary(std.num.min(end, at+1+rng.below(12)))
+                    if next > at { parts.push(.Arguments { index, text: arguments[at..next].clone() }) }
+                    at = std.num.max(next, at)
+                    if next == at && next < end && arguments.floor_char_boundary(at+1) == at { parts.push(.Arguments { index, text: arguments[at..end].clone() }); at = end }
+                }
+            }
+            let finish = if run%2 == 0 { "length" } else if count > 0 { "tool_calls" } else { "stop" }
+            let extra = if rng.below(2) == 0 { "" } else { r#","reasoning":{"summary":"auto"}"# }
+            let events = spoken("$extra,\"tools\":$OFFERS", parts, finish)?
+            let items = followed(events.slice(2, events.len()-1))?
+            let output = raw_field(raw_field(event_json(events[events.len()-1]), "response")?, "output")?
+            // Only half a call at the end is not among them.
+            let list = std.text.join(items, ",")
+            let rest = output[1+list.len()..output.len()-1].clone()
+            std.test.assert_eq_str("items", output[1..1+list.len()], list)
+            std.test.assert_msg(rest.is_empty() || run%2 == 0 && rest.contains("\"status\":\"incomplete\"") && rest.contains("_call\""), rest)
+            assert !rest.is_empty() || items.len() >= count
+        }
+    }
+}

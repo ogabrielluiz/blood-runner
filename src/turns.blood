@@ -29,6 +29,24 @@ priv fn best_point(store: Store, rewinds: bool, ids: [u64]) -> (u64, u64) {
     best
 }
 
+/// Add a mark where a request parts from known tokens, if there is no copy
+/// anywhere near. Many conversations begin with the same tools and rules, and
+/// then differ in a folder or a date. Their tokens can differ a little earlier,
+/// so the mark stands before that place.
+priv fn mark_parting(mut s: Session, ids: [u64], mut marks: Vec<u64>) {
+    let live = shared_prefix(s.history.view_of()[0..s.pos], ids)
+    let shared = live
+    for p in s.store.points { shared = std.num.max(shared, shared_prefix(p.ids, ids)) }
+    let known = std.num.max(known_tokens(s, ids), best_point(s.store, s.rewinds, ids).1)
+    if shared >= known+LEAST_POINT+WORTH { s.parting = shared-WORTH }
+    // Without its mark, the copy would be the first to go as the conversation goes on.
+    else if s.parting > live { s.parting = 0 }
+    if s.parting > 0 {
+        marks.push(s.parting)
+        marks.sort()
+    }
+}
+
 // Bring the live state behind the last token, and leave the GPU without work.
 priv fn settle(engine: Engine, mut s: Session) needs { Reader, Metal, std.Unsafe } fails { Problem } {
     let .Some(g) = s.gpu else { return }

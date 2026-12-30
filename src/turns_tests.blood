@@ -527,3 +527,89 @@ test "a step that the GPU has started ends before a conversation moves" {
         })?
     }
 }
+
+// So many tokens that begin with some of others and then differ from them.
+priv fn parted(ids: Vec<u64>, shared: u64, count: u64, seed: u64) -> Vec<u64> {
+    let next = ids.slice(0, shared)
+    next.append_copy(small_tokens(count-shared, seed))
+    next[shared] = (ids[shared]+1)%512
+    move next
+}
+
+// A session that has read these tokens and has copies after so many of them.
+priv fn has_read(mut s: Session, ids: Vec<u64>, copies: Vec<u64>) {
+    for i in 0..ids.len() { s.history[i] = ids[i] }
+    s.pos = ids.len()
+    s.copies = copies.clone()
+}
+
+// The marks of a request that comes with two of its own.
+priv fn marked(mut s: Session, ids: Vec<u64>) -> Vec<u64> {
+    let marks: Vec<u64> = [50, 1900]
+    mark_parting(mut s, ids, mut marks)
+    move marks
+}
+
+test "a request leaves a mark where it parts from known tokens without a copy" {
+    let c = fixture_config(2)
+    c.limit = 4096
+    let ids = small_tokens(2000, 31)
+    let s = session(c, 4096)?
+    has_read(mut s, ids, [100, 0, 0])
+    // It is a little before the place itself, because other texts can have other tokens there.
+    let second = parted(ids, 1500, 1950, 1)
+    let place = 1500-WORTH
+    assert marked(mut s, second) == [50, place, 1900]
+    // The conversation goes on, and so does the mark. That keeps the copy.
+    has_read(mut s, second, [100, place, 1900])
+    assert marked(mut s, parted(second, 1940, 2100, 2)) == [50, place, 1900]
+    assert marked(mut s, parted(second, 1600, 1950, 3)) == [50, place, 1900]
+    // This one parts before it.
+    assert marked(mut s, parted(second, 300, 1950, 4)) == [50, 1900]
+    // The copy has to save enough.
+    for case in [(100+LEAST_POINT+WORTH-1, false), (100+LEAST_POINT+WORTH, true)] {
+        s.parting = 0
+        has_read(mut s, ids, [100, 0, 0])
+        assert marked(mut s, parted(ids, case.0, 1950, 5)) == if case.1 { [50, case.0-WORTH, 1900] } else { [50, 1900] }
+    }
+    // A client that wants nothing from before leaves no mark.
+    assert marked(mut s, []) == [50, 1900]
+
+    // The other conversation can be in the file, and a point there helps like a copy.
+    let other = small_tokens(1200, 32)
+    s.store.points.push(Point { ids: other.clone(), rows: [], state: [], used: 1 })
+    assert marked(mut s, parted(other, 900, 1950, 6)) == [50, 900-WORTH, 1900]
+    // The session's own mark is not one for a conversation from the file.
+    s.parting = 600
+    s.store.points.push(Point { ids: other.slice(0, 850), rows: [], state: [], used: 1 })
+    assert marked(mut s, parted(other, 900, 1950, 6)) == [50, 1900]
+
+    // Without recurrent layers, a session can go back to any place.
+    let free = session(talk_config(0), 640)?
+    has_read(mut free, ids.slice(0, 640), [])
+    assert marked(mut free, parted(ids, 600, 639, 7)) == [50, 1900]
+}
+
+test "the third conversation with the same start does not read it again" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        let t = byte_tokenizer()?
+        let c = talk_config(2)
+        c.limit = 4096
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let engine = Engine { model: model_from_source(src, c)? }
+        let s = session(c, 4096)?
+        let rules = RULES.repeat(20)
+        // The start of the chat has a few tokens of its own.
+        let same = "\nsystem\n".len()+rules.len()+" The folder is /".len()
+        for case in [("home/a", 0u64), ("tmp", 0), ("work", same-WORTH), ("other", same-WORTH)] {
+            let body = talk([("system", "$rules The folder is /${case.0}."), ("user", FIRST)])
+            let reply = ask(engine, t, mut s, body)?
+            std.test.assert_eq_str(case.0, "${reply.cached_tokens}", "${case.1}")
+            // Each goes on for a while.
+            let next = body.replace(FIRST, "$FIRST $SECOND")
+            assert ask(engine, t, mut s, next)?.cached_tokens > same
+            assert ask(engine, t, mut s, body.replace("\"messages\"", "\"seed\":1,\"messages\""))?.output_ids == reply.output_ids
+        }
+    }
+}

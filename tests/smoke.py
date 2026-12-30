@@ -669,25 +669,24 @@ def check_thinking(port):
 
 def check_turns(port, log):
     """Two conversations take turns, and none of them is read again."""
-    towns = ["Porto", "Lima"]
-    codes = ["4711", "8246"]
-    talks = []
-    for town, code in zip(towns, codes, strict=True):
+    codes = {"Porto": "4711", "Lima": "8246"}
+    talks = {}
+    for town, code in codes.items():
         notes = [f"Note {i} from {town}: the tram was on time." for i in range(60)]
         notes[20] = f"The code of the door in {town} is {code}."
-        talks.append([{"role": "user", "content": "\n".join(notes)}])
-        talks[-1].append({"role": "assistant", "content": "I have read the notes."})
+        talks[town] = [{"role": "user", "content": "\n".join(notes)}]
+        talks[town].append({"role": "assistant", "content": "I have read the notes."})
     for turn in range(2):
-        for i, talk in enumerate(talks):
-            question = f"What is the code of the door in {towns[i]}?"
+        for town, talk in talks.items():
+            question = f"What is the code of the door in {town}?"
             talk.append({"role": "user", "content": question})
             reply = request(port, {"messages": talk, "max_tokens": 40})
             text = reply["choices"][0]["message"]["content"]
-            assert codes[i] in text, text
+            assert codes[town] in text, text
             talk.append({"role": "assistant", "content": text})
             usage = reply["usage"]
             known = usage["prompt_tokens_details"]["cached_tokens"]
-            assert known < 100 if turn == 0 else known > 700, (turn, i, usage)
+            assert known < 100 if turn == 0 else known > 700, (turn, town, usage)
             moved = next_line(log)
             told = moved.startswith("Conversations • ") and "read in" in moved
             assert told == (turn == 1), moved

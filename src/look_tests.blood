@@ -292,6 +292,11 @@ test "a small Qwen4 goes on after a picture as if it had read everything" {
                 // No picture at all.
                 let words = mixed_prompt([400], [], 512)
                 assert reads_differ(seer, mut s, words.ids, [100, 390], 100)? == 0
+                // From the middle of a picture.
+                let large = mixed_prompt([200, 40], [sizes[1]], 512)
+                assert reads_differ(seer, mut s, large.ids, [100, 390, 598], 100, large.pictures, pictures)? == 0
+                for i in 560..600 { large.ids[i] = (large.ids[i]+1)%512 }
+                assert reads_differ(seer, mut s, large.ids, [390, 598], 390, large.pictures, pictures)? == 0
             })?
         })?
     }

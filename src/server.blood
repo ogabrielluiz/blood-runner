@@ -100,7 +100,6 @@ priv fn speak<V: Voice>(to: Client, engine: Engine, t: Tokenizer, opts: Options,
         reject(to, "400 Bad Request", reason, "\"context_length_exceeded\"")?
         return
     }
-    if request.idle { send_json(to, "200 OK", voice.whole(no_reply()))?; return }
     let begun = start_reply(engine, t, mut request, mut s, start)?
     let stream = request.stream
     if stream { send_head(to, "200 OK", "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n", voice.opening())? }

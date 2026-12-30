@@ -110,5 +110,5 @@ def check_items(port, chat):
         assert reason in refused["error"]["message"], refused
     # Codex has a server load its model like this.
     ready = complete(port, {"input": "", "max_output_tokens": 1})
-    assert ready["status"] == "completed" and ready["usage"]["total_tokens"] == 0
+    assert ready["usage"]["output_tokens"] == 1, ready
     print("Passed the newer address, whole and streamed, with groups of tools")

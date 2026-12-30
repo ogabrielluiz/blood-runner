@@ -34,11 +34,8 @@ priv fn items_request(body: [u8], t: Tokenizer, base: Options, qwen3: bool, id: 
     let pictures: Vec<Picture> = []
     let rules = j.str_or("instructions", "")?
     let messages: Vec<Message> = if rules.is_empty() { [] } else { [text_message(.System, rules)] }
-    let input = j.field("input")?
-    read_items(input, base, mut messages, mut pictures)?
+    read_items(j.field("input")?, base, mut messages, mut pictures)?
     let request = finish_request(j, t, form, move opts, move messages, move pictures, offers)?
-    // Codex asks for this to have a model loaded. Ours always is.
-    request.idle = rules.is_empty() && is_off(input)? && request.options.limit == 1 && !request.stream
     let voice = item_voice(j, request, move names, id, created)?
     (move request, move voice)
 }

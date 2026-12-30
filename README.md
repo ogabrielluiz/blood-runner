@@ -189,7 +189,7 @@ The runner [reads the reply byte by byte](src/json_guide.blood) and picks among 
 ./blood-runner --model qwen4 --metal --ctx 32768 --serve 8080
 ```
 
-Point the app at `http://127.0.0.1:8080/v1` with the model name `blood-runner`. If it insists on a key, any text will do. Many apps send long instructions and dozens of tools with every message, so give the server plenty of context. The first message from Open WebUI or Hermes Agent had about 11,000 tokens, and those from seven other apps between 1,700 and 8,200.
+Point the app at `http://127.0.0.1:8080/v1` with the model name `blood-runner`. If it insists on a key, any text will do. Many apps send long instructions and dozens of tools with every message, so give the server plenty of context. The first message from Open WebUI or Hermes Agent had about 11,000 tokens, and those from seven other apps between 1,700 and 8,200. Hermes Agent only starts with a context of at least 64,000 tokens, so give it `--ctx 65536`.
 
 To try it from another terminal:
 

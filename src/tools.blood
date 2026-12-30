@@ -23,6 +23,8 @@ priv struct Offered {
     // What the model sees of it.
     priv shown: str
     priv name: str
+    // Whether it takes a text of its own form instead of JSON.
+    priv free: bool = false
     // The schema of its arguments. Without one, it has none.
     priv parameters: Option<str>
     // Whether every rule of the schema has to count.
@@ -33,7 +35,7 @@ priv enum ToolChoice {
     Never
     Free
     Some
-    Named { name: str }
+    Named { name: str, free: bool }
 }
 
 priv fn read_choice(request: std.json.Cursor) -> ToolChoice fails { Problem, std.json.Bad } {
@@ -43,17 +45,18 @@ priv fn read_choice(request: std.json.Cursor) -> ToolChoice fails { Problem, std
         "none" => .Never
         "auto" => .Free
         "required" => .Some
-        "function" | "custom" => .Named { name: full_name(given.opt_field(kind)? ?? given)? }
+        "function" | "custom" => {
+            // Chat completions have the name one level deeper.
+            let tool = given.opt_field(kind)? ?? given
+            .Named { name: full_name(tool.str_or("namespace", "")?, tool.field("name")?.as_str()?), free: kind == "custom" }
+        }
         _ => { fail Problem { message: "unknown tool_choice '$kind'" } }
     }
 }
 
 // The name of a tool as the model sees it, with that of its group, if it is in
-// one. Chat completions have no groups.
-priv fn full_name(tool: std.json.Cursor) -> str fails { std.json.Bad } {
-    let name = tool.field("name")?.as_str()?
-    if tool.opt_field("namespace")? is .Some(space) { "${space.as_str()?}.$name" } else { move name }
-}
+// one.
+priv fn full_name(space: str, name: str) -> str { if space.is_empty() { name.clone() } else { "$space.$name" } }
 
 priv fn read_tools(request: std.json.Cursor) -> Vec<Offered> fails { Problem, std.json.Bad } {
     let tools: Vec<Offered> = []
@@ -108,9 +111,9 @@ priv fn tool_rules(t: Tokenizer, form: Form, request: std.json.Cursor, offers: V
     for i in 1..calls.len() {
         if calls[i].0 == calls[i-1].0 { fail Problem { message: "two tools have the name '${called_name(calls[i].0, tags)}'" } }
     }
-    if choice is .Named { name } {
+    if choice is .Named { name, free } {
+        if !std.Vec.any(offers, { tool => tool.name == name && tool.free == free }) { fail Problem { message: "there is no tool '$name' to call" } }
         calls.retain({ call => called_name(call.0, tags) == name })
-        if calls.is_empty() { fail Problem { message: "there is no tool '$name' to call" } }
         many = false
     }
     let root = add_shape(mut b, .Calls { heads: calls.map({ call => call.0.clone() }), inner: calls.map({ call => call.1 }), tags })?

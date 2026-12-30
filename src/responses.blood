@@ -99,7 +99,7 @@ priv fn read_item(item: std.json.Cursor, opts: Options, mut messages: Vec<Messag
             if messages.is_empty() || !(messages[messages.len()-1].role is .Assistant) { messages.push(Message { role: .Assistant, parts: [] }) }
             let last = messages.len()-1
             messages[last].calls.push(ToolCall {
-                id: item.str_or("call_id", "")?, name: full_name(item)?
+                id: item.str_or("call_id", "")?, name: full_name(item.str_or("namespace", "")?, item.field("name")?.as_str()?)
                 arguments: if kind == "function_call" { said_arguments(item)? } else { "{\"input\":${std.json.encode(item.field("input")?.as_str()?)}}" }
             })
         }
@@ -187,7 +187,7 @@ priv fn read_offer(tool: std.json.Cursor, space: str, group: str, mut names: Vec
     }
     let free = kind == "custom"
     let name = tool.field("name")?.as_str()?
-    let shown = if space.is_empty() { name.clone() } else { "$space.$name" }
+    let shown = full_name(space, name)
     let about: Vec<str> = [group.clone(), tool.str_or("description", "")?]
     let parameters: Option<str> = .None
     if free {
@@ -202,7 +202,7 @@ priv fn read_offer(tool: std.json.Cursor, space: str, group: str, mut names: Vec
     if !about.is_empty() { fields.push(",\"description\":${std.json.encode(std.text.join(about, "\n\n"))}") }
     if parameters is .Some(schema) { fields.push(",\"parameters\":$schema") }
     names.push(ToolName { shown: shown.clone(), space: space.clone(), name: move name, free })
-    Offered { shown: spaced_json("{\"type\":\"function\",\"function\":{$fields}}"), name: move shown, parameters: move parameters, strict: tool.bool_or("strict", false)? }
+    Offered { shown: spaced_json("{\"type\":\"function\",\"function\":{$fields}}"), name: move shown, free, parameters: move parameters, strict: tool.bool_or("strict", false)? }
 }
 
 // What a free text is for the model: the only argument of a function.

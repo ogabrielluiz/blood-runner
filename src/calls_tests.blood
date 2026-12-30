@@ -191,6 +191,7 @@ test "a request says whether the model has to call something, and what" {
         (",\"tool_choice\":\"any\"", "unknown tool_choice 'any'")
         (",\"tool_choice\":{\"type\":\"allowed_tools\"}", "unknown tool_choice 'allowed_tools'")
         (",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"c\"}}", "there is no tool 'c' to call")
+        (",\"tool_choice\":{\"type\":\"custom\",\"custom\":{\"name\":\"b\"}}", "there is no tool 'b' to call")
     ] { std.test.assert_eq_str(extra, tools_error(.Qwen4, two, extra), message) }
 
     provide { TextSystem } {

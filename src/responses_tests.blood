@@ -75,7 +75,7 @@ test "a text and the calls after it are one message" {
         (r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"assistant","content":"C"},{"role":"user","content":"D"}"#,
          r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"assistant","content":"C"},{"role":"user","content":"D"}"#)
         // The model sees the group of a tool in its name, and a free text as an argument.
-        (r#"{"role":"user","content":"A"},{"type":"function_call","call_id":"x","namespace":"goals","name":"get","arguments":"{}"},{"type":"custom_tool_call","id":"ctc_1","status":"completed","call_id":"y","name":"patch","input":"*** \"a\"\n+é"},{"type":"function_call_output","call_id":"x","output":"one"},{"type":"custom_tool_call_output","call_id":"y","output":"two"}"#,
+        (r#"{"role":"user","content":"A"},{"type":"function_call","call_id":"x","namespace":"goals","name":"get","arguments":"{}"},{"type":"custom_tool_call","id":"ctc_1","status":"completed","call_id":"y","namespace":"","name":"patch","input":"*** \"a\"\n+é"},{"type":"function_call_output","call_id":"x","output":"one"},{"type":"custom_tool_call_output","call_id":"y","output":"two"}"#,
          r#"{"role":"user","content":"A"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"goals.get","arguments":"{}"}},{"id":"y","function":{"name":"patch","arguments":"{\"input\":\"*** \\\"a\\\"\\n+é\"}"}}]},{"role":"tool","tool_call_id":"x","content":"one"},{"role":"tool","tool_call_id":"y","content":"two"}"#)
     ]
     provide { TextSystem } { for case in cases { check_same("\"input\":[${case.0}]", "\"messages\":[${case.1}]")? } }
@@ -211,6 +211,7 @@ test "the rules for calls know every tool by the name that the model sees" {
         for (choice, name) in [
             (r#"{"type":"function","name":"f"}"#, "f"), (r#"{"type":"function","namespace":"goals","name":"get"}"#, "goals.get")
             (r#"{"type":"custom","name":"patch"}"#, "patch"), (r#"{"type":"function","name":"f","namespace":null}"#, "f")
+            (r#"{"type":"function","name":"f","namespace":""}"#, "f")
         ] {
             let .Some(named) = items_read(",\"tools\":$OFFERS,\"tool_choice\":$choice")?.options.calls else { std.test.fail_msg("no calls"); return }
             let .Some(one) = named.schema else { std.test.fail_msg("no schema"); return }
@@ -280,6 +281,11 @@ test "what a server without memory cannot do is refused with a way out" {
         (r#"{"input":"Hi","tools":[{"type":"function","name":"a","strict":true,"parameters":{"type":"object","properties":{"b":{"not":{"type":"null"}}}}}]}"#, "the tool 'a': the schema uses 'not' at #/properties/b, which is not supported")
         (r#"{"input":"Hi","tools":[{"type":"function","name":"a","parameters":{"type":"object","properties":{"b":{"not":{"type":"null"}}}}}]}"#, "")
         (r#"{"input":"Hi","tools":[{"type":"function","name":"a"}],"tool_choice":{"type":"allowed_tools","tools":[]}}"#, "unknown tool_choice 'allowed_tools'")
+        (r#"{"input":"Hi","tools":[{"type":"function","name":"a"}],"tool_choice":{"type":"custom","name":"a"}}"#, "there is no tool 'a' to call")
+        (r#"{"input":"Hi","tools":[{"type":"custom","name":"a"},{"type":"function","name":"b"}],"tool_choice":{"type":"function","name":"a"}}"#, "there is no tool 'a' to call")
+        // Even if there is nothing to read.
+        (r#"{"input":[],"max_output_tokens":1}"#, "a conversation needs a message")
+        (r#"{"input":"","max_output_tokens":1,"tool_choice":"required"}"#, "there is no tool to call")
     ]
     provide { TextSystem } {
         for case in cases { std.test.assert_eq_str(case.0, items_error(case.0), case.1) }

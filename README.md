@@ -22,7 +22,7 @@ llama.cpp was b13792. When the comparison started on 29 December 2026, two newer
 
 The whole model needs a little more memory than Metal recommends for the GPU on this Mac. Blood Runner was made for that case. With more memory or with a higher limit for the GPU, the difference may be smaller, or llama.cpp may be faster. That was not measured. With less free memory, beside a virtual machine that held about 4.7 GB of it, Blood Runner answered the questions with 101 tokens per second and llama.cpp with 65. [The page has that test, too](benchmarks/README.md#with-less-free-memory).
 
-Since that comparison, Blood Runner keeps Qwen4's context in [four bits](#qwen4-35b), which leaves more memory for the model. Both versions ran in turns beside a virtual machine, with a context of 32,768 tokens. The new one answered questions with 93 instead of 85 tokens per second, and its first text after reading 24,959 tokens came after 19.6 seconds instead of 25.3. llama.cpp was not part of that test.
+Since that comparison, Blood Runner keeps Qwen4's context in [four bits](#qwen4-35b), which leaves more memory for the model. Both versions ran in turns beside a virtual machine, with a context of 32,768 tokens. The new one answered questions with 93 instead of 85 tokens per second, and its first text after reading 24,959 tokens came after 19.8 seconds instead of 25.1. With a context of 65,536 tokens, it reached 91 tokens per second and 19.9 seconds. llama.cpp was not part of that test.
 
 The small Qwen3 0.6B fits with room to spare. There, Blood Runner answered the questions with 471 tokens per second and llama.cpp with 357.
 
@@ -173,7 +173,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 The runner [reads the reply byte by byte](src/json_guide.blood) and picks among the tokens after which it can still become a value that fits.
 
-- The model reads the schema at the end of the last question, except with `--raw`. Clear names and a `description` for a field tell it what belongs there. Every required field gets some value, so allow `null` where there may be nothing to say.
+- The model reads the schema at the end of the last question, or at the end of the instructions if there is no question. With `--raw` it never sees the schema. With every new question, it reads the schema again. For Qwen4 on the Mac mini, that takes a little less than a second per 1,000 tokens. Clear names and a `description` for a field tell it what belongs there. Every required field gets some value, so allow `null` where there may be nothing to say.
 - With [tools](#tools) and a schema in one request, the model can call a function or answer in JSON. It then reads the schema at the end of its instructions, and if the schema changes during a conversation, it reads the conversation again. What it says before a call or the answer counts as a thought, because libraries take all other text for the answer. The small models sometimes call a function over and over instead of answering.
 - Fields come in the order of the schema. Optional fields can be missing. If the schema lists `properties`, a reply only has fields that are named there or under `required`, unless `additionalProperties` allows others.
 - These rules hold: `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`, `prefixItems`, `anyOf`, `allOf`, `$ref` within the schema, the limits for lengths, counts and numbers, `multipleOf`, `pattern`, and the formats `date`, `time`, `date-time`, `duration`, `uuid`, `hostname`, `email`, `ipv4` and `ipv6`. Other formats are not checked, and neither is the length of a `hostname`. `oneOf` is read as `anyOf`. `propertyNames` can only list the names.
@@ -260,7 +260,7 @@ This was tested with Codex 0.180.0 on a Mac mini with M5 Pro. The first text of 
 
 ## Tests
 
-`./build.sh` runs the unit tests, most of them on tiny models made in memory. The GPU tests are skipped where there is no suitable GPU. A [small Qwen4](src/small_qwen4_tests.blood) with random weights runs from end to end, and its scores have to be the same to the last bit with and without guesses, and wherever a prompt is cut, goes on from a saved point or comes back from the file. Where it goes on right after its own reply, they may differ by a small rounding error.
+`./build.sh` runs the unit tests, most of them on tiny models made in memory. The GPU tests are skipped where there is no suitable GPU. A [small Qwen4](src/small_qwen4_tests.blood) with random weights runs from end to end, and its scores have to be the same to the last bit with and without guesses, and wherever a prompt is cut, goes on from a saved point or comes back from the file. Where it goes on right after its own reply, they can differ by a rounding error, because the tokens of that reply ran one at a time. With the real Qwen4, that is enough to change the wording of an answer now and then. It makes the answers neither better nor worse: in four books, both ways predicted the next token equally well.
 
 These need a real model. The first two start the program and its server, and stop them again. The third checks how the Qwen4 files are read, without running the model.
 

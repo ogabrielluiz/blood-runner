@@ -123,7 +123,7 @@ def next_line(log):
 
 
 @contextlib.contextmanager
-def server(exe, *args, size=512):
+def server(exe, *args, size=1024):
     """Start a server, and give its port and what it writes to stderr."""
     process = subprocess.Popen(
         [*exe, "--serve", "0", "--ctx", str(size), *args],
@@ -519,6 +519,22 @@ def check_tools(port):
     choice = request(port, ask)["choices"][0]
     assert choice["message"]["content"] and "tool_calls" not in choice["message"]
     request(port, ask | {"tool_choice": {"type": "function"}}, status=400)
+    # With a schema for the answer, a reply is a call or JSON. Other words are thoughts.
+    say = "Say in one sentence what you are going to do before you do it."
+    rules = {"role": "system", "content": say}
+    either = {"messages": [rules, *messages], "tools": [TOOL], "max_tokens": 600}
+    either["response_format"] = json_format(SCHEMA)
+    for extra in ({}, {"temperature": 1.5, "seed": 3}, {"temperature": 1.5, "seed": 4}):
+        choice = request(port, either | extra)["choices"][0]
+        said, calls = (choice["message"].get(k) for k in ("content", "tool_calls"))
+        if calls:
+            assert said is None and choice["finish_reason"] == "tool_calls", choice
+        else:
+            assert choice["finish_reason"] == "stop", choice
+            check_place(said)
+        frames = request(port, either | extra | {"stream": True})
+        assert streamed(frames) == (said or "", choice["finish_reason"])
+        assert streamed_calls(frames) == [c["function"] for c in calls or []]
     print("Passed tool calls, whole and streamed, and an answer to their results")
 
 

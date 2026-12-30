@@ -87,6 +87,17 @@ def check_tools(chat, model):
     reply = chat.create(messages=[*messages, message, result], **params).choices[0]
     assert reply.message.content and not reply.message.tool_calls
     print(f"Called {wanted!r} and read its result: {reply.message.content!r}")
+    # The library reads every text of the model as the answer, even beside a call.
+    say = "Say in one sentence what you are going to do before you do it."
+    rules = {"role": "system", "content": say}
+    params |= {"tool_choice": "auto", "max_completion_tokens": 600}
+    params |= {"messages": [rules, *messages], "response_format": Place}
+    message = chat.parse(**params).choices[0].message
+    with chat.stream(**params) as events:
+        streamed = events.get_final_completion().choices[0].message
+    assert isinstance(message.parsed, Place) or message.tool_calls
+    assert message.parsed == streamed.parsed
+    print(f"Chose {message.parsed or message.tool_calls[0].function!r}")
 
 
 def check_thinking(chat, model):
@@ -164,6 +175,11 @@ def check_items(responses, model):
     assert isinstance(wanted, LookUpWeather) and same.parsed_arguments == wanted
     result = {"call_id": call.call_id, "output": "31 degrees, sun"}
     items += [call, result | {"type": "function_call_output"}]
+    either = params | {"input": items[:1], "text_format": Place}
+    either |= {"instructions": "Say what you are going to do before you do it."}
+    chosen = responses.parse(**either)
+    kinds = [item.type for item in chosen.output if item.type != "reasoning"]
+    assert isinstance(chosen.output_parsed, Place) or {*kinds} == {"function_call"}
     # Here the library does not bring a tool into the form of this interface.
     params["tools"] = [{"type": "function"} | tool["function"]]
     params |= {"tool_choice": "none", "max_output_tokens": 40}

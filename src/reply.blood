@@ -15,6 +15,8 @@ priv struct Reply {
     priv due: Vec<u64> = []
     // When its request came. The IDs of its calls start with this number.
     priv started: u64
+    // Whether the model has made a remark and ended it, so that it has to answer.
+    priv remarked: bool = false
     // Whether it is over without a token for the end.
     priv done: bool = false
 }
@@ -22,6 +24,8 @@ priv struct Reply {
 @derive(Copy, Eq)
 priv enum Stage {
     Thinking
+    // Words before a call or an answer for which the schema has no place.
+    Remark
     Text
     Call
     // After a call, and maybe after the line break that some models write there.
@@ -93,7 +97,11 @@ priv fn reply_fits(t: Tokenizer, opts: Options, mut r: Reply, id: u64) -> bool {
         if id == rules.open { return may_call(opts, rules, r) }
         match r.stage {
             .Thinking => {}
-            .Text => { if rules.must { return false } }
+            .Remark => { return true }
+            .Text => {
+                if rules.must { return false }
+                if may_remark(r) && !is_end(t, id) { return true }
+            }
             .Call => {
                 let .Some(s) = rules.schema else { return false }
                 let last = r.calls.len()-1
@@ -111,7 +119,8 @@ priv fn reply_fits(t: Tokenizer, opts: Options, mut r: Reply, id: u64) -> bool {
 priv fn may_call(opts: Options, rules: CallRules, r: Reply) -> bool {
     rules.schema.is_some() && match r.stage {
         .Thinking => false
-        .Text => opts.schema.is_none() || guide_waits(r.guide)
+        .Remark => true
+        .Text => opts.schema.is_none() || (guide_waits(r.guide) && !r.remarked)
         .Call => false
         .Called { .. } => true
     }
@@ -123,7 +132,11 @@ priv fn may_call(opts: Options, rules: CallRules, r: Reply) -> bool {
 priv fn reply_take(t: Tokenizer, opts: Options, mut r: Reply, id: u64) fails { Problem } {
     let piece = t.pieces[id]
     if piece.is_empty() { fail Problem { message: "generated unmapped token $id" } }
-    if r.stage is .Thinking { take_thought(mut r, id, piece); return }
+    let calls = if opts.calls is .Some(rules) { id == rules.open } else { false }
+    if !calls {
+        if opts.schema is .Some(s) { if may_remark(r) && !guide_fits(s, mut r.guide, piece) { begin_remark(mut r) } }
+        if r.stage is .Thinking | .Remark { take_thought(mut r, id, piece); return }
+    }
     if opts.calls is .Some(rules) {
         if rules.schema is .Some(s) { if take_call(s, rules, mut r, id, piece)? { return } }
     }
@@ -155,7 +168,7 @@ priv fn take_call(s: Schema, rules: CallRules, mut r: Reply, id: u64, piece: [u8
         return true
     }
     match r.stage {
-        .Thinking | .Text => { return false }
+        .Thinking | .Remark | .Text => { return false }
         .Call => {
             if id == rules.close {
                 r.stage = .Called { spaced: false }

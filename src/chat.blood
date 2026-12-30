@@ -228,6 +228,7 @@ priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, me
         if thinking.most > 0 { write(t, mut w, opening(form))? } else { write_thoughts(t, form, mut w, "")? }
     }
     cut(t, mut w)?
+    allow_remark(t, opts, w.ids.len(), mut thinking)?
     let seen: u64 = 0
     for shown in w.pictures { seen = shown.at+shown.rows*shown.cols }
     Prompt { ids: move w.ids, more: w.more, marks: prompt_marks(system, std.num.max(system, user), reply, seen), reply, begun: move begun, pictures: move w.pictures, thinking: move thinking }

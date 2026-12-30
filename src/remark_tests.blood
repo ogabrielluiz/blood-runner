@@ -1,0 +1,201 @@
+namespace brunner
+
+// A model that can call tools and has to answer under a schema often says a few
+// words first, such as what it is going to look at.
+
+// The start of a reply to a short question. It can call the tool 'a', or its
+// answer is the number 7.
+priv fn seven(t: Tokenizer, form: Form, mut opts: Options, choice: str = "") -> Reply needs { TextSystem } fails { Problem, std.json.Bad } {
+    opts.calls = .Some(rules_of(form, "[${tool("a", "{}")}]", choice)?)
+    opts.schema = .Some(schema_of(r#"{"const":7}"#)?)
+    new_reply(opts, 7, chat_prompt(t, form, opts, [], [text_message(.User, "Hi")], 10000)?.thinking)
+}
+
+// What a reply goes on with if the model wants this token.
+priv fn given(t: Tokenizer, opts: Options, mut r: Reply, wish: u64) -> u64 needs { Metal, std.Unsafe } fails { Problem } {
+    let s = session(tiny_config(), 8, false, 0)?
+    let rng = std.rand.seeded(1)
+    s.logits = Vec.filled(t.pieces.len(), 0.0)
+    s.logits[wish] = 9.0
+    next_token(t, opts, mut s, std.Map.new(), mut rng, mut r)?
+}
+
+test "words before a call are thoughts if the answer has a schema" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in FORMS {
+            let t = form_tokenizer(form)?
+            let (open, close) = (token_named(t, "<tool_call>") ?? 0, token_named(t, "</tool_call>") ?? 0)
+            let ids: Vec<u64> = []
+            for piece in ["I", " look", ".\n"] { ids.append_copy(cut_tokens(mut t, piece, 1000)) }
+            ids.push(open)
+            ids.append_copy(cut_tokens(mut t, call_text(form, "a"), 1000))
+            ids.append_copy([close, t.end_msg])
+            let opts = Options { limit: 2048 }
+            let r = seven(t, form, mut opts)?
+            // Anything but nothing.
+            std.test.assert_eq_str("start", fitting(t, opts, mut r), "<>sxn{")
+            std.test.assert_eq_str("news", wished(t, opts, mut r, ids)?, "(I)|( look)|(.)||[0 a {}||.")
+            std.test.assert_eq_str("words", reply_thoughts(r), "I look.")
+            assert reply_text(r) == "" && reply_calls(r).len() == 1 && r.thoughts.ids.len() == 3
+        }
+    }
+}
+
+test "a model that ends after such words still has to answer" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in FORMS {
+            let t = form_tokenizer(form)?
+            let open = token_named(t, "<tool_call>") ?? 0
+            for end in [t.end_msg, t.end_text] {
+                let opts = Options { limit: 2048 }
+                let r = seven(t, form, mut opts)?
+                let ids: Vec<u64> = []
+                for piece in ["It is", "\n\n", "7. "] { ids.append_copy(cut_tokens(mut t, piece, 1000)) }
+                std.test.assert_eq_str("words", wished(t, opts, mut r, ids)?, "(It is)||(\n\n7.)|")
+                // An empty line comes before the answer. It has a token for each byte here.
+                for _ in 0..2 {
+                    let line = given(t, opts, mut r, end)?
+                    assert line == 10
+                    reply_take(t, opts, mut r, line)?
+                    std.test.assert_eq_str("line", news_signs(mut r, opts, false), "")
+                }
+                // A call would have been possible before.
+                for wish in [open, 120, end] { assert given(t, opts, mut r, wish)? == '7' }
+                reply_take(t, opts, mut r, '7')?
+                std.test.assert_eq_str("answer", news_signs(mut r, opts, false), "7")
+                std.test.assert_eq_str("thoughts", reply_thoughts(r), "It is\n\n7.")
+                assert r.done && reply_text(r) == "7" && r.thoughts.ids.len() == 3
+            }
+        }
+    }
+}
+
+test "words before the answer end at their limit, after a whole character" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        let t = form_tokenizer(.Qwen4)?
+        // A quarter of the room is for them.
+        for case in [(40u64, "abcdefghijkl", "abcdefghij"), (40, "abcdefgh😀!", "abcdefgh😀"), (12, "abcd", "abc"), (4, "ab", "a")] {
+            let opts = Options { limit: case.0 }
+            let r = seven(t, .Qwen4, mut opts)?
+            let _ = wished(t, opts, mut r, cut_tokens(mut t, case.1, 1))?
+            std.test.assert_eq_str(case.1, reply_thoughts(r), case.2)
+            std.test.assert_eq_str(case.1, reply_text(r), "7")
+        }
+        // The context can leave less room than the request.
+        let opts = Options { limit: 2048, capacity: 100 }
+        let prompt = chat_prompt(t, .Qwen4, opts, [], [text_message(.User, "Hi")], 10000)?.ids.len()
+        opts.capacity = prompt+20
+        let r = seven(t, .Qwen4, mut opts)?
+        let _ = wished(t, opts, mut r, cut_tokens(mut t, "abcdefgh", 1))?
+        std.test.assert_eq_str("context", reply_thoughts(r), "abcde")
+        // In a large one, they get half of what is kept for the answer.
+        opts = Options { limit: 100000, capacity: 200000 }
+        r = seven(t, .Qwen4, mut opts)?
+        assert r.thoughts.plan.remark == 4096
+        // A model that only repeats itself does not get that far.
+        let _ = wished(t, opts, mut r, Vec.filled(600, 65))?
+        std.test.assert_eq_str("circles", reply_thoughts(r), "A".repeat(266))
+        assert reply_text(r) == "7"
+    }
+}
+
+test "a reply has no room for such words where nothing could follow them" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in FORMS {
+            let t = form_tokenizer(form)?
+            // It has to call a tool, or it cannot.
+            for case in [(",\"tool_choice\":\"required\"", "<"), (",\"tool_choice\":\"none\"", "")] {
+                let opts = Options { limit: 2048 }
+                let r = seven(t, form, mut opts, case.0)?
+                std.test.assert_eq_str(case.0, fitting(t, opts, mut r), case.1)
+            }
+            // Three tokens are too few to say anything but the answer.
+            let opts = Options { limit: 3 }
+            let r = seven(t, form, mut opts)?
+            std.test.assert_eq_str("limit", fitting(t, opts, mut r), "<")
+            // Without tools, or without a schema.
+            let plain = Options { limit: 2048 }
+            let _ = seven(t, form, mut plain)?
+            let (calls, schema) = (plain.calls.clone(), plain.schema.clone())
+            for ask in [Options { limit: 2048, schema }, Options { limit: 2048, calls }] {
+                assert chat_prompt(t, form, ask, [], [text_message(.User, "Hi")], 10000)?.thinking.remark == 0
+            }
+            // The answer has begun, by the model or in the request.
+            let object = Options { limit: 2048 }
+            let one = seven(t, form, mut object)?
+            object.schema = .Some(schema_of(r#"{"type":"object"}"#)?)
+            one = new_reply(object, 7, one.thoughts.plan)
+            let begun = new_reply(object, 7, one.thoughts.plan)
+            std.test.assert_eq_str("begun", say(t, object, mut one, cut_tokens(mut t, "{", 1))?, "{")
+            std.test.assert_eq_str("begun", fitting(t, object, mut one), "n")
+            begin_reply(t, object, mut begun, "{\"a\":")?
+            std.test.assert_eq_str("begun in the request", fitting(t, object, mut begun), "n{")
+        }
+    }
+}
+
+test "such words follow the thoughts of a model that thinks" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        for form in THINKERS {
+            let t = form_tokenizer(form)?
+            let end = token_named(t, "</think>") ?? 0
+            let line = if form == .Qwen4 { "" } else { "||" }
+            let opts = Options { limit: 800, effort: .High }
+            let r = seven(t, form, mut opts)?
+            let ids: Vec<u64> = []
+            for piece in ["Hm", ". \n"] { ids.append_copy(cut_tokens(mut t, piece, 1000)) }
+            ids.push(end)
+            for piece in [" I", " look"] { ids.append_copy(cut_tokens(mut t, piece, 1000)) }
+            std.test.assert_eq_str("news", wished(t, opts, mut r, ids)?, "(Hm)|(.)||$line(\n\n I)|( look)|")
+            std.test.assert_eq_str("thoughts", reply_thoughts(r), "Hm.\n\n I look")
+            assert r.thoughts.ids.len() == 4
+            // They can end only as a text does.
+            std.test.assert_eq_str("no end", wished(t, opts, mut r, [end, 33])?, "(</think>)|(!)|")
+            // Their limit is their own.
+            let _ = wished(t, opts, mut r, Vec.filled(250, 65))?
+            assert r.thoughts.ids.len() == 2+200 && r.done && reply_text(r) == "7"
+            // A model that only ever begins a character comes to an end of both, too.
+            let stuck = seven(t, form, mut opts)?
+            let _ = wished(t, opts, mut stuck, Vec.filled(900, 0xc3))?
+            assert stuck.done && reply_text(stuck) == "7"
+        }
+    }
+}
+
+// These models have learned nothing, and they never choose a control token.
+priv fn check_remark_talk(engine: Engine, t: Tokenizer, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+    let person = schema_of(PERSON)?
+    let list: Vec<(str, str)> = [("system", RULES), ("user", FIRST)]
+    let tools = ",\"tools\":[${tool("plan", PLAN)}]"
+    for extra in [",\"temperature\":0", ",\"temperature\":1.5,\"seed\":3"] {
+        let body = json_request(list, PERSON, "$tools$extra")
+        let reply = ask(engine, t, mut s, body)?
+        assert reply.finish_reason == "stop" && reply.tool_calls.is_empty()
+        std.test.assert_eq_str(extra, judged(person, reply.text)?, reply.text)
+        // A quarter of 800 tokens, and what a character still needs.
+        std.test.assert_msg(reply.thinking_tokens >= 200 && reply.thinking_tokens <= 200+REST_OF_CHARACTER, "${reply.thinking_tokens}")
+        assert ask(engine, t, mut s, body.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == reply.output_ids
+
+        // The conversation goes on from the start of the reply, at the latest.
+        let next = body.replace("}],\"response_format", "},${api_message(reply.text, [], reply.thinking)},{\"role\":\"user\",\"content\":\"$SECOND\"}],\"response_format")
+        assert next != body
+        let known = ask(engine, t, mut s, next)?
+        let read = reply.cached_tokens+reply.input_ids.len()
+        std.test.assert_msg(known.cached_tokens > read-60, "${known.cached_tokens} of $read")
+        assert ask(engine, t, mut s, next.replace("\"messages\"", "\"cache_prompt\":false,\"messages\""))?.output_ids == known.output_ids
+    }
+}
+
+test "an answer under a schema is whole after such words, and the conversation goes on" {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        for form in [Form.Qwen2, .Qwen3, .Qwen4] {
+            let t = form_tokenizer(form)?
+            let c = call_config(form, t)
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 4096)?
+            check_remark_talk(engine, t, mut s)?
+        }
+    }
+}

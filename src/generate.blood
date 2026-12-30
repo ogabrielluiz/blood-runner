@@ -84,15 +84,17 @@ priv fn is_end(t: Tokenizer, id: u64) -> bool { id == t.end_msg || id == t.end_t
 
 priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, used: std.Map<u64, u64>, mut rng: std.rand.Rng, mut r: Reply) -> u64
     needs { Metal, std.Unsafe } fails { Problem } {
-    if !r.due.is_empty() {
-        let id = r.due[0]
-        r.due.drop_front(1)
-        return id
+    if r.due.is_empty() {
+        let id = choose_token(t, opts, mut state, used, mut rng, mut r)?
+        // Neither the end nor a call can be a thought. The model can choose it again after that.
+        let leaves = is_end(t, id) || if opts.calls is .Some(rules) { id == rules.open } else { false }
+        if leaves && r.stage is .Thinking { return r.thoughts.plan.end[0] }
+        if !(r.stage is .Remark && is_end(t, id)) { return id }
+        end_remark(mut r)
     }
-    let id = choose_token(t, opts, mut state, used, mut rng, mut r)?
-    // Neither the end nor a call can be a thought. The model can choose it again after that.
-    let leaves = is_end(t, id) || if opts.calls is .Some(rules) { id == rules.open } else { false }
-    if leaves && r.stage is .Thinking { r.thoughts.plan.end[0] } else { id }
+    let id = r.due[0]
+    r.due.drop_front(1)
+    id
 }
 
 priv fn choose_token(t: Tokenizer, opts: Options, mut state: Session, used: std.Map<u64, u64>, mut rng: std.rand.Rng, mut r: Reply) -> u64

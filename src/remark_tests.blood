@@ -218,6 +218,11 @@ test "an answer at the end of such words is not written again" {
                 ("It is {\"b\":1}", "nothing"),
                 ("It is {\"a\":[1]", "nothing"),
                 ("It is {\"a\":[1]}, I think", "nothing"),
+                // The list or object around it has no end.
+                ("It is [{\"a\":[1]}", "nothing"),
+                ("It is {\"b\":{\"a\":[1]}", "nothing"),
+                // Signs in a sentence are no JSON.
+                ("1] A 5\" pipe is {\"a\":[1]}", "{\"a\":[1]}"),
                 ("Hm. ```", "nothing"),
             ] { std.test.assert_eq_str(case.0, ending(form, schema, case.0)?, case.1) }
         }
@@ -226,6 +231,10 @@ test "an answer at the end of such words is not written again" {
             std.test.assert_eq_str("thought", ending(form, schema, "\n", "{\"a\":[1]}")?, "nothing")
         }
         std.test.assert_eq_str("list", ending(.Qwen4, r#"{"type":"array"}"#, "So [[1],[2]]")?, "[[1],[2]]")
+        // Signs in a string do not count either.
+        for word in ["]}", "[{", "\\\"}", "\\\\"] {
+            std.test.assert_eq_str(word, ending(.Qwen4, r#"{"type":"array","items":{"type":"string"}}"#, "So [\"$word\"]")?, "[\"$word\"]")
+        }
         // A number at the end of a sentence can be anything.
         std.test.assert_eq_str("number", ending(.Qwen4, r#"{"type":"integer"}"#, "It has 17")?, "nothing")
         // Texts to stop at count as in any other answer.

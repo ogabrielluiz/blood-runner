@@ -204,6 +204,7 @@ priv fn sampled_count(reply: Completion) -> u64 {
 }
 
 priv fn print_stats(reply: Completion, state: Session) needs { std.sys.Stdio } {
+    moved_stats(state.store)
     gpu_stats("Prefill", state.prefill)
     gpu_stats("Decode", state.timing)
     let speed = (reply.decode_tps*10.0).round()/10.0

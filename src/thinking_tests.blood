@@ -565,7 +565,7 @@ priv fn thinking_tokenizer(form: Form, size: u64) -> Tokenizer fails { Problem }
 
 // These models have learned nothing. The first two never choose a control token,
 // so only their limit ends the thoughts.
-priv fn check_thinking_talk(engine: Engine, form: Form, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+priv fn check_thinking_talk(engine: Engine, form: Form, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
     let t = thinking_tokenizer(form, engine.model.config.vocab)?
     let end = closing(t, form)?
     let person = schema_of(PERSON)?
@@ -595,7 +595,7 @@ priv fn check_thinking_talk(engine: Engine, form: Form, mut s: Session) needs { 
 }
 
 test "thoughts come before a reply under a schema, and the conversation goes on" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         for case in [(1u64, Form.Qwen3), (2, .Qwen35), (1, .Qwen4), (2, .Qwen4)] {
             let c = talk_config(case.0)
             c.vocab = form_tokenizer(case.1)?.pieces.len()
@@ -611,13 +611,13 @@ test "thoughts come before a reply under a schema, and the conversation goes on"
 
 @tag("slow")
 test "thoughts come before a small Qwen4's reply under a schema" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
         with_small({ engine, _broken, s => check_thinking_talk(engine, .Qwen4, mut s) catch { std.json.Bad { .. } => { fail Problem { message: "bad JSON" } }, _ => ? } })?
     }
 }
 
 test "the server and the command line keep thoughts and answers apart" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let t = form_tokenizer(.Qwen3)?
         let c = talk_config(1)
         c.vocab = t.pieces.len()

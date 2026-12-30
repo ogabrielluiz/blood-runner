@@ -135,9 +135,9 @@ priv fn talk(messages: [(str, str)], extra: str = "", limit: str = "\"max_tokens
 }
 
 priv fn ask(engine: Engine, t: Tokenizer, mut s: Session, body: str, parts: u64 = 1000) -> Completion
-    needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+    needs { blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
     let request = api_prompt(body, t, Options { capacity: s.capacity }, engine.model.config.qk_norm)?
-    let r = start_reply(t, mut request, s, std.perf.now_ns())?
+    let r = start_reply(engine, t, mut request, mut s, std.perf.now_ns())?
     let sent: u64 = 0
     api_reply(engine, t, request, move r, mut s, { _ =>
         sent += 1
@@ -212,7 +212,7 @@ priv fn check_reply(engine: Engine, request: ApiPrompt, reply: Completion, mut f
 
 // A session that keeps what it has read answers requests. Another one reads
 // everything again.
-priv fn compare_talk(engine: Engine, mut s: Session, mut fresh: Session, kind: u64, gap: f32) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+priv fn compare_talk(engine: Engine, mut s: Session, mut fresh: Session, kind: u64, gap: f32) needs { std.test.Asserts, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
     let t = byte_tokenizer()?
     let first = talk([("system", RULES), ("user", FIRST)])
     let reply = ask(engine, t, mut s, first)?
@@ -270,7 +270,7 @@ priv fn compare_talk(engine: Engine, mut s: Session, mut fresh: Session, kind: u
 }
 
 test "a session that remembers answers like one that reads everything again" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         for kind in 0..3 {
             let c = talk_config(kind)
             let f = talk_fixture(c)?
@@ -284,7 +284,7 @@ test "a session that remembers answers like one that reads everything again" {
 }
 
 test "Metal goes back to a position or a copy and reads nothing behind it" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let pool = Metal.pool()
         defer Metal.drain(pool)
         let found = Metal.acquire()
@@ -306,7 +306,7 @@ test "Metal goes back to a position or a copy and reads nothing behind it" {
 }
 
 test "a client that leaves, a full context and a failure leave a state that can be trusted" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let t = byte_tokenizer()?
         for kind in [0u64, 2u64] {
             let c = talk_config(kind)

@@ -8,7 +8,7 @@ priv fn json_request(messages: [(str, str)], schema: str, extra: str = "") -> st
 
 // These models have learned nothing, so the guide alone makes their replies
 // whole.
-priv fn check_json_talk(engine: Engine, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+priv fn check_json_talk(engine: Engine, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
     let t = byte_tokenizer()?
     let person = schema_of(PERSON)?
     let list: Vec<(str, str)> = [("system", RULES), ("user", FIRST)]
@@ -66,7 +66,7 @@ priv fn check_json_talk(engine: Engine, mut s: Session) needs { std.test.Asserts
 }
 
 // Why a request gets no reply, or nothing.
-priv fn ask_failure(engine: Engine, t: Tokenizer, mut s: Session, body: str, parts: u64) -> str needs { blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { blas.Error, std.json.Bad } {
+priv fn ask_failure(engine: Engine, t: Tokenizer, mut s: Session, body: str, parts: u64) -> str needs { blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { blas.Error, std.json.Bad } {
     try {
         let _ = ask(engine, t, mut s, body, parts)?
         ""
@@ -77,7 +77,7 @@ priv fn ask_failure(engine: Engine, t: Tokenizer, mut s: Session, body: str, par
 }
 
 test "every reply under a schema is whole and fits" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         for kind in 0..3 {
             let c = talk_config(kind)
             c.limit = 1024
@@ -91,7 +91,7 @@ test "every reply under a schema is whole and fits" {
 }
 
 test "every reply under a schema is whole and fits on Metal too" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let pool = Metal.pool()
         defer Metal.drain(pool)
         let found = Metal.acquire()

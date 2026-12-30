@@ -1,0 +1,108 @@
+namespace brunner
+
+// Apps take turns with the one session that has the model. Before a request is
+// read, the conversation in memory goes to the store, if much of it would be
+// lost, and the one that the request goes on from comes back.
+
+// Below this many tokens, reading again takes less time than it is worth to
+// write the state behind them. A request that keeps all but so many tokens of
+// the last one most likely belongs to the same conversation.
+priv const LEAST_POINT: u64 = 512
+
+/// Let a session keep other conversations in a file, up to so many bytes.
+priv fn keep_others(mut s: Session, c: Config, file: i32, bytes: u64) needs { Metal, std.Unsafe } fails { Problem } {
+    let .Some(g) = s.gpu else { return }
+    if s.capacity < LEAST_POINT { return }
+    let unit: u64 = 0
+    for part in row_extents(g, c, 0, SECTION)? { unit += part.bytes }
+    s.store = new_store(file, (unit+16383)/16384*16384, bytes)
+}
+
+// The point that knows the most tokens of a request, and how many.
+priv fn best_point(store: Store, rewinds: bool, ids: [u64]) -> (u64, u64) {
+    let best: (u64, u64) = (0, 0)
+    for i in 0..store.points.len() {
+        let held = store.points[i].ids.view_of()
+        let known = resume_point([], rewinds, held.len(), shared_prefix(held, ids), ids.len())
+        if known > best.1 { best = (i, known) }
+    }
+    best
+}
+
+// Bring the live state behind the last token, and leave the GPU without work.
+priv fn settle(engine: Engine, mut s: Session) needs { Reader, Metal, std.Unsafe } fails { Problem } {
+    let .Some(g) = s.gpu else { return }
+    let c = engine.model.config
+    if g.qwen4 is .Some(q) && engine.files is .Some(files) { return draft_settle(g, q, c, files, s.history, s.pos, mut s.ahead, mut s.timing)? }
+    let _ = small_take(g, c, mut s.lead, s.pos, .None)?
+}
+
+// Keep the live state and all copies. The start of a conversation comes last, so
+// it stays longest.
+priv fn save(engine: Engine, mut s: Session) needs { Scratch, Metal, std.Unsafe } fails { Problem } {
+    let .Some(g) = s.gpu else { return }
+    let parts = state_parts(g, s.lead.side, s.ahead.row, s.pos)
+    let places: Vec<(u64, Option<u64>)> = [(s.pos, .None)]
+    for i in 0..s.copies.len() { places.push((s.copies[i], .Some(i))) }
+    places.sort_by { a, b => b.0.cmp(a.0) }
+    for place in places {
+        if place.0 < LEAST_POINT { continue }
+        let from = in_memory(g, engine.model.config, place.0, state_extents(parts, place.1)?)?
+        save_point(mut s.store, s.history.view_of()[0..place.0], from)?
+    }
+}
+
+// Bring back the first tokens of a point. The session must have forgotten its
+// conversation.
+priv fn load(engine: Engine, mut s: Session, p: Point, tokens: u64) needs { Reader, Metal, std.Unsafe } fails { Problem } {
+    let .Some(g) = s.gpu else { return }
+    let state = state_extents(state_parts(g, s.lead.side, 0, tokens), .None)?
+    // The last rows lie in the file as they did for all tokens of the point.
+    load_point(mut s.store, p, tokens, in_memory(g, engine.model.config, p.ids.len(), move state)?)?
+    for i in 0..tokens { s.history[i] = p.ids[i] }
+    s.pos = tokens
+}
+
+/// Prepare for a request. This cannot fail: without what is lost here, the
+/// session reads more of the prompt.
+priv fn turn_to(engine: Engine, mut s: Session, ids: [u64], marks: [u64]) needs { Scratch, Reader, Metal, std.Unsafe } {
+    if s.store.users.is_empty() { return }
+    s.store.saved = Moved {}
+    s.store.loaded = Moved {}
+    s.store.trouble = ""
+    renew_points(mut s.store, ids, marks)
+    let here = known_tokens(s, ids)
+    let (at, there) = best_point(s.store, s.rewinds, ids)
+    let go = there >= here+WORTH
+    if !go && s.asked < here+LEAST_POINT { return }
+    let pool = Metal.pool()
+    defer Metal.drain(pool)
+    try { settle(engine, mut s)? } catch {
+        Problem { .. } => {
+            s.store.trouble = "a conversation could not be finished"
+            forget(mut s)
+        }
+    }
+    // It must not make room for what is written now.
+    let point: Option<Point> = if go { s.store.points.try_remove(at) } else { .None }
+    let begun = std.perf.now_ns()
+    if s.asked >= LEAST_POINT {
+        if may_write(mut s.store, Scratch.room(s.store.file), begun) {
+            try { save(engine, mut s)? } catch { Problem { .. } => { s.store.trouble = "a conversation could not be written" } }
+        } else { s.store.trouble = "a conversation is lost, because the disk is nearly full or was written to enough today" }
+    }
+    let saved = std.perf.now_ns()
+    s.store.saved.ns = saved-begun
+    let .Some(p) = move point else { return }
+    forget(mut s)
+    try { load(engine, mut s, p, there)? } catch {
+        Problem { .. } => {
+            s.store.trouble = "a conversation could not be read"
+            leave_units(mut s.store, units_of(p))
+            return
+        }
+    }
+    s.store.loaded.ns = std.perf.now_ns()-saved
+    p.used = use_now(mut s.store)
+    s.store.points.push(move p)
+}

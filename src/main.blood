@@ -161,7 +161,7 @@ priv fn load_schema(path: str) -> Schema needs { std.sys.Fs } fails { Problem, s
     }
 }
 
-priv fn run(move opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Threads, blas.Blas, std.Unsafe, Disk, Reader, Metal, Idle, TextSystem } fails { Problem, std.json.Bad, std.sys.IoError, std.os.Errno, std.Malformed, blas.Error } {
+priv fn run(move opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Threads, blas.Blas, std.Unsafe, Disk, Scratch, Reader, Metal, Idle, TextSystem } fails { Problem, std.json.Bad, std.sys.IoError, std.os.Errno, std.Malformed, blas.Error } {
     if opts.help { std.sys.Stdio.write_out(HELP)?; return }
     if opts.list {
         let models = installed_models()?
@@ -239,19 +239,33 @@ priv fn run(move opts: Options) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, 
 }
 
 priv fn execute(engine: Engine, move chat: Conversation, tok: Tokenizer, opts: Options, text: str, started: u64)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Threads, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Threads, blas.Blas, std.Unsafe, Scratch, Reader, Metal, Idle, TextSystem }
     fails { Problem, std.sys.IoError, std.Malformed, blas.Error } {
     let backend = if opts.metal { "Metal" } else { "CPU" }
     let ms = (std.perf.now_ns()-started).to_f64() / 1000000.0
     if opts.stats { std.sys.Stdio.eprintln("$backend • ${engine.model.parameters} parameters • ${ms.to_u64()} ms load • ${opts.capacity} context") }
-    if opts.port is .Some(port) { return serve(port, engine, tok, opts, mut chat.state)? }
+    if opts.port is .Some(port) {
+        let room = if opts.metal { (opts.remember ?? 4)*1000000000 } else { 0 }
+        if room > 0 {
+            try {
+                let file = open_scratch(std.sys.temp_dir())?
+                defer std.sys.Fs.close_quiet(move file)
+                keep_others(mut chat.state, engine.model.config, file.borrow().raw_fd(), room)?
+                return serve(port, engine, tok, opts, mut chat.state)?
+            } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Only one conversation is remembered, because there can be no file for others in ${std.sys.temp_dir()}") }
+                _ => ?
+            }
+        }
+        return serve(port, engine, tok, opts, mut chat.state)?
+    }
     if opts.batch { return batch(engine, tok, opts, mut chat, ms)? }
     if opts.chat { return interactive(engine, tok, opts, mut chat, ms)? }
     turn(engine, tok, opts, mut chat, text, ms)?
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, TextSystem, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live, TextSystem, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, blas.cblas.Sys, blas.cblas.Live } {
         try {
             let opts = parse_options(std.os.args())?
             if opts.schema_file is .Some(path) && !opts.help { opts.schema = .Some(load_schema(path)?) }

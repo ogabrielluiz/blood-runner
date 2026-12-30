@@ -85,25 +85,6 @@ priv fn gpu_copy(e: GpuObject, kernel: GpuObject, from: GpuObject, to: GpuObject
     dispatch(e, kernel, Args { a: count.to_u32() }, (count+127)/128, 1, 128)
 }
 
-/// Go back to the copy after at tokens. Everything else is addressed by
-/// position.
-priv fn gpu_restore(g: GpuSession, side: u64, place: u64, at: u64) needs { Metal } fails { Problem } {
-    let .Some(b) = g.hybrid else { return }
-    let pool = Metal.pool()
-    defer Metal.drain(pool)
-    let work = gpu_command(g.queue)?
-    gpu_copy(work.1, g.kernel.copy, b.saved[place].ring, b.ring, 0, b.ring_len)
-    gpu_copy(work.1, g.kernel.copy, b.saved[place].memory, gpu_memory(b, side), 0, b.memory_len)
-    if g.qwen4 is .Some(q) {
-        gpu_copy(work.1, g.kernel.copy, q.ple.saved[place], q.ple.ring, 0, 10*8192)
-        if q.draft is .Some(d) { gpu_copy(work.1, g.kernel.copy, d.saved[place], q.streams, 0, 8192) }
-    }
-    if g.sparse is .Some(a) && a.index is .Some(s) {
-        for i in 0..s.weights.len() { gpu_copy(work.1, g.kernel.copy, s.tails[place], s.raw, i*4*128, 4*128, .Some(raw_pool(i, at))) }
-    }
-    complete_gpu(work.0, work.1)?
-}
-
 // The memory on one of the two sides.
 priv fn gpu_memory(b: GpuHybrid, side: u64) -> GpuObject {
     if side == 0 { b.memory } else { b.spare ?? b.memory }

@@ -57,3 +57,8 @@ priv fn hybrid_config(j: std.json.Cursor, nested: bool, head_dim: u64, layers: u
 priv fn rotary_width(c: Config) -> u64 {
     if c.hybrid is .Some(h) { h.rotary } else { c.head_dim }
 }
+
+// How many layers have keys and values. The others are recurrent.
+priv fn attention_layers(c: Config) -> u64 {
+    if c.hybrid is .Some(h) { c.layers/h.interval } else { c.layers }
+}

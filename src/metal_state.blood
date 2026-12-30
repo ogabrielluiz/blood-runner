@@ -1,0 +1,85 @@
+namespace brunner
+
+// What a conversation has in the GPU's memory: keys and values for each of its
+// tokens, and the recurrent state behind the last one. The session also keeps
+// copies of that state behind some earlier tokens.
+
+// A part of the recurrent state, in floats. It has one place in the live state
+// and another in every copy.
+priv struct StatePart {
+    priv live: GpuObject
+    priv at: u64 = 0
+    priv copies: Vec<GpuObject>
+    priv from: u64 = 0
+    priv count: u64
+}
+
+// All parts of the state behind pos tokens. A small model has its memory on one
+// of two sides, and Qwen4 has what its last layer left in a row of the streams.
+priv fn state_parts(g: GpuSession, side: u64, row: u64, pos: u64) -> Vec<StatePart> {
+    let .Some(b) = g.hybrid else { return [] }
+    let parts: Vec<StatePart> = [
+        StatePart { live: b.ring, copies: b.saved.map({ copy => copy.ring }), count: b.ring_len }
+        StatePart { live: gpu_memory(b, side), copies: b.saved.map({ copy => copy.memory }), count: b.memory_len }
+    ]
+    if g.qwen4 is .Some(q) {
+        parts.push(StatePart { live: q.ple.ring, copies: q.ple.saved.clone(), count: 10*8192 })
+        if q.draft is .Some(d) { parts.push(StatePart { live: q.streams, at: row*8192, copies: d.saved.clone(), count: 8192 }) }
+    }
+    if g.sparse is .Some(a) && a.index is .Some(s) {
+        for i in 0..s.weights.len() { parts.push(StatePart { live: s.raw, at: raw_pool(i, pos), copies: s.tails.clone(), from: i*4*128, count: 4*128 }) }
+    }
+    move parts
+}
+
+/// Go back to the copy after at tokens. Everything else is addressed by
+/// position.
+priv fn gpu_restore(g: GpuSession, side: u64, place: u64, at: u64) needs { Metal } fails { Problem } {
+    let pool = Metal.pool()
+    defer Metal.drain(pool)
+    let work = gpu_command(g.queue)?
+    for p in state_parts(g, side, 0, at) { gpu_copy(work.1, g.kernel.copy, p.copies[place], p.live, p.from, p.count, .Some(p.at)) }
+    complete_gpu(work.0, work.1)?
+}
+
+priv fn extent(buffer: GpuObject, at: u64, bytes: u64) -> Extent needs { Metal, std.Unsafe } fails { Problem } {
+    Extent { start: gpu_range(buffer, at, bytes)?, bytes }
+}
+
+// Where the live state is, or the copy in a place.
+priv fn state_extents(parts: Vec<StatePart>, place: Option<u64>) -> Vec<Extent> needs { Metal, std.Unsafe } fails { Problem } {
+    let found: Vec<Extent> = []
+    for p in parts {
+        found.push(if place is .Some(k) { extent(p.copies[k], 4*p.from, 4*p.count)? } else { extent(p.live, 4*p.at, 4*p.count)? })
+    }
+    move found
+}
+
+// Where the keys and values of n tokens are, and what the index has of them. The
+// first token must begin a pool.
+priv fn row_extents(g: GpuSession, c: Config, first: u64, n: u64) -> Vec<Extent> needs { Metal, std.Unsafe } fails { Problem } {
+    let found: Vec<Extent> = []
+    let layers = attention_layers(c)
+    let .Some(a) = g.sparse else {
+        let row = 2*c.kv_heads*c.head_dim
+        for k in 0..layers { for b in [g.keys, g.values] { found.push(extent(b, (k*g.capacity+first)*row, n*row)?) } }
+        return move found
+    }
+    if g.qwen4 is .Some(q) && q.draft.is_some() { layers += 1 }
+    for k in 0..layers {
+        found.push(extent(a.pools, (k*((g.capacity+3)/4)+first/4)*POOL_BYTES, ((first+n+3)/4-first/4)*POOL_BYTES)?)
+        if a.index is .Some(s) { found.push(extent(s.pooled, (k*(g.capacity/4)+first/4)*128, ((first+n)/4-first/4)*128)?) }
+    }
+    move found
+}
+
+// Where the first tokens of a conversation are, with the state behind them.
+priv fn in_memory(g: GpuSession, c: Config, tokens: u64, move state: Vec<Extent>) -> InMemory needs { Metal, std.Unsafe } fails { Problem } {
+    let rows: Vec<Vec<Extent>> = []
+    let first: u64 = 0
+    while first < tokens {
+        rows.push(row_extents(g, c, first, std.num.min(SECTION, tokens-first))?)
+        first += SECTION
+    }
+    InMemory { rows: move rows, state: move state }
+}

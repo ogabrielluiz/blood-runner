@@ -1,0 +1,459 @@
+namespace brunner
+
+// A reply of three tokens. The last one is what the block has guessed, if there
+// is a guess.
+priv fn small_reply(engine: Engine, mut s: Session, mut talk: Vec<u64>) needs { blas.Blas, std.Unsafe, Reader, Metal } fails { Problem, blas.Error } {
+    for i in 0..3 {
+        let id = if i == 2 { s.ahead.guess ?? 5 } else { 100+i }
+        forward(engine, mut s, [id])?
+        talk.push(id)
+    }
+}
+
+// Everything here compares bits. An answer must not depend on whether the
+// session had another conversation in the meantime.
+@tag("slow")
+test "a small Qwen4 comes back to a conversation as if it had never left" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        for guess in [true, false] {
+            with_small({ engine, _broken, s =>
+                let file = open_scratch(std.sys.temp_dir())?
+                defer std.sys.Fs.close_quiet(move file)
+                let guessing = small_guesses(s)?
+                for count in [701u64, 2310] {
+                    let ways: Vec<WentOn> = []
+                    for leaves in [false, true] {
+                        forget(mut s)
+                        s.store = Store {}
+                        if leaves { keep_others(mut s, engine.model.config, file.borrow().raw_fd(), 2000000000)? }
+                        let talk = small_tokens(count, 21)
+                        assert read_prompt(engine, mut s, Prompt { ids: talk.clone(), marks: [100, 301, count-5] })? == 0
+                        small_reply(engine, mut s, mut talk)?
+                        assert s.ahead.behind == if guessing { 1 } else { 0 }
+                        let known = talk.len()
+                        talk.append_copy(small_tokens(60, 23))
+                        let next = Prompt { ids: move talk, marks: [100, 301, known+55] }
+                        if leaves {
+                            let other = Prompt { ids: small_tokens(400, 22), marks: [395] }
+                            turn_to(engine, mut s, other.ids, other.marks)
+                            assert read_prompt(engine, mut s, other)? == 0
+                            spoil_small(s, 0)?
+                            turn_to(engine, mut s, next.ids, next.marks)
+                        }
+                        ways.push(goes_on(engine, mut s, next, known)?)
+                    }
+                    assert ways_differ(ways[0], ways[1], guessing) == 0
+                }
+            }, guess)?
+        }
+    }
+}
+
+// The marks lie before, on and behind the ends of units and pools. From 2,048
+// tokens on, the index decides what a token sees.
+@tag("slow")
+test "a request that parts from an earlier conversation goes on from the nearest point in the file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let file = open_scratch(std.sys.temp_dir())?
+            defer std.sys.Fs.close_quiet(move file)
+            keep_others(mut s, engine.model.config, file.borrow().raw_fd(), 2000000000)?
+            let other = Prompt { ids: small_tokens(400, 22), marks: [395] }
+            for marks in [[512u64, 641, 770], [515, 767, 1024], [514, 769, 1025], [2047, 2304, 2563]] {
+                let ids = small_tokens(marks[2]+100, marks[0])
+                forget(mut s)
+                assert read_prompt(engine, mut s, Prompt { ids: ids.clone(), marks: marks.to_vec() })? == 0
+                for mark in marks {
+                    turn_to(engine, mut s, other.ids, other.marks)
+                    assert known_tokens(s, other.ids) == 0 && read_prompt(engine, mut s, other)? == 0
+                    spoil_small(s, 0)?
+                    let next = ids.slice(0, mark+3)
+                    next.append_copy(small_tokens(120, mark))
+                    let p = Prompt { ids: move next, marks: [mark+100] }
+                    turn_to(engine, mut s, p.ids, p.marks)
+                    assert known_tokens(s, p.ids) == mark && count_right(s.store)
+                    assert reads_differ(engine, mut s, p.ids, p.marks, mark)? == 0
+                }
+            }
+        })?
+    }
+}
+
+// Its first tokens are the system message, which other conversations may share.
+@tag("slow")
+test "the start of a conversation is the last of it to leave the file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let file = open_scratch(std.sys.temp_dir())?
+            defer std.sys.Fs.close_quiet(move file)
+            keep_others(mut s, engine.model.config, file.borrow().raw_fd(), 2000000000)?
+            // 400 tokens are not worth a point.
+            let ids = small_tokens(2000, 24)
+            let _ = read_prompt(engine, mut s, Prompt { ids: ids.slice(0, 1000), marks: [400, 700, 995] })?
+            let _ = read_prompt(engine, mut s, Prompt { ids: move ids, marks: [400, 1500, 1995] })?
+            assert s.copies == [400, 1500, 1995]
+            turn_to(engine, mut s, [], [])
+            let points = s.store.points.map({ p => (p.used, p.ids.len()) })
+            points.sort_by { a, b => a.0.cmp(b.0) }
+            assert points.map({ p => p.1 }) == [2000, 1995, 1500]
+            // Nothing is there twice, and the session keeps what it has.
+            turn_to(engine, mut s, [], [])
+            assert s.store.points.len() == 3 && s.pos == 2000 && count_right(s.store)
+            // A request that the session can answer from memory renews the point
+            // at its mark. Until now, the one used last is that of 1,500 tokens.
+            let next = s.history.slice(0, 1998)
+            next[1997] = (next[1997]+1)%512
+            turn_to(engine, mut s, next, [1995])
+            let last = s.store.points.find({ p => p.ids.len() == 1995 })
+            assert last is .Some(p) && s.store.points.all({ other => other.used <= p.used })
+        })?
+    }
+}
+
+// Five conversations take turns in any order. Three of them begin with one
+// system message, and two with another one. Return how often one came back from
+// the file.
+priv fn compare_turns(engine: Engine, mut s: Session, mut fresh: Session, whole: bool) -> u64
+    needs { std.test.Asserts, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+    let t = byte_tokenizer()?
+    let rng = std.rand.seeded(5)
+    let talks: Vec<Vec<(str, str)>> = []
+    for i in 0..5 {
+        let rules = ""
+        for _ in 0..8 { rules.push(if i < 3 { RULES } else { FIRST }) }
+        talks.push([("system", move rules)])
+    }
+    // Every state that the session has had after a reply.
+    let had: Vec<(Vec<u64>, Vec<u64>)> = []
+    let found: u64 = 0
+    for _ in 0..25 {
+        let i = rng.below(5)
+        let text = "${rng.below(1000000000)}"
+        for _ in 0..1+rng.below(4) { text.push(SECOND) }
+        talks[i].push(("user", move text))
+        let request = api_prompt(talk(talks[i]), t, Options { capacity: s.capacity }, engine.model.config.qk_norm)?
+        let ids = request.prompt.ids.view_of()
+        let best: u64 = 0
+        for state in had { best = std.num.max(best, resume_point(state.1, s.rewinds, state.0.len(), shared_prefix(state.0, ids), ids.len())) }
+        let here = known_tokens(s, ids)
+        let reply = ask(engine, t, mut s, talk(talks[i]))?
+        assert count_right(s.store) && reply.cached_tokens >= here
+        if reply.cached_tokens > here { found += 1 }
+        // Only what is not worth a place in the file is read again.
+        if whole { assert reply.cached_tokens+LEAST_POINT+8 > best }
+        check_reply(engine, request, reply, mut fresh, UNITS_GAP)?
+        fetch_scores(mut s)
+        assert max_difference(s.logits, fresh.logits) < UNITS_GAP
+        talks[i].push(("assistant", reply.text.clone()))
+        had.push((s.history.slice(0, s.pos), s.copies.clone()))
+    }
+    found
+}
+
+test "small models answer the same when conversations take turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let _ = kernel_bench()?
+        for kind in 0..3 {
+            let c = talk_config(kind)
+            c.limit = 4096
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let fresh = session(c, 4096, true)?
+            fresh.gpu = .Some(gpu_session(src.clone(), c, 4096)?)
+            // Room for all of them, and for about two.
+            for units in [400u64, 16] {
+                let file = open_scratch(std.sys.temp_dir())?
+                defer std.sys.Fs.close_quiet(move file)
+                let s = session(c, 4096, true)?
+                s.gpu = .Some(gpu_session(src.clone(), c, 4096)?)
+                keep_others(mut s, c, file.borrow().raw_fd(), 1)?
+                keep_others(mut s, c, file.borrow().raw_fd(), units*s.store.unit)?
+                let found = compare_turns(engine, mut s, mut fresh, units == 400)?
+                std.test.assert_msg(found > if units == 400 { 12 } else { 4 }, "kind $kind, $units units: $found came back")
+            }
+        }
+    }
+}
+
+// The disk still writes, but nothing can be read.
+priv layer LostFile: Reader {
+    fn copy(_file: i32, _pieces: [Piece]) fails { Problem } { fail Problem { message: "the disk is gone" } }
+    fn expect(_file: i32, _at: u64, _bytes: u64) {}
+}
+
+priv layer FullDisk: Scratch {
+    fn write(_file: i32, _pieces: [Piece]) fails { Problem } { fail Problem { message: "nobody should write here" } }
+    fn room(_file: i32) -> u64 { LEAST_FREE-1 }
+}
+
+test "trouble with the file costs time and nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let _ = kernel_bench()?
+        let t = byte_tokenizer()?
+        for kind in [0u64, 2] {
+            let c = talk_config(kind)
+            c.limit = 4096
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let file = open_scratch(std.sys.temp_dir())?
+            defer std.sys.Fs.close_quiet(move file)
+            let s = session(c, 4096, true)?
+            s.gpu = .Some(gpu_session(src.clone(), c, 4096)?)
+            let asked: Vec<str> = []
+            let whole: Vec<Vec<u64>> = []
+            for name in ["One", "Two", "Three"] {
+                let text = "$name."
+                for _ in 0..12 { text.push(SECOND) }
+                let body = talk([("user", text)])
+                forget(mut s)
+                whole.push(ask(engine, t, mut s, body)?.output_ids.clone())
+                asked.push(move body)
+            }
+            forget(mut s)
+            keep_others(mut s, c, file.borrow().raw_fd(), 100000000)?
+
+            // The first conversation cannot be written, so it is lost, except for
+            // what all have in common: some models have a system message of their own.
+            assert ask(engine, t, mut s, asked[0])?.output_ids == whole[0]
+            provide { BrokenScratch } {
+                let reply = ask(engine, t, mut s, asked[1])?
+                assert reply.output_ids == whole[1] && s.store.points.is_empty() && units_used(s.store) == 0
+                assert s.store.trouble == "a conversation could not be written"
+            }
+            assert ask(engine, t, mut s, asked[0])?.cached_tokens < 100 && s.store.trouble.is_empty()
+            // The second one was written, but it cannot be read.
+            let points = s.store.points.len()
+            assert points > 0
+            provide { LostFile } {
+                let reply = ask(engine, t, mut s, asked[1])?
+                assert reply.output_ids == whole[1] && reply.cached_tokens == 0 && count_right(s.store)
+                assert s.store.trouble == "a conversation could not be read"
+            }
+            // The one that went wrong is gone, and the first one is there.
+            let again = ask(engine, t, mut s, asked[0])?
+            assert again.output_ids == whole[0] && again.cached_tokens > 900
+
+            // Nor does a disk that is nearly full take anything.
+            let units = units_used(s.store)
+            provide { FullDisk } { assert ask(engine, t, mut s, asked[1])?.output_ids == whole[1] && units_used(s.store) <= units }
+            assert s.store.trouble == "a conversation is lost, because the disk is nearly full or was written to enough today"
+            assert ask(engine, t, mut s, asked[0])?.cached_tokens > 900
+
+            // Who wants everything read again does not take it from others, and
+            // nothing comes from the file for it.
+            for _ in 0..2 {
+                let fresh = ask(engine, t, mut s, asked[2].replace("{\"max_tokens\"", "{\"cache_prompt\":false,\"max_tokens\""))?
+                assert fresh.output_ids == whole[2] && fresh.cached_tokens == 0 && s.store.loaded.bytes == 0 && count_right(s.store)
+                assert ask(engine, t, mut s, asked[0])?.cached_tokens > 900 && s.store.loaded.bytes > 0
+            }
+
+            // After a failure the session has nothing that could be lost.
+            forget(mut s)
+            provide { FullDisk } { turn_to(engine, mut s, [], []) }
+            assert s.store.trouble.is_empty()
+        }
+    }
+}
+
+// The guess that came true is the last token of a reply. To take it in, the
+// program reads the weights once more.
+@tag("slow")
+test "a conversation that cannot be finished is forgotten" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            if !small_guesses(s)? { std.test.skip("no early writes") }
+            let file = open_scratch(std.sys.temp_dir())?
+            defer std.sys.Fs.close_quiet(move file)
+            keep_others(mut s, engine.model.config, file.borrow().raw_fd(), 2000000000)?
+            let talk = small_tokens(700, 21)
+            let _ = read_prompt(engine, mut s, Prompt { ids: talk.clone(), marks: [695] })?
+            small_reply(engine, mut s, mut talk)?
+            assert s.ahead.behind == 1
+            provide { LostFile } { turn_to(engine, mut s, small_tokens(700, 22), []) }
+            assert s.pos == 0 && s.store.points.is_empty() && units_used(s.store) == 0
+            assert s.store.trouble == "a conversation could not be finished"
+        })?
+    }
+}
+
+// Its tokens stand at other angles than those of words. They are for the
+// pictures of the last prompt only, so they have to come back as well.
+test "a small model still knows a picture after another conversation" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        if !can_see() { std.test.skip("no GPU with matrix units") }
+        let v = small_eyes()
+        with_encoder(v, { path =>
+            let pool = Metal.pool()
+            defer Metal.drain(pool)
+            for kind in 0..3 {
+                let c = talk_config(kind)
+                c.limit = 1024
+                let f = talk_fixture(c)?
+                let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+                let engine = Engine { model: model_from_source(src, c)?, vision: .Some(read_vision(path)?) }
+                defer close_eyes(engine)
+                let file = open_scratch(std.sys.temp_dir())?
+                defer std.sys.Fs.close_quiet(move file)
+                let s = session(c, 1024, true)?
+                s.gpu = .Some(gpu_session(move src, c, 1024)?)
+                keep_others(mut s, c, file.borrow().raw_fd(), 100000000)?
+                let sizes: Vec<Shown> = [shown_at(0, 3, 5, 1, 0), shown_at(0, 9, 12, 2, 1)]
+                let first = mixed_prompt([90, 600], [sizes[0]], 250)
+                let other = mixed_prompt([40, 500], [sizes[1]], 250)
+                other.ids[0] = 99
+                let more = mixed_prompt([90, 650], [sizes[0]], 250)
+                // Each prompt with the picture that is new in it.
+                for step in [(move first, 0u64, 0u64), (move other, 1, 0), (move more, 2, 705)] {
+                    let pictures: Vec<Picture> = []
+                    let rows: Vec<Vec<f32>> = []
+                    for i in 0..2 {
+                        let p = opened_picture(sizes[i].rows, sizes[i].cols, sizes[i].tag)
+                        for shown in step.0.pictures { if shown.index == i { rows.push(plain_see(v, p.pixels, p.rows, p.cols)?) } }
+                        if step.1 != i { p.pixels = [] }
+                        pictures.push(move p)
+                    }
+                    turn_to(engine, mut s, step.0.ids, [])
+                    assert read_prompt(engine, mut s, step.0, pictures)? == step.2
+                    assert max_difference(s.logits, plain_read(engine.model, step.0, rows)?) < UNITS_GAP
+                }
+            }
+        })?
+    }
+}
+
+// A session with a small model without recurrent layers, and a file with so many
+// units.
+priv fn with_talker(units: u64, work: (Engine, Tokenizer, mut Session) -> () fails E)
+    needs { std.sys.Host, std.test.Asserts, Metal, TextSystem, std.Unsafe } fails { Problem, std.sys.IoError, E } {
+    let pool = Metal.pool()
+    defer Metal.drain(pool)
+    let _ = kernel_bench()?
+    let c = talk_config(0)
+    c.limit = 4096
+    let f = talk_fixture(c)?
+    let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+    let engine = Engine { model: model_from_source(src, c)? }
+    let file = open_scratch(std.sys.temp_dir())?
+    defer std.sys.Fs.close_quiet(move file)
+    let s = session(c, 4096, true)?
+    s.gpu = .Some(gpu_session(move src, c, 4096)?)
+    keep_others(mut s, c, file.borrow().raw_fd(), 1)?
+    keep_others(mut s, c, file.borrow().raw_fd(), units*s.store.unit)?
+    work(engine, byte_tokenizer()?, mut s)?
+}
+
+test "nothing moves for a few tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_talker(100, { engine, _t, s =>
+            let ids = small_tokens(2000, 24).map({ id => id%250 })
+            let _ = read_prompt(engine, mut s, Prompt { ids: ids.slice(0, 1000) })?
+            // The next one keeps all but 511 tokens, and then all but 512.
+            for item in [(489u64, 0u64), (488, 1)] {
+                let next = ids.slice(0, item.0)
+                next.append_copy(small_tokens(400, item.0).map({ id => (id+1)%250 }))
+                next[item.0] = (ids[item.0]+1)%250
+                turn_to(engine, mut s, next, [])
+                assert s.store.points.len() == item.1 && s.pos == 1000
+            }
+            // The file knows 63 tokens more than the session, and then 64.
+            for item in [(937u64, false), (936, true)] {
+                forget(mut s)
+                let _ = read_prompt(engine, mut s, Prompt { ids: ids.slice(0, item.0) })?
+                turn_to(engine, mut s, ids, [])
+                assert (s.store.loaded.bytes > 0) == item.1 && s.pos == if item.1 { 1000 } else { 937 }
+            }
+        })?
+    }
+}
+
+// In the next request the reply often looks different, for example without its
+// thoughts. That happens in every turn, and nobody comes back to it.
+test "a reply alone is not worth a place in the file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_talker(100, { engine, _t, s =>
+            let ids = small_tokens(2000, 24).map({ id => id%250 })
+            let _ = read_prompt(engine, mut s, Prompt { ids: ids.slice(0, 1000) })?
+            forward(engine, mut s, ids.view_of()[1000..1900])?
+            let next = ids.slice(0, 1000)
+            next.append_copy(small_tokens(400, 25).map({ id => (id+1)%250 }))
+            next[1000] = (ids[1000]+1)%250
+            turn_to(engine, mut s, next, [])
+            assert s.store.points.is_empty() && s.pos == 1900
+            // The first conversation is worth it, and the short question after
+            // it is not.
+            turn_to(engine, mut s, [], [])
+            assert s.store.points.len() == 1
+            let _ = read_prompt(engine, mut s, Prompt { ids: small_tokens(300, 26).map({ id => id%250 }) })?
+            forward(engine, mut s, ids.view_of()[0..900])?
+            turn_to(engine, mut s, ids, [])
+            assert s.store.points.len() == 1 && s.pos == 1900 && s.store.saved.bytes == 0
+        })?
+    }
+}
+
+test "a small context works without a file" {
+    provide { std.sys.Host, Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let _ = kernel_bench()?
+        let c = talk_config(0)
+        let f = talk_fixture(c)?
+        let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+        let s = session(c, SECTION-1, true)?
+        s.gpu = .Some(gpu_session(move src, c, SECTION-1)?)
+        keep_others(mut s, c, -1, 100000000)?
+        assert s.store.users.is_empty()
+    }
+}
+
+test "the conversation that comes back does not make room for the one that leaves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        // 1,000 tokens take four units.
+        with_talker(6, { engine, _t, s =>
+            let first = small_tokens(1100, 1).map({ id => id%250 })
+            let other = small_tokens(1100, 2).map({ id => id%250 })
+            let _ = read_prompt(engine, mut s, Prompt { ids: first.slice(0, 1000) })?
+            turn_to(engine, mut s, other, [])
+            let _ = read_prompt(engine, mut s, Prompt { ids: other.slice(0, 1000) })?
+            turn_to(engine, mut s, first, [])
+            assert s.pos == 1000 && known_tokens(s, first) == 1000 && s.store.points.len() == 1 && count_right(s.store)
+        })?
+    }
+}
+
+test "a conversation that came back outlives one that waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        // Room for two.
+        with_talker(8, { engine, _t, s =>
+            let talks: Vec<Vec<u64>> = []
+            for seed in 1u64..4 { talks.push(small_tokens(1000, seed).map({ id => id%250 })) }
+            for i in [0u64, 1] {
+                turn_to(engine, mut s, talks[i], [])
+                let _ = read_prompt(engine, mut s, Prompt { ids: talks[i].clone() })?
+            }
+            turn_to(engine, mut s, talks[0], [])
+            let _ = read_prompt(engine, mut s, Prompt { ids: talks[2].clone() })?
+            turn_to(engine, mut s, [], [])
+            assert s.store.points.len() == 2 && best_point(s.store, true, talks[0]).1 == 998 && best_point(s.store, true, talks[1]).1 == 0
+        })?
+    }
+}
+
+// The client leaves, so the token after the last one is on its way already.
+test "a step that the GPU has started ends before a conversation moves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_talker(100, { engine, t, s =>
+            let long = talk([("user", SECOND.repeat(8))], "", "\"max_tokens\":40,")
+            let left: Option<Completion> = try ask(engine, t, mut s, long, 3)
+            assert left.is_none() && s.lead.next.is_some()
+            turn_to(engine, mut s, [], [])
+            assert s.lead.next.is_none() && s.store.points.len() == 1
+        })?
+    }
+}

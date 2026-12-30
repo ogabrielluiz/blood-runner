@@ -7,7 +7,7 @@ priv fn posted(body: str, lines: str = "") -> str {
 // Send a request over a real connection and return the whole answer. A client
 // that `ends` closes its sending side after that.
 priv fn served(engine: Engine, t: Tokenizer, opts: Options, mut s: Session, request: str, ends: bool = false) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Scratch, Reader, Metal, Idle, TextSystem } fails { std.sys.IoError } {
     let listener = http.listen(0)?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
@@ -27,7 +27,7 @@ priv fn served(engine: Engine, t: Tokenizer, opts: Options, mut s: Session, requ
 }
 
 test "a picture that cannot be read is refused before the reply begins" {
-    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         if !can_see() { std.test.skip("no GPU with matrix units") }
         with_seer({ engine, t, f, _dir =>
             let s = seer_session(engine, f)?
@@ -62,7 +62,7 @@ test "a page is from this Mac or belongs to an app, or else it may not ask" {
 }
 
 test "an app that is made like a web page can read every answer" {
-    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let c = talk_config(0)
         let f = talk_fixture(c)?
         let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
@@ -106,7 +106,7 @@ test "an app that is made like a web page can read every answer" {
 }
 
 test "apps learn that a conversation is too long" {
-    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let c = talk_config(0)
         let f = talk_fixture(c)?
         let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
@@ -134,7 +134,7 @@ test "apps learn that a conversation is too long" {
 }
 
 test "a client that has gone before its turn costs no work" {
-    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let c = talk_config(0)
         let f = talk_fixture(c)?
         let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
@@ -173,7 +173,7 @@ priv fn in_chunks(body: str, size: u64) -> str {
 }
 
 test "the body of a request can come in chunks" {
-    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let c = talk_config(0)
         let f = talk_fixture(c)?
         let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
@@ -264,7 +264,7 @@ test "a page hears why its request took too long" {
 }
 
 test "a server that cannot start its second thread says so" {
-    provide { std.sys.Host, std.sys.Threads.Denied, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.sys.Threads.Denied, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let c = talk_config(0)
         let f = talk_fixture(c)?
         let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
@@ -276,7 +276,7 @@ test "a server that cannot start its second thread says so" {
 }
 
 test "an error looks the same in every reply" {
-    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let c = talk_config(0)
         let f = talk_fixture(c)?
         let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
@@ -289,5 +289,38 @@ test "an error looks the same in every reply" {
         assert whole.starts_with("HTTP/1.1 500 ") && whole.ends_with("\r\n\r\n$object")
         let parts = served(engine, byte_tokenizer()?, Options { capacity: 512 }, mut s, posted(json_request([("user", "Hi")], stuck, ",\"stream\":true")))?
         assert parts.starts_with("HTTP/1.1 200 ") && parts.ends_with("\n\ndata: $object\n\ndata: [DONE]\n\n")
+    }
+}
+
+test "a server says how much conversations moved when they took turns" {
+    provide { std.sys.Host, std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, Idle, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+        provide { std.sys.Stdio.Capture } {
+            let pool = Metal.pool()
+            defer Metal.drain(pool)
+            let _ = kernel_bench()?
+            let c = talk_config(0)
+            c.limit = 2048
+            let f = talk_fixture(c)?
+            let src = Source { data: f.data.view_of(), index: move f.index, inspect: false }
+            let engine = Engine { model: model_from_source(src, c)? }
+            let s = session(c, 2048, true)?
+            s.gpu = .Some(gpu_session(move src, c, 2048)?)
+            let file = open_scratch(std.sys.temp_dir())?
+            defer std.sys.Fs.close_quiet(move file)
+            keep_others(mut s, c, file.borrow().raw_fd(), 100000000)?
+            let said: Vec<str> = []
+            for name in ["One", "Two", "One", "One"] {
+                let whole = served(engine, byte_tokenizer()?, Options { capacity: 2048, stats: true }, mut s, posted(talk([("user", "$name.${SECOND.repeat(18)}")])))?
+                assert whole.starts_with("HTTP/1.1 200 ")
+                let lines = std.sys.Stdio.Capture.stderr_text()?.split("\n").filter({ line => line.starts_with("Conversations") })
+                said.push(std.text.join(lines, "\n"))
+                std.sys.Stdio.Capture.clear_stderr()
+            }
+            // 1,500 tokens with 1,024 bytes each, first out and then in. The
+            // last request goes on from what is in memory.
+            assert said[0].is_empty() && said[3].is_empty()
+            assert said[1].starts_with("Conversations • 2 MB written in ") && !std.text.contains(said[1], "read")
+            assert said[2].starts_with("Conversations • 2 MB written in ") && std.text.contains(said[2], " ms • 2 MB read in ")
+        }
     }
 }

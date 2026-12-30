@@ -667,6 +667,34 @@ def check_thinking(port):
     print("Passed thoughts before texts, JSON and calls, and their limits")
 
 
+def check_turns(port, log):
+    """Two conversations take turns, and none of them is read again."""
+    towns = ["Porto", "Lima"]
+    codes = ["4711", "8246"]
+    talks = []
+    for town, code in zip(towns, codes, strict=True):
+        notes = [f"Note {i} from {town}: the tram was on time." for i in range(60)]
+        notes[20] = f"The code of the door in {town} is {code}."
+        talks.append([{"role": "user", "content": "\n".join(notes)}])
+        talks[-1].append({"role": "assistant", "content": "I have read the notes."})
+    for turn in range(2):
+        for i, talk in enumerate(talks):
+            question = f"What is the code of the door in {towns[i]}?"
+            talk.append({"role": "user", "content": question})
+            reply = request(port, {"messages": talk, "max_tokens": 40})
+            text = reply["choices"][0]["message"]["content"]
+            assert codes[i] in text, text
+            talk.append({"role": "assistant", "content": text})
+            usage = reply["usage"]
+            known = usage["prompt_tokens_details"]["cached_tokens"]
+            assert known < 100 if turn == 0 else known > 700, (turn, i, usage)
+            moved = next_line(log)
+            told = moved.startswith("Conversations • ") and "read in" in moved
+            assert told == (turn == 1), moved
+            while "ms first token" not in moved:
+                moved = next_line(log)
+
+
 def check_names(port, log):
     names = [m["id"] for m in request(port, path="/v1/models")["data"]]
     assert names == ["small", "default_model"]
@@ -886,6 +914,9 @@ if __name__ == "__main__":
         check_connections(port)
     with server(exe, "--alias", "small,default_model", "--stats") as (port, log):
         check_names(port, log)
+    if args.metal:
+        with server(exe, "--stats", size=4096) as (port, log):
+            check_turns(port, log)
     if thinks:
         with server(exe, "--think", "high", size=2048) as (port, _):
             check_thinking(port)

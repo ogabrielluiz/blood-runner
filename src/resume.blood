@@ -105,6 +105,8 @@ priv fn plan_copies(copies: Vec<u64>, marks: Vec<u64>, from: u64) -> Vec<Save> {
 /// left the state half written.
 priv fn forget(mut s: Session) {
     s.pos = 0
+    s.asked = 0
+    cut_live(mut s.store, 0)
     for i in 0..s.copies.len() { s.copies[i] = 0 }
     s.ahead = Ahead {}
     ring_forget(mut s.experts)
@@ -128,6 +130,7 @@ priv fn resume(mut s: Session, ids: [u64]) -> u64 needs { Metal } fails { Proble
     for i in 0..s.copies.len() { if s.copies[i] > shared { s.copies[i] = 0 } }
     // A guess was about the old conversation.
     if from == s.pos { s.ahead.guess = .None } else { s.ahead = Ahead {} }
+    cut_live(mut s.store, from)
     s.pos = from
     from
 }
@@ -153,6 +156,7 @@ priv fn read_prompt(engine: Engine, mut s: Session, p: Prompt, pictures: Vec<Pic
     defer Metal.drain(pool)
     let seen = see_new(engine, mut s, p.pictures, pictures, from)?
     forward(engine, mut s, p.ids.view_of()[from..p.ids.len()], saves, seen)?
+    s.asked = p.ids.len()
     from
 }
 

@@ -32,6 +32,9 @@ priv struct Session {
     // Without recurrent layers a session can go back to any position.
     priv pos: u64 = 0
     priv history: Vec<u64> = []
+    // The length of the last prompt, as far as it is still there.
+    priv asked: u64 = 0
+    priv store: Store = Store {}
     priv rewinds: bool
     priv copies: Vec<u64> = []
     // The pictures of the last prompt. The GPU's table of angles is for them.
@@ -62,8 +65,7 @@ priv fn session(c: Config, capacity: u64, metal: bool = false, places: u64 = COP
     if c.qwen4 && !metal { fail Problem { message: "Qwen4-35B-A3B requires --metal" } }
     let longest = std.num.min(c.limit, MOST_CONTEXT)
     if capacity == 0 || capacity > longest { fail Problem { message: "the context of this model can have between 1 and $longest tokens" } }
-    let full = if c.hybrid is .Some(h) { c.layers/h.interval } else { c.layers }
-    let cache_elements = capacity * full * c.kv_heads * c.head_dim
+    let cache_elements = capacity * attention_layers(c) * c.kv_heads * c.head_dim
     let small = metal && !c.qwen4
     if small { small_check(c)? }
     // On the GPU, small models keep half floats. Qwen4 has four bits for each

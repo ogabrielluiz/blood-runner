@@ -679,7 +679,7 @@ test "a call can always go on or end, and its arguments fit" (seed: u64) {
 }
 
 // These models have learned nothing, so the guide alone makes their calls whole.
-priv fn check_call_talk(engine: Engine, t: Tokenizer, mut s: Session, runs: u64) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+priv fn check_call_talk(engine: Engine, t: Tokenizer, mut s: Session, runs: u64) needs { std.test.Asserts, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
     let plan = schema_of(PLAN)?
     let settings = ",\"tools\":[${tool("plan", PLAN)}],\"tool_choice\":\"required\""
     let names: Vec<str> = []
@@ -722,7 +722,7 @@ priv fn call_config(form: Form, t: Tokenizer) -> Config {
 }
 
 test "every call is whole and fits" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         for form in [Form.Qwen2, Form.Qwen4] {
             let t = form_tokenizer(form)?
             let c = call_config(form, t)
@@ -737,7 +737,7 @@ test "every call is whole and fits" {
 }
 
 test "every call is whole and fits on Metal too" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let pool = Metal.pool()
         defer Metal.drain(pool)
         let found = Metal.acquire()

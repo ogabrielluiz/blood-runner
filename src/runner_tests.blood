@@ -42,6 +42,12 @@ test "a reply can take the rest of the context where it has to be whole" {
     assert named.names == ["a", "default_model"]
     assert (try parse_options(["--serve", "0", "--alias", "a,"])).is_err()
     assert (try parse_options(["--alias", "a", "hello"])).is_err()
+    // Conversations wait on the disk, if the model is on the GPU.
+    assert parse_options(["--serve", "0"])?.remember.is_none()
+    for count in [0u64, 1000] { assert parse_options(["--serve", "0", "--metal", "--remember", "$count"])?.remember == .Some(count) }
+    assert (try parse_options(["--serve", "0", "--metal", "--remember", "1001"])).is_err()
+    std.test.assert_eq_str("CPU", option_problem(["--serve", "0", "--remember", "2"]), "--remember is for --serve with --metal")
+    std.test.assert_eq_str("no server", option_problem(["--metal", "--remember", "2", "hello"]), "--remember is for --serve with --metal")
     assert (try parse_options(["--serve", "0", "--schema", "a.json"])).is_err()
     assert (try parse_options(["--schema", "a.json", "--inspect"])).is_err()
 }

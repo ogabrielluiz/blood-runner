@@ -22,6 +22,8 @@ Blood Runner • Local Qwen inference
   --serve PORT       Serve /v1/chat/completions on 127.0.0.1 (0 picks a free port)
   --alias NAMES      Model names for --serve to answer to, separated by commas
                      (default blood-runner)
+  --remember N       Gigabytes of the disk for conversations that wait while --serve
+                     answers others, 0 to 1000 (default 4). Needs --metal
   --stdin            Read a single prompt to EOF, up to 16 MiB
   --system TEXT      Override the system message
   --think LEVEL      How much the model thinks before it answers: off, low, high or
@@ -75,6 +77,8 @@ priv struct Options {
     priv batch: bool = false
     priv port: Option<u16> = .None
     priv names: Vec<str> = ["blood-runner"]
+    // The gigabytes for conversations in a file.
+    priv remember: Option<u64> = .None
     priv stdin: bool = false
     priv inspect: bool = false
     priv list: bool = false
@@ -219,6 +223,11 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
                 opts.names = next_value(args, mut i)?.split(",")
                 if opts.names.contains("") { fail Problem { message: "--alias expects names with commas between them" } }
             }
+            "--remember" => {
+                let count = next_number(args, mut i)?
+                if count > 1000 { fail Problem { message: "--remember must be between 0 and 1000" } }
+                opts.remember = .Some(count)
+            }
             "--resident-layers" => {
                 let count = next_number(args, mut i)?
                 if count > 40 { fail Problem { message: "--resident-layers must be between 0 and 40" } }
@@ -266,6 +275,7 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
         }
     }
     if renamed && opts.port.is_none() { fail Problem { message: "--alias is for --serve" } }
+    if opts.remember.is_some() && (opts.port.is_none() || !opts.metal) { fail Problem { message: "--remember is for --serve with --metal" } }
     if opts.list {
         if seen_prompt || opts.port.is_some() || opts.resident.is_some() || !opts.draft || opts.chat || opts.inspect || opts.tokenize.is_some() ||
             opts.raw || opts.stdin || opts.system.is_some() || !opts.dir.is_empty() {

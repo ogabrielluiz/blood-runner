@@ -72,7 +72,7 @@ priv fn break_off(to: Client, opts: Options, stream: bool, reason: str)
 }
 
 priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { std.sys.IoError } {
     let start = std.perf.now_ns()
     // Some leave before it is their turn.
     check_client(to.fd)?
@@ -83,7 +83,7 @@ priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Optio
             reject(to, "400 Bad Request", reason, "\"context_length_exceeded\"")?
             return
         }
-        let r = start_reply(t, mut asked, s, start)?
+        let r = start_reply(engine, t, mut asked, mut s, start)?
         (move asked, move r)
     } catch {
         Problem { message } => { reject(to, "400 Bad Request", message)?; return }
@@ -306,7 +306,7 @@ priv fn turn_away(move guest: Guest) needs { std.sys.Net } {
 }
 
 priv fn serve(port: u16, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Threads, blas.Blas, std.Unsafe, Reader, Metal, Idle, TextSystem } fails { Problem } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Threads, blas.Blas, std.Unsafe, Scratch, Reader, Metal, Idle, TextSystem } fails { Problem } {
     let listener = http.listen(port) catch {
         std.sys.IoError { .. } => { fail Problem { message: "cannot listen on port $port. Is it in use? Try another one, or --serve 0 for a free one" } }
     }
@@ -333,7 +333,7 @@ priv fn serve(port: u16, engine: Engine, t: Tokenizer, opts: Options, mut s: Ses
 // Wait for a request to the model, and answer it. After a while without one,
 // look after the model's memory and come back.
 priv fn serve_next(guests: std.sync.Channel<Guest>, engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } {
     let ms = hold_model(mut s) ?? 60000
     match guests.recv_timeout(ms*1000000) {
         .Ok(guest) => {

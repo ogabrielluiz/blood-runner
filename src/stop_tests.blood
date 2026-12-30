@@ -120,7 +120,7 @@ test "the command line takes several stop texts" {
 }
 
 // The same reply with and without a text to stop at. The conversation goes on from both.
-priv fn check_stops(engine: Engine, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
+priv fn check_stops(engine: Engine, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
     let t = byte_tokenizer()?
     let list: Vec<(str, str)> = [("system", RULES), ("user", FIRST)]
     let free = ask(engine, t, mut s, talk(list, "", "\"max_tokens\":40,"))?
@@ -145,7 +145,7 @@ priv fn check_stops(engine: Engine, mut s: Session) needs { std.test.Asserts, bl
 }
 
 test "a stop text ends the reply of every kind of model" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         for kind in 0..3 {
             let c = talk_config(kind)
             let f = talk_fixture(c)?

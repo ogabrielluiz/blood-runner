@@ -39,6 +39,26 @@ priv struct Store {
     // The bytes written since then.
     priv written: u64 = 0
     priv since: u64 = 0
+    // What the last request had written and read, and what went wrong.
+    priv saved: Moved = Moved {}
+    priv loaded: Moved = Moved {}
+    priv trouble: str = ""
+}
+
+@derive(Copy)
+priv struct Moved {
+    priv bytes: u64 = 0
+    priv ns: u64 = 0
+}
+
+// Say how much a request moved, if it did or should have.
+priv fn moved_stats(store: Store) needs { std.sys.Stdio } {
+    let parts: Vec<str> = []
+    for way in [(store.saved, "written"), (store.loaded, "read")] {
+        if way.0.bytes > 0 { parts.push("${(way.0.bytes+500000)/1000000} MB ${way.1} in ${(way.0.ns+500000)/1000000} ms") }
+    }
+    if !store.trouble.is_empty() { parts.push(store.trouble.clone()) }
+    if !parts.is_empty() { std.sys.Stdio.eprintln("Conversations • ${std.text.join(parts, " • ")}") }
 }
 
 // A stretch of memory.
@@ -99,6 +119,15 @@ priv fn free_units(users: [u64]) -> Vec<u64> {
     let free: Vec<u64> = []
     for i in 0..users.len() { if users[i] == 0 { free.push(i) } }
     move free
+}
+
+/// Points that end at a mark of a request count as used, even if the session
+/// does not need them. The next conversation may begin in the same way.
+priv fn renew_points(mut store: Store, ids: [u64], marks: [u64]) {
+    let used = use_now(mut store)
+    for i in 0..store.points.len() {
+        for mark in marks { if mark <= ids.len() && store.points[i].ids.view_of() == ids[0..mark] { store.points[i].used = used } }
+    }
 }
 
 // Take so many units. The points used longest ago make room for them, unless not
@@ -162,7 +191,10 @@ priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch
     let pieces = pieces_of(store, from.state, taken.view_of()[more..taken.len()])
     for i in 0..more { pieces.append_copy(pieces_of(store, from.rows[known+i], taken.view_of()[i..i+1])) }
     Scratch.write(store.file, pieces)?
-    for p in pieces { store.written += p.bytes }
+    for p in pieces {
+        store.written += p.bytes
+        store.saved.bytes += p.bytes
+    }
     let rows = store.live.slice(0, known)
     for u in rows { store.users[u] += 1 }
     for u in taken.view_of()[0..full-known] {
@@ -179,6 +211,7 @@ priv fn load_point(mut store: Store, p: Point, tokens: u64, to: InMemory) needs 
     let pieces = pieces_of(store, to.state, p.state)
     for i in 0..(tokens+SECTION-1)/SECTION { pieces.append_copy(pieces_of(store, to.rows[i], p.rows.view_of()[i..i+1])) }
     Reader.copy(store.file, pieces)?
+    for piece in pieces { store.loaded.bytes += piece.bytes }
     for u in p.rows.view_of()[0..tokens/SECTION] {
         store.users[u] += 1
         store.live.push(u)

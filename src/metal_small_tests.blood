@@ -337,7 +337,7 @@ test "a step that starts early is only taken with the token that it ran" {
 
 // The GPU still works on the next token when a reader leaves.
 test "a step left behind and a failure do not disturb the next request" {
-    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
+    provide { std.Unsafe, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, blas.cblas.Sys, blas.cblas.Live } {
         let pool = Metal.pool()
         defer Metal.drain(pool)
         let found = Metal.acquire()

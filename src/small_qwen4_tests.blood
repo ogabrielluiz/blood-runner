@@ -305,8 +305,10 @@ priv fn spoil_small(s: Session, from: u64) needs { Metal, std.Unsafe } fails { P
     }
     // The caches of the layer with attention, then those of the block.
     for k in 0..x.weights.len() {
+        // The block that guesses has yet to read a token that it guessed.
+        let read = if k > 0 && from == s.pos { from-s.ahead.behind } else { from }
         for p in 0..RAW_ROWS {
-            if p < from%RING/4*4 || p >= from%RING { gpu_write_words(x.raw, (k*RAW_ROWS+p)*128*4, words[0..128])? }
+            if p < read%RING/4*4 || p >= read%RING { gpu_write_words(x.raw, (k*RAW_ROWS+p)*128*4, words[0..128])? }
         }
         let pools = first_pools(s, k, from)?
         let room = (s.capacity+3)/4*POOL_WORDS
@@ -336,39 +338,44 @@ priv fn add_caches(s: Session, mut found: Vec<Vec<f32>>) needs { Metal } fails {
     for k in 0..layers { found.push(raw.slice((k*RAW_ROWS+s.pos%RING/4*4)*128, (k*RAW_ROWS+s.pos%RING)*128)) }
 }
 
+// The logits after a prompt, the state behind them, the logits of the next
+// three tokens, what the caches hold then, and the guesses.
+priv struct WentOn { priv seen: Vec<Vec<f32>>, priv guesses: Vec<u64> }
+
+// Read a prompt of which the session must know so many tokens, and nothing else
+// of use.
+priv fn goes_on(engine: Engine, mut s: Session, p: Prompt, known: u64, pictures: Vec<Picture> = []) -> WentOn
+    needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error } {
+    spoil_small(s, known)?
+    assert read_prompt(engine, mut s, p, pictures)? == known
+    let m = live_moment(s)?
+    let seen: Vec<Vec<f32>> = [s.logits.clone(), move m.memory, move m.ring, move m.lookup, move m.left]
+    let guesses: Vec<u64> = []
+    for id in [7u64, 300, 41] {
+        forward(engine, mut s, [id])?
+        seen.push(s.logits.clone())
+        guesses.push(s.ahead.guess ?? 512)
+    }
+    add_caches(s, mut seen)?
+    WentOn { seen: move seen, guesses: move guesses }
+}
+
+// How many values and guesses differ.
+priv fn ways_differ(a: WentOn, b: WentOn, guessing: bool) -> u64 {
+    let count: u64 = 0
+    for i in 0..a.seen.len() { count += difference(a.seen[i], b.seen[i]).count }
+    for i in 0..3 { if a.guesses[i] != b.guesses[i] || (a.guesses[i] < 512) != guessing { count += 1 } }
+    count
+}
+
 // Read a prompt from where the session can go on, and once more from nothing.
-// Return how many values differ in the logits, in the state behind them and
-// in the logits of the next three tokens, and how many guesses differ.
 priv fn reads_differ(engine: Engine, mut s: Session, ids: [u64], marks: [u64], known: u64, shown: Vec<Shown> = [], pictures: Vec<Picture> = []) -> u64
     needs { std.test.Asserts, blas.Blas, std.Unsafe, Reader, Metal, TextSystem } fails { Problem, blas.Error } {
-    let p = Prompt { ids: [], marks: [], pictures: shown.clone() }
-    for id in ids { p.ids.push(id) }
-    for mark in marks { p.marks.push(mark) }
-    let seen: Vec<Vec<f32>> = []
-    let guesses: Vec<u64> = []
-    for from in [known, 0] {
-        if from == 0 { forget(mut s) }
-        spoil_small(s, from)?
-        assert read_prompt(engine, mut s, p, pictures)? == from
-        seen.push(s.logits.clone())
-        let m = live_moment(s)?
-        seen.push(move m.memory)
-        seen.push(move m.ring)
-        seen.push(move m.lookup)
-        seen.push(move m.left)
-        for id in [7u64, 300, 41] {
-            forward(engine, mut s, [id])?
-            seen.push(s.logits.clone())
-            guesses.push(s.ahead.guess ?? 512)
-        }
-        add_caches(s, mut seen)?
-    }
-    let count: u64 = 0
-    let half = seen.len()/2
-    for i in 0..half { count += difference(seen[i], seen[i+half]).count }
-    let guessing = small_guesses(s)?
-    for i in 0..3 { if guesses[i] != guesses[i+3] || (guesses[i] < 512) != guessing { count += 1 } }
-    count
+    let p = Prompt { ids: ids.to_vec(), marks: marks.to_vec(), pictures: shown.clone() }
+    let there = goes_on(engine, mut s, p, known, pictures)?
+    forget(mut s)
+    let fresh = goes_on(engine, mut s, p, 0, pictures)?
+    ways_differ(there, fresh, small_guesses(s)?)
 }
 
 // What went wrong, if anything.

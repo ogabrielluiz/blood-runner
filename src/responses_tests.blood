@@ -77,8 +77,9 @@ test "a text and the calls after it are one message" {
     provide { TextSystem } { for case in cases { check_same("\"input\":[${case.0}]", "\"messages\":[${case.1}]")? } }
 }
 
-// The results of a conversation as the model reads them. "x" is a call with this
-// ID, "x=1" is a result for it, and "B" is a text of the assistant.
+// The results of a conversation, and what stands between them, as the model reads
+// it. "x" is a call with this ID, "x=1" is a result for it, and "B" is a text of
+// the assistant.
 priv fn results_read(words: str) -> str needs { TextSystem } fails { Problem, std.json.Bad } {
     let items = "{\"role\":\"user\",\"content\":\"A\"}"
     for word in words.split(" ") {
@@ -88,7 +89,11 @@ priv fn results_read(words: str) -> str needs { TextSystem } fails { Problem, st
             else { ",{\"type\":\"function_call\",\"call_id\":$id,\"name\":\"f\",\"arguments\":\"{}\"}" })
     }
     let found: Vec<str> = []
-    for part in items_text(.Qwen2, "{\"input\":[$items]}")?.split("<tool_response>\n") { if part.contains("\n</tool_response>") { found.push(part.split("\n</tool_response>")[0].clone()) } }
+    let result = false
+    for line in items_text(.Qwen2, "{\"input\":[$items]}")?.split("\n") {
+        if result { found.push(line.clone()) } else if line == "B«im_end»" { found.push("B") }
+        result = line == "<tool_response>"
+    }
     std.text.join(found, " ")
 }
 
@@ -97,14 +102,14 @@ test "each result goes to the call that waits for it" {
         for case in [
             ("x y y=2 x=1", "1 2"),
             // Whatever stands between them.
-            ("x y B y=2 x=1", "1 2"),
+            ("x y B y=2 x=1", "B 1 2"),
             // Some clients use the same IDs again.
             ("x y y=2 x=1 y x x=4 y=3", "1 2 3 4"),
             ("x y x x=1 y=2 x=3", "1 2 3"),
             // A call that never got its result does not count for the next ones.
             ("x y x=1 x y y=3 x=2", "1 2 3"),
             // The results can come in two parts.
-            ("x y z y=1 B z=3 x=2", "1 2 3"),
+            ("x y z y=1 B z=3 x=2", "1 B 2 3"),
             // Without an ID, or with one that no call has, the order stays.
             ("x y z z=1 =2 y=3", "1 2 3"),
             ("x y y=1 w=2 x=3", "1 2 3"),

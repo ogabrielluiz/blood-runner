@@ -1,190 +1,40 @@
 """Run the real CLI and loopback server with one local Qwen checkpoint."""
 
 import argparse
-import base64
 import contextlib
 import hashlib
 import http.client
 import json
 import re
-import selectors
 import socket
 import struct
 import subprocess
 import tempfile
 import time
-import zlib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-QUESTION = "What is the capital of Brazil?"
-CAP = 16
-SCHEMA = {
-    "type": "object",
-    "properties": {
-        "city": {"type": "string", "maxLength": 20},
-        "people": {"type": "integer", "minimum": 1000, "maximum": 99999999},
-        "coast": {"type": "boolean"},
-        "near": {
-            "type": "array",
-            "items": {"enum": ["beach", "river", "hill"]},
-            "maxItems": 2,
-        },
-    },
-    "required": ["city", "people", "coast", "near"],
-    "additionalProperties": False,
-}
-TOOL = {
-    "type": "function",
-    "function": {
-        "name": "look_up_place",
-        "description": "Look up a place",
-        "parameters": SCHEMA,
-    },
-}
-COLORS = {"red": b"\xff\0\0", "green": b"\0\xc8\0", "blue": b"\0\0\xff"}
-# Why there are no pictures with some models and Macs. No other reason counts.
-BLIND = (
-    "this model reads only texts",
-    "for pictures, this model needs the file",
-    "pictures need --metal",
-    "pictures need Metal 4",
+from items import check_items, complete, followed
+from program import (
+    BLIND,
+    CAP,
+    COLORS,
+    QUESTION,
+    ROOT,
+    SCHEMA,
+    TOOL,
+    check_place,
+    cli,
+    colors_in,
+    connect,
+    next_line,
+    png,
+    request,
+    server,
+    show,
+    streamed,
 )
-# The newer of the two places to ask for a reply.
-NEWER = "/v1/responses"
+
 COLOR_QUESTION = "What color is this picture? Reply with one word."
-
-
-def check_place(text, call=False):
-    place = json.loads(text)
-    names, wanted = list(place), SCHEMA["required"]
-    # The parameters of a call can come in any order.
-    assert sorted(names) == sorted(wanted) if call else names == wanted, text
-    assert isinstance(place["city"], str) and len(place["city"]) <= 20, text
-    assert type(place["people"]) is int and 1000 <= place["people"] <= 99999999, text
-    assert type(place["coast"]) is bool, text
-    near = place["near"]
-    assert isinstance(near, list) and len(near) <= 2, text
-    assert {*near} <= {"beach", "river", "hill"}, text
-
-
-def png(width, height, pixels):
-    """A picture as a file. Three bytes per pixel, row by row."""
-
-    def chunk(kind, data):
-        head = struct.pack(">I", len(data)) + kind + data
-        return head + struct.pack(">I", zlib.crc32(kind + data))
-
-    row = 3 * width
-    lines = b"".join(b"\0" + pixels[row * y : row * (y + 1)] for y in range(height))
-    size = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    parts = (
-        chunk(b"IHDR", size),
-        chunk(b"IDAT", zlib.compress(lines)),
-        chunk(b"IEND", b""),
-    )
-    return b"\x89PNG\r\n\x1a\n" + b"".join(parts)
-
-
-def colors_in(text):
-    return [name for name in COLORS if name in text.lower()]
-
-
-def show(file):
-    url = "data:image/png;base64," + base64.b64encode(file).decode()
-    return {"type": "image_url", "image_url": {"url": url}}
-
-
-def cli(exe, *args, text=None, error=False):
-    p = subprocess.run(
-        [*exe, *args],
-        input=text,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=60,
-    )
-    if error:
-        assert p.returncode == 1 and "blood-runner:" in p.stderr, (
-            args,
-            p.returncode,
-            p.stderr,
-        )
-        return p.stderr
-    p.check_returncode()
-    return p.stdout
-
-
-def next_line(log):
-    with selectors.DefaultSelector() as selector:
-        selector.register(log, selectors.EVENT_READ)
-        assert selector.select(60), "the server says nothing"
-        return log.readline().decode()
-
-
-@contextlib.contextmanager
-def server(exe, *args, size=1024):
-    """Start a server, and give its port and what it writes to stderr."""
-    process = subprocess.Popen(
-        [*exe, "--serve", "0", "--ctx", str(size), *args],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        # Lines that wait in a buffer would be invisible to select.
-        bufsize=0,
-    )
-    try:
-        place = r"Blood Runner listening on http://127\.0\.0\.1:(\d+)/v1\n"
-        # With --stats, some lines about the model come first.
-        while not (match := re.fullmatch(place, line := next_line(process.stderr))):
-            failed = not line or line.startswith("blood-runner:")
-            assert not failed, f"server failed to start: {line}"
-        yield int(match[1]), process.stderr
-        assert process.poll() is None, "server exited unexpectedly"
-    finally:
-        process.terminate()
-        try:
-            process.wait(5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        process.stderr.close()
-
-
-def connect(port, data=None, path="/v1/chat/completions", headers=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-    payload = (
-        data if isinstance(data, (bytes, type(None))) else json.dumps(data).encode()
-    )
-    conn.request(
-        "GET" if data is None else "POST",
-        path,
-        payload,
-        {"Content-Type": "application/json", **(headers or {})},
-    )
-    return conn
-
-
-def request(port, data=None, *, path="/v1/chat/completions", status=200, headers=None):
-    with contextlib.closing(connect(port, data, path, headers)) as conn:
-        response = conn.getresponse()
-        body = response.read()
-        assert response.status == status, (response.status, body[:250])
-        if response.headers.get_content_type() == "text/event-stream":
-            frames = body.decode().split("\n\n")
-            assert frames[-2:] == ["data: [DONE]", ""]
-            assert all(f.startswith("data: ") for f in frames[:-1])
-            return [json.loads(f[6:]) for f in frames[:-2]]
-        obj = json.loads(body)
-        if status != 200:
-            assert obj["error"]["message"]
-        return obj
-
-
-def streamed(frames, field="content"):
-    """The text of a streamed reply, and why it ended."""
-    choices = [c for f in frames for c in f["choices"]]
-    text = "".join(c["delta"].get(field, "") for c in choices)
-    return text, choices[-1]["finish_reason"]
 
 
 def check_api(port, chat):
@@ -296,111 +146,6 @@ def check_api(port, chat):
     rest = request(port, dict(payload, messages=begun))["choices"][0]["message"]
     assert (start + rest["content"]).startswith(text), (text, start, rest)
     print("Passed request validation, disconnect and recovery")
-
-
-def complete(port, body):
-    return request(port, body, path=NEWER)
-
-
-def followed(port, body):
-    """The answer of /v1/responses that a client puts together from its events."""
-    with contextlib.closing(connect(port, body | {"stream": True}, NEWER)) as conn:
-        response = conn.getresponse()
-        blocks = response.read().decode().split("\n\n")
-    assert response.status == 200 and blocks.pop() == "", blocks
-    items, text = [], ""
-    for number, block in enumerate(blocks):
-        name, data = block.split("\n")
-        event = json.loads(data.removeprefix("data: "))
-        kind = event["type"].removeprefix("response.")
-        assert name == f"event: response.{kind}", block
-        assert event["sequence_number"] == number, block
-        if "response" in event:
-            answer = event["response"]
-            assert answer["status"] == ("in_progress" if number < 2 else kind), block
-            continue
-        assert event["output_index"] == len(items), block
-        if kind == "output_item.added":
-            item, text = event["item"], ""
-        elif kind == "output_item.done":
-            assert event["item"]["id"] == item["id"], block
-            items.append(event["item"])
-        else:
-            assert event["item_id"] == item["id"], block
-            text += event.get("delta", "")
-            if kind.endswith(".done"):
-                whole = event.get("part", event)
-                assert text in (whole.get(f) for f in ("text", "arguments", "input"))
-    # Half a call at the end is never done.
-    rest = answer["output"][len(items) :]
-    assert answer["output"][: len(items)] == items
-    assert [i["status"] for i in rest] in ([], ["incomplete"]), rest
-    return answer
-
-
-def check_items(port, chat):
-    """The newer address, with tools the way Codex offers them."""
-    ask = {"input": QUESTION, "max_output_tokens": CAP}
-    whole, again = complete(port, ask), followed(port, ask)
-    (said,), (heard,) = whole["output"], again["output"]
-    assert said["content"] == heard["content"] and said["id"] != heard["id"]
-    assert said["content"][0]["text"] == chat[0]["text"]
-    cut = chat[0]["finish_reason"] == "length"
-    assert whole["status"] == again["status"] == ("incomplete" if cut else "completed")
-    usage = whole["usage"]
-    assert usage["input_tokens"] == len(chat[0]["input_ids"])
-    assert usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
-    assert 0 < again["usage"]["input_tokens_details"]["cached_tokens"]
-    turns = [{"role": "user", "content": QUESTION}, said]
-    ask |= {"input": [*turns, {"role": "user", "content": "Repeat it."}]}
-    reply = complete(port, ask)
-    assert reply["output"][0]["content"][0]["text"] == chat[1]["text"]
-
-    tools = [
-        {"type": "function", "name": "wait", "parameters": {}},
-        {"type": "web_search"},
-        {
-            "type": "namespace",
-            "name": "places",
-            "tools": [TOOL["function"] | {"type": "function"}],
-        },
-        {"type": "custom", "name": "note", "description": "Take a note"},
-    ]
-    turns = [{"role": "user", "content": "Look up Recife."}]
-    ask = {"input": turns, "tools": tools}
-    one = {"type": "function", "namespace": "places", "name": "look_up_place"}
-    whole, again = (f(port, ask | {"tool_choice": one}) for f in (complete, followed))
-    (call,), (same,) = whole["output"], again["output"]
-    assert call["type"] == "function_call" and call["status"] == "completed", call
-    for name in ("namespace", "name", "arguments"):
-        assert call[name] == same[name], (call, same)
-    assert one.items() <= (call | {"type": "function"}).items()
-    check_place(call["arguments"], call=True)
-    # A small model may not come to the end of a free text.
-    free = {"tool_choice": {"type": "custom", "name": "note"}, "max_output_tokens": 80}
-    answer = followed(port, ask | free)
-    (note,) = answer["output"]
-    assert note["type"] == "custom_tool_call" and note["name"] == "note", note
-    assert note["input"] or answer["status"] == "incomplete", answer
-    # Results can have parts, too.
-    result = [{"type": "input_text", "text": "It is sunny."}]
-    ids = {"call_id": call["call_id"]}
-    turns += [call, ids | {"type": "function_call_output", "output": result}]
-    reply = complete(port, ask | {"tool_choice": "none", "max_output_tokens": 8})
-    assert reply["output"][0]["content"][0]["text"], reply
-
-    for more, reason in (
-        ({"previous_response_id": "resp_1"}, "keeps no answers"),
-        ({"input": [{"type": "item_reference", "id": "msg_1"}]}, "store: false"),
-        ({"tools": [{"type": "file_search"}]}, "file_search"),
-        ({"input": " x" * 9000}, "maximum context length"),
-    ):
-        refused = request(port, {"input": "Hi"} | more, path=NEWER, status=400)
-        assert reason in refused["error"]["message"], refused
-    # Codex has a server load its model like this.
-    ready = complete(port, {"input": "", "max_output_tokens": 1})
-    assert ready["status"] == "completed" and ready["usage"]["total_tokens"] == 0
-    print("Passed the newer address, whole and streamed, with groups of tools")
 
 
 def check_pages(port):

@@ -6,7 +6,7 @@ from typing import Literal
 
 import openai
 import pydantic
-from smoke import BLIND, COLORS, ROOT, colors_in, png, server, show
+from program import BLIND, COLORS, ROOT, colors_in, png, server, show
 
 
 class Place(pydantic.BaseModel):

@@ -30,11 +30,17 @@ fi
 "$blood" pkg fetch
 "$blood" check --frozen
 "$blood" lint --frozen
-# The small Qwen4 of the tests takes more than 1 GB, so only three tests run at once, unless
-# BLOOD_JOBS says otherwise. The slowest ones take 20 seconds on a fast Mac.
-if ! BLOOD_JOBS="${BLOOD_JOBS:-3}" "$blood" test --frozen --release --timeout 600; then
+# The small Qwen4 of the tests takes more than 1 GB, so only three tests run at once, or one on a
+# Mac with 8 GB, unless BLOOD_JOBS says otherwise. The slowest ones take 20 seconds on a fast Mac.
+jobs=3
+if (( $(sysctl -n hw.memsize) <= 8 << 30 )); then jobs=1; fi
+jobs="${BLOOD_JOBS:-$jobs}"
+if ! BLOOD_JOBS="$jobs" "$blood" test --frozen --release --timeout 600; then
     echo "Some tests failed. The larger ones need a few GB of the GPU's memory." >&2
     echo "If another program keeps a model there, quit it and run this again." >&2
+    if (( jobs > 1 )); then
+        echo "BLOOD_JOBS=1 ./build.sh runs one test at a time and needs less memory." >&2
+    fi
     exit 1
 fi
 "$blood" build --frozen --release -o blood-runner

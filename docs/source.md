@@ -30,7 +30,7 @@ They run [on the CPU](../src/inference.blood), with [the recurrent part](../src/
 
 `./build.sh` runs the unit tests before it builds the program. None of them needs a downloaded model. Those that run a model make a tiny one with random weights. Tests of the GPU are skipped if there is no suitable GPU.
 
-Three tests run at a time. Together they take up to 5 GB of memory and 2 GB of the disk. On a Mac with little free memory, run one at a time:
+Three tests run at a time. Together they take up to 5.4 GB of memory and 2 GB of the disk. On a Mac with 8 GB of memory, the script runs only one at a time, which takes up to 2.2 GB of memory. To do the same on another Mac with little free memory:
 
 ```sh
 BLOOD_JOBS=1 ./build.sh

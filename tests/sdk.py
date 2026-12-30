@@ -135,6 +135,43 @@ def check_pictures(chat, model):
     print(f"Saw {', '.join(COLORS)}")
 
 
+def check_items(responses, model):
+    """The newer interface, which the library's own agents use."""
+    params = {"model": model, "input": "What is the capital of Brazil?"}
+    reply = responses.create(**params)
+    with responses.stream(**params) as events:
+        kinds = [event.type for event in events]
+        streamed = events.get_final_response()
+    assert reply.status == streamed.status == "completed"
+    assert reply.output_text and reply.output_text == streamed.output_text
+    assert streamed.usage.input_tokens_details.cached_tokens > 0
+    print(f"Followed {len(kinds)} events to {reply.output_text!r}")
+
+    params["input"] = "Describe Recife as JSON."
+    place = responses.parse(**params, text_format=Place).output_parsed
+    with responses.stream(**params, text_format=Place) as events:
+        again = events.get_final_response().output_parsed
+    assert isinstance(place, Place) and place == again
+
+    items = ask("What is the weather in Recife?")
+    tool = openai.pydantic_function_tool(LookUpWeather)
+    params |= {"tools": [tool]}
+    one = {"tool_choice": "required", "parallel_tool_calls": False}
+    (call,) = responses.parse(**params | one | {"input": items}).output
+    with responses.stream(**params | one | {"input": items}) as events:
+        (same,) = events.get_final_response().output
+    wanted = call.parsed_arguments
+    assert isinstance(wanted, LookUpWeather) and same.parsed_arguments == wanted
+    result = {"call_id": call.call_id, "output": "31 degrees, sun"}
+    items += [call, result | {"type": "function_call_output"}]
+    # Here the library does not bring a tool into the form of this interface.
+    params["tools"] = [{"type": "function"} | tool["function"]]
+    params |= {"tool_choice": "none", "max_output_tokens": 40}
+    said = responses.create(**params | {"input": items}).output_text
+    assert said
+    print(f"Called {wanted!r} and read its result: {said!r}")
+
+
 def check(exe):
     with (
         server(exe) as (port, _),
@@ -151,6 +188,7 @@ def check(exe):
         parts = check_text, check_format, check_tools, check_thinking, check_pictures
         for part in parts:
             part(client.chat.completions, model)
+        check_items(client.responses, model)
 
 
 if __name__ == "__main__":

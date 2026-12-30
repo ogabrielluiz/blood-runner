@@ -199,8 +199,7 @@ priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, mo
     let back = last_question(said)
     let behind = if tools.is_empty() && back.is_some() { std.mem.take(mut rules) } else { "" }
     let messages = add_system(opts, form, move said, move rules)
-    // The first message, if there is no question.
-    let asked = messages.len()-(back ?? messages.len())
+    let asked = back.map({ move n => messages.len()-n })
     let w = Writer { room }
     let first = write_rules(t, form, opts.effort, tools, messages, mut w)?
     let system = w.ids.len()
@@ -219,11 +218,13 @@ priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, mo
         let m = messages[i]
         let at = w.ids.len()
         if w.more { break }
+        let question = asked == .Some(i)
+        if question { user = at }
         if m.role is .Tool && form != .Qwen4 { write_result(t, form, messages, i, mut w)? }
-        else if i == asked {
-            user = at
-            rules_at = write_message(t, form, m, thoughts_shown(form, opts, m, true), mut w, behind)?
-        } else { let _ = write_message(t, form, m, thoughts_shown(form, opts, m, i > asked), mut w)? }
+        else {
+            let from = write_message(t, form, m, thoughts_shown(form, opts, m, i >= (asked ?? 0)), if question { behind } else { "" }, mut w)?
+            if question { rules_at = from }
+        }
         if m.role is .System && system == at { system = w.ids.len() }
     }
     let reply = w.ids.len()
@@ -245,8 +246,9 @@ priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, mo
     let seen: u64 = 0
     for shown in w.pictures { seen = shown.at+shown.rows*shown.cols }
     let marks = prompt_marks(system, std.num.max(system, user), reply, seen, rules_at)
-    if asked+1 < whole { rules_at = 0 }
-    Prompt { ids: move w.ids, more: w.more, marks: move marks, rules: rules_at, reply, begun: move begun, pictures: move w.pictures, thinking: move thinking }
+    // If the request has more behind the rules, all of it is worth keeping.
+    let own: Option<u64> = if rules_at > 0 && asked == .Some(whole-1) && !goes_on { .Some(rules_at) } else { .None }
+    Prompt { ids: move w.ids, more: w.more, marks: move marks, asked: own, reply, begun: move begun, pictures: move w.pictures, thinking: move thinking }
 }
 
 // The last message that the user wrote, counted from the end. Some clients send
@@ -400,7 +402,7 @@ priv fn write_rules(t: Tokenizer, form: Form, effort: Effort, tools: Vec<str>, m
 
 // Write a message, with the rules for the answer to it behind its own words.
 // Return where they begin, or 0.
-priv fn write_message(t: Tokenizer, form: Form, m: Message, thoughts: Option<str>, mut w: Writer, rules: str = "") -> u64 needs { TextSystem } fails { Problem } {
+priv fn write_message(t: Tokenizer, form: Form, m: Message, thoughts: Option<str>, rules: str, mut w: Writer) -> u64 needs { TextSystem } fails { Problem } {
     let parts = m.parts.clone()
     if form == .Qwen35 || form == .Qwen4 && m.role is .Assistant { trim_ends(mut parts) }
     if m.role is .Assistant {

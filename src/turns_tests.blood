@@ -467,10 +467,14 @@ test "a conversation is worth keeping for what stands behind the schema" {
     provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
         with_talker(100, { engine, t, s =>
             let call = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"f\"}}]}"
-            let p = typed_prompt(t, "{\"role\":\"user\",\"content\":\"a\"},$call,{\"role\":\"tool\",\"content\":\"${"b".repeat(1000)}\"}")?
-            let _ = read_prompt(engine, mut s, p)?
-            assert kept_after(engine, mut s, p.ids, p.ids.len()-511) == 0
-            assert kept_after(engine, mut s, p.ids, p.ids.len()-512) == 1
+            // The result of a call, and a reply that the request has begun.
+            for last in ["$call,{\"role\":\"tool\"", "{\"role\":\"assistant\""] {
+                let p = typed_prompt(t, "{\"role\":\"user\",\"content\":\"a\"},$last,\"content\":\"${"b".repeat(1000)}\"}")?
+                let _ = read_prompt(engine, mut s, p)?
+                let held = s.store.points.len()
+                assert kept_after(engine, mut s, p.ids, p.ids.len()-511) == held
+                assert kept_after(engine, mut s, p.ids, p.ids.len()-512) == held+1
+            }
         })?
     }
 }

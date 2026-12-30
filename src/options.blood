@@ -3,11 +3,11 @@ namespace brunner
 priv const HELP: str = """
 Blood Runner • Local Qwen inference
 
-  blood-runner "Give one example of a prime number."
-  blood-runner --model PATH --chat
-  blood-runner --serve 8080
-  blood-runner --raw --max-tokens 32 "Once upon a time"
-  blood-runner --stdin < prompt.txt
+  blood-runner --metal "Give one example of a prime number."
+  blood-runner --metal --model PATH --chat
+  blood-runner --metal --ctx 32768 --serve 8181
+  blood-runner --metal --raw --max-tokens 32 "Once upon a time"
+  blood-runner --metal --stdin < prompt.txt
 
   --model PATH       Hugging Face directory, Qwen GGUF file or local short name
                      Defaults to BLOOD_MODEL or the first installed preset
@@ -16,21 +16,23 @@ Blood Runner • Local Qwen inference
   --tokenize         Print token IDs for the unformatted text
   --tokenize-chat    Print the full token IDs for a first user turn
   --batch            Answer every line of stdin on its own, with a line of JSON. One
-                     that has no reply gives an error, and the others go on
+                     that has no reply gives an error, the others go on, and the
+                     exit status is 1
   --chat             Keep a conversation in memory. A line is a message, except for
                      /image FILE, /reset and /exit
   --serve PORT       Serve /v1/chat/completions and /v1/responses on 127.0.0.1
                      (0 picks a free port)
   --alias NAMES      Model names for --serve to answer to, separated by commas
                      (default blood-runner)
-  --remember N       Gigabytes of the disk for conversations that wait while --serve
-                     answers others, 0 to 1000 (default 4). Needs --metal
+  --remember N       Gigabytes of the disk for what --serve has read of earlier
+                     conversations, 0 to 1000 (default 4). Needs --metal
   --stdin            Read a single prompt to EOF, up to 16 MiB
   --system TEXT      Override the system message
   --think LEVEL      How much the model thinks before it answers: off, low, high or
                      xhigh (default off). Only Qwen4 knows more than on and off. The
                      thoughts go to stderr. With --serve, this is for requests that do
-                     not say how much
+                     not say how much. While it is on, --temperature, --top-p, --top-k
+                     and --presence-penalty default to what Qwen recommends for it
   --raw              Plain continuation, no chat formatting
   --schema FILE      Keep every reply to the JSON schema in this file
   --stop TEXT        End a reply before this text. Can be given several times
@@ -50,13 +52,14 @@ Blood Runner • Local Qwen inference
   --min-p P          Only tokens with at least this share of the chance of the
                      best one, 0 to 1 (default 0)
   --presence-penalty X, --frequency-penalty X, --repetition-penalty X
-                     Make tokens less likely that came before, as in vLLM: -2 to 2
-                     (default 0), -2 to 2 (default 0) and 0.1 to 2 (default 1)
+                     Make tokens that came before less likely, or more likely if below
+                     0 or 1, as in vLLM: -2 to 2 (default 0), -2 to 2 (default 0) and
+                     0.1 to 2 (default 1)
   --seed N           Repeat the random choices that this number stands for. Without
                      it, they differ each time
   --metal            Run on the Apple GPU with packed weights
   --resident-layers N  Memory for Qwen4 experts, as a number of layers (0 to 40)
-                     of 428 MiB each, at least 600 MiB. Defaults to what fits
+                     of 416 MiB each, at least 624 MiB. Defaults to what fits
   --no-draft         Do not let Qwen4 guess the next token ahead of time. The text
                      is the same either way
   --                 What follows is the prompt, even if it starts with a dash

@@ -211,7 +211,7 @@ priv fn chat_prompt(t: Tokenizer, form: Form, opts: Options, tools: Vec<str>, mo
     if whole > 0 && messages[whole-1].role is .Assistant {
         whole -= 1
         let last = messages[whole]
-        goes_on = !message_words(last).is_empty() || !(last.thoughts.clone() ?? "").is_empty()
+        goes_on = !message_words(last).is_empty() || form != .Qwen2 && !(last.thoughts.clone() ?? "").is_empty()
     }
     let rules_at: u64 = 0
     for i in first..whole {

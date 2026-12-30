@@ -454,7 +454,13 @@ priv fn kept_after(engine: Engine, mut s: Session, ids: Vec<u64>, same: u64) -> 
 test "a schema that moves on is no reason to keep a conversation" {
     provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
         with_talker(100, { engine, t, s =>
-            let p = typed_prompt(t, "{\"role\":\"user\",\"content\":\"${"z".repeat(1000)}\"}")?
+            let question = "{\"role\":\"user\",\"content\":\"${"z".repeat(1000)}\"}"
+            let p = typed_prompt(t, question)?
+            // An empty place for the reply changes nothing, and this model reads no thoughts.
+            for place in ["\"content\":\"\"", "\"content\":\"\",\"reasoning_content\":\"Hm.\""] {
+                let same = typed_prompt(t, "$question,{\"role\":\"assistant\",$place}")?
+                assert same.ids == p.ids && same.asked == p.asked
+            }
             let _ = read_prompt(engine, mut s, p)?
             let asked = (std.Vec.find_index(p.ids, { id => id == 'z' }) ?? 0)+1000
             assert kept_after(engine, mut s, p.ids, asked-511) == 0

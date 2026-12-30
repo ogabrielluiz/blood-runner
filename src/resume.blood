@@ -108,6 +108,7 @@ priv fn plan_copies(copies: Vec<u64>, marks: Vec<u64>, from: u64) -> Vec<Save> {
 priv fn forget(mut s: Session) {
     s.pos = 0
     s.asked = 0
+    s.parting = 0
     cut_live(mut s.store, 0)
     for i in 0..s.copies.len() { s.copies[i] = 0 }
     s.ahead = Ahead {}

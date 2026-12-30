@@ -280,12 +280,12 @@ priv fn read_format(format: std.json.Cursor) -> Option<Schema> fails { Problem, 
 /// any part of it is sent.
 priv fn start_reply(engine: Engine, t: Tokenizer, mut request: ApiPrompt, mut s: Session, started: u64) -> Reply
     needs { Scratch, Reader, Metal, std.Unsafe } fails { Problem } {
+    let r = new_reply(request.options, started, request.prompt.thinking)
+    begin_reply(t, request.options, mut r, request.prompt.begun)?
     let ids: Vec<u64> = if request.fresh { [] } else { request.prompt.ids.clone() }
     mark_parting(s, ids, mut request.prompt)
     turn_to(engine, mut s, ids, request.prompt.marks)
     open_pictures(mut request.pictures, request.prompt.pictures, known_tokens(s, ids))?
-    let r = new_reply(request.options, started, request.prompt.thinking)
-    begin_reply(t, request.options, mut r, request.prompt.begun)?
     move r
 }
 

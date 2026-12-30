@@ -296,6 +296,17 @@ test "trouble with the file costs time and nothing else" {
                 assert ask(engine, t, mut s, asked[0])?.cached_tokens > 900 && s.store.loaded.bytes > 0
             }
 
+            // A request that is refused leaves everything where it is, even if
+            // another one like it goes on from the file.
+            let typed = asked[2].replace("]}", "],\"response_format\":{\"type\":\"json_object\"}}")
+            let _ = ask(engine, t, mut s, typed)?
+            assert ask(engine, t, mut s, asked[0])?.cached_tokens > 900
+            let here = s.history.slice(0, s.pos)
+            let refused: Option<Completion> = try ask(engine, t, mut s, typed.replace("}]", "},{\"role\":\"assistant\",\"content\":\"x\"}]"))
+            assert refused.is_none() && s.history.slice(0, s.pos) == here
+            let begun = ask(engine, t, mut s, typed.replace("}]", "},{\"role\":\"assistant\",\"content\":\"{\"}]"))?
+            assert begun.cached_tokens > 900 && s.store.loaded.bytes > 0
+
             // After a failure the session has nothing that could be lost.
             forget(mut s)
             provide { FullDisk } { turn_to(engine, mut s, [], []) }
@@ -589,6 +600,12 @@ test "a request leaves a mark where it parts from known tokens without a copy" {
     s.parting = 600
     s.store.points.push(Point { ids: other.slice(0, 850), rows: [], state: [], used: 1 })
     assert marked(mut s, parted(other, 900, 1950, 6)) == [50, 1900]
+
+    // It goes with the conversation.
+    s.parting = 600
+    forget(mut s)
+    has_read(mut s, other, [100, 0, 0])
+    assert marked(mut s, parted(other, 1190, 1950, 9)) == [50, 1900]
 
     // Without recurrent layers, a session can go back to any place.
     let free = session(talk_config(0), 640)?

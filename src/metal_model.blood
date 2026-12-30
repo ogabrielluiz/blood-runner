@@ -190,9 +190,10 @@ priv fn gpu_session(move src: Source, c: Config, capacity: u64, copies: u64 = CO
     let full: Vec<u64> = []
     for i in 0..c.layers { if !(c.hybrid is .Some(h) && is_delta_layer(h, i)) { full.push(i) } }
     if qwen4 is .Some(q) { if q.draft.is_some() { full.push(c.layers) } }
-    // Prompts read whole blocks of 128 keys, even at the end.
-    let cache = (capacity*full.len()+128)*c.kv_heads*c.head_dim
-    if !c.qwen4 { cache /= 2 }
+    // Prompts read whole blocks of 128 keys, even at the end. Qwen4 keeps its
+    // context in pools and only unpacks what the first tokens of a prompt see.
+    let rows = if c.qwen4 { std.num.min(capacity, ALL_SEEN)+127 } else { capacity*full.len()+128 }
+    let cache = rows*c.kv_heads*c.head_dim/2
     let final_norm = if qwen4 is .Some(moe) { moe.head.norm } else {
         gpu_vector(d, src, "$prefix.norm.weight", c.width, c.hybrid.is_some())?
     }

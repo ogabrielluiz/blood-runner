@@ -252,8 +252,8 @@ priv fn parse_options(args: [str]) -> Options fails { Problem } {
     let formatted = opts.schema_file.is_some()
     // A plain continuation has no end of its own.
     opts.limit = limit ?? (if opts.raw && !formatted { 128 } else { opts.capacity })
-    if opts.capacity == 0 || opts.capacity > 32768 || opts.limit == 0 || opts.limit > 32768 {
-        fail Problem { message: "--ctx and --max-tokens must be between 1 and 32768" }
+    if opts.capacity == 0 || opts.capacity > MOST_CONTEXT || opts.limit == 0 || opts.limit > MOST_CONTEXT {
+        fail Problem { message: "--ctx and --max-tokens must be between 1 and $MOST_CONTEXT" }
     }
     if opts.top_k == 0 || opts.top_k > 256 { fail Problem { message: "--top-k must be between 1 and 256" } }
     if opts.batch && (opts.list || opts.stdin || opts.chat || opts.port.is_some() || opts.tokenize.is_some() || opts.inspect || seen_prompt) {

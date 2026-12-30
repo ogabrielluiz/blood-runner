@@ -3,7 +3,86 @@ namespace brunner
 // The other kernels that Qwen4 needs to run many tokens at once.
 priv const PROMPT_SHADERS: str = """
 TILES(8) TILES(13) TILES(14) TILES(30)
-PROMPT_ATTEND(16, 2, 256, float, true, true, false)
+PROMPT_ATTEND(16, 2, 256, true, false)
+
+// Attention for a token that sees 2,052 keys or more, and for the eight heads
+// that share them. It looks at the 512 chosen pools and at the last incomplete
+// one, eight at a time. Each SIMD group multiplies 64 of the 256 channels, then
+// weighs two of the heads. The softmax runs along as in prompt_attend.
+kernel void prompt_pools(device float *q [[buffer(0)]], device const Pool *context [[buffer(1)]], device const uint *chosen [[buffer(2)]],
+                         device const float *both [[buffer(3)]], device float *out [[buffer(4)]], constant uint *p [[buffer(5)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half4 rows[32][64];
+    threadgroup float part[4][8][32], weight[8][32], shrink[8], total[8];
+    const uint side = group.x, t = group.y, seen = p[0]+t+1, tail = seen%4, pools = tail > 0 ? 513 : 512;
+    typedef tensor<device float, extents<int, 64, 8>, tensor_inline> Queries;
+    typedef tensor<threadgroup half, extents<int, 64, 32>, tensor_inline> Open;
+    typedef tensor<threadgroup float, extents<int, 32, 8>, tensor_inline> Scores;
+    constexpr auto dots = matmul2d_descriptor(8, 32, 64, false, true, true, Mode::multiply);
+    constexpr auto blend = matmul2d_descriptor(8, 64, 32, false, false, true, Mode::multiply_accumulate);
+    matmul2d<dots, execution_simdgroup> look;
+    matmul2d<blend, execution_simdgroup> take;
+    const array<int, 2> strides = {1, 256};
+    Queries query(q+((side*p[1]+t)*32+sg)*64, extents<int, 64, 8>(), strides);
+    Open open(reinterpret_cast<threadgroup half *>(rows[0]+sg*16), extents<int, 64, 32>(), strides);
+    Scores score(part[sg][0], extents<int, 32, 8>()), weights(weight[0], extents<int, 32, 8>());
+    auto sum = take.get_destination_cooperative_tensor<Scores, Open, float>();
+    CLEAR(sum)
+    // A lane has every sixteenth key of one of the two heads.
+    const uint head = sg+lane/16*4, key = lane%16;
+    float peak = -1e30f, all = 0;
+    for (uint first = 0; first < pools; first += 8) {
+        // Each SIMD group unpacks two of the pools. The values come from memory
+        // while the keys are in use.
+        Share keys[2], values[2];
+#define OPEN(shares, live) UNROLL for (uint i = 0; i < 2; ++i) UNROLL for (uint half_ = 0; half_ < 2; ++half_) { \\
+            const float4x4 four = open_rows(shares[i], half_); \\
+            UNROLL for (uint c = 0; c < 4; ++c) rows[(i*4+sg)*4+c][half_*32+lane] = live ? half4(four[c]) : 0.0h; }
+        UNROLL for (uint i = 0; i < 2; ++i) {
+            const uint j = first+i*4+sg;
+            if (j >= pools) continue;
+            device const auto &from = context[j < 512 ? chosen[t*512+j] : seen/4].heads[side];
+            keys[i] = share_of(from.keys, lane);
+            values[i] = share_of(from.values, lane);
+        }
+        OPEN(keys, true)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        look.run(query, open, score);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float v[2], high = peak, added = 0;
+        UNROLL for (uint i = 0; i < 2; ++i) {
+            const uint k = key+i*16;
+            const bool live = first < 512 || k < tail;
+            v[i] = live ? (part[0][head][k]+part[1][head][k]+part[2][head][k]+part[3][head][k])*0.0625f : -1e30f;
+            high = max(high, v[i]);
+        }
+        UNROLL for (ushort step = 1; step < 16; step *= 2) high = max(high, simd_shuffle_xor(high, step));
+        UNROLL for (uint i = 0; i < 2; ++i) {
+            const float e = v[i] == -1e30f ? 0.0f : exp(v[i]-high);
+            weight[head][key+i*16] = e;
+            added += e;
+        }
+        UNROLL for (ushort step = 1; step < 16; step *= 2) added += simd_shuffle_xor(added, step);
+        const float less = exp(peak-high);
+        all = all*less+added;
+        peak = high;
+        if (key == 0) { shrink[head] = less; total[head] = all; }
+        // What follows the last token may be stale.
+        OPEN(values, first < 512 || (i*4+sg)*4+c < tail)
+#undef OPEN
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (ushort i = 0; i < sum.get_capacity(); ++i) sum[i] *= shrink[sum.get_multidimensional_index(i)[1]%8];
+        take.run(weights, open, sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    UNROLL for (ushort i = 0; i < sum.get_capacity(); ++i) {
+        if (!sum.is_valid_element(i)) continue;
+        const auto at = sum.get_multidimensional_index(i);
+        const uint to = (t*16+side*8+at[1])*256, channel = sg*64+at[0];
+        out[to+channel] = sum[i]/total[at[1]]*q4_sigmoid(both[to*2+256+channel]);
+    }
+}
 
 // The router's weights are plain floats, which need no copy. Its small
 // product keeps full precision. The number of rows is a multiple of 64.
@@ -202,13 +281,13 @@ kernel void prompt_queries(device const float4 *both [[buffer(0)]], device const
 // Score 32 pools for all p[0] tokens, as qsa_score does for one. The product
 // for each of the four heads leaves its values in the same places, so that a
 // thread can add them up without the others.
-kernel void prompt_score(device float *q [[buffer(0)]], device const float4 *pools [[buffer(1)]],
+kernel void prompt_score(device float *q [[buffer(0)]], device const uchar4 *pools [[buffer(1)]],
                          device float *score [[buffer(2)]], constant uint *p [[buffer(5)]],
                          uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]]) {
     threadgroup half4 keys[32][32];
     const uint count = p[0], stride = p[1], first = group*32;
-    for (uint i = sg; i < 32; i += 4) keys[i][lane] = first+i < stride ? half4(pools[(first+i)*32+lane]) : half4(0.0h);
+    for (uint i = sg; i < 32; i += 4) keys[i][lane] = first+i < stride ? half4(e4m3_floats(pools[(first+i)*32+lane])) : half4(0.0h);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     typedef tensor<device float, extents<int, 128, 32>, tensor_inline> Queries;
     typedef tensor<threadgroup half, extents<int, 128, 32>, tensor_inline> Keys;

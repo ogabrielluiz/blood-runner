@@ -58,7 +58,7 @@ priv fn can_see() -> bool needs { Metal } {
 priv fn vision_kernels(d: GpuObject, s: VisionShape, kind: u32) -> VisionKernels needs { Metal, TextSystem } fails { Problem } {
     let sizes = "constexpr constant uint WIDTH = ${s.width}, HEADS = ${s.heads}, DIM = ${s.width/s.heads}, SIDE = $LEARNED_SIDE;"
     let kinds: Vec<u32> = if kind == 0 { [0] } else { [0, kind] }
-    let made = "PROMPT_ATTEND(HEADS, HEADS, DIM, half, false, false, true)\n"
+    let made = "PROMPT_ATTEND(HEADS, HEADS, DIM, false, true)\n"
     for item in kinds { made = "${made}TILES($item)\n" }
     let lib = gpu_library(d, "$sizes\n$TILE_SHADERS\n$VISION_SHADERS\n$made", .Some(tile_language()?))?
     VisionKernels {
@@ -296,8 +296,8 @@ priv fn see_layer(e: GpuObject, k: VisionKernels, b: Sight, s: VisionShape, w: V
         Metal.bind(e, b.queries, 0, 0)
         Metal.bind(e, b.keys, 0, 1)
         Metal.bind(e, b.values, 0, 2)
-        Metal.bind(e, b.seen, 0, 6)
-        dispatch(e, k.attend, Args { b: n.to_u32(), d: b.patches.to_u32() }, (n+31)/32, s.heads, 128)
+        Metal.bind(e, b.seen, 0, 4)
+        dispatch(e, k.attend, Args { b: n.to_u32(), c: b.patches.to_u32() }, (n+31)/32, s.heads, 128)
         gpu_then(e)
         see_product(e, k, w.out, b.seen, b.state, n, first*s.width*4, ADD, v.out_bias)
         gpu_then(e)

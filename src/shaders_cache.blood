@@ -1,0 +1,95 @@
+namespace brunner
+
+// The context of an attention layer, in the format that Qwen4 was trained with
+// (NVFP4): four bits for each channel of a key or a value, and a scale in E4M3
+// for every 16 channels. The keys of the index have their channels in E4M3.
+priv const CACHE_SHADERS: str = """
+// Four tokens lie together, as the index pools them. Each has a component of
+// every vector. A word holds the codes of four channels, the first one in its
+// lowest bits.
+struct Quartet { ushort4 words[64]; uchar4 scales[16]; };
+struct Pool { struct { Quartet keys, values; } heads[2]; };
+
+// The nearest number in E4M3 to one that is not negative, as its bits. Of two
+// it is the even one. The format ends at 448.
+inline uint4 e4m3_bits(float4 x) {
+    const uint4 u = as_type<uint4>(min(x, 448.0f));
+    return select(((u+0x7FFFF+((u >> 20) & 1)) >> 20)-(120 << 3), uint4(rint(x*512.0f)), x < 0x1p-6f);
+}
+// The bits of a half float have the same parts, with another bias. Scales have
+// no sign, so with one they are not numbers.
+inline float4 e4m3_scales(uchar4 b) { return 0x1p8f*float4(as_type<half4>(ushort4(b) << 7)); }
+inline float4 e4m3_floats(uchar4 b) { return 0x1p8f*float4(as_type<half4>(ushort4(ushort4(b & 0x80) << 8 | ushort4(b & 0x7F) << 7))); }
+
+// What a lane has of four rows: eight channels, half of them 128 after the
+// others.
+struct Share { ushort4 words[2]; uchar4 scales[2]; };
+inline Share share_of(device const Quartet &q, uint lane) {
+    return { {q.words[lane], q.words[32+lane]}, {q.scales[lane/4], q.scales[8+lane/4]} };
+}
+// Four of the channels, a column for each token. The three bits of a
+// code without its sign are the last two of a half float's exponent and the
+// first one after them. All this is exact.
+inline float4x4 open_rows(thread const Share &s, uint i) {
+    const float4 scale = 0x1p14f*e4m3_scales(s.scales[i]);
+    float4x4 rows;
+    UNROLL for (uint c = 0; c < 4; ++c) {
+        const ushort4 code = ushort4(s.words[i][c]) >> ushort4(0, 4, 8, 12);
+        rows[c] = scale[c]*float4(as_type<half4>(ushort4((code & 7) << 9 | (code & 8) << 12)));
+    }
+    return rows;
+}
+
+// Normalize and rotate the keys of a token, then keep them and its values,
+// which follow the keys of all p[1] tokens. Each SIMD group has a head. A code
+// stands for 0, 0.5, 1, 1.5, 2, 3, 4 or 6 times the scale, and its highest bit
+// is the sign.
+kernel void cache_add(device const float4 *rows [[buffer(0)]], device const float4 *gamma [[buffer(1)]],
+                      device const float4 *rope [[buffer(2)]], device Pool *pools [[buffer(3)]],
+                      constant uint *p [[buffer(5)]], uint t [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint pos = p[0]+t, side = sg%2;
+    const bool key = sg < 2;
+    rows += ((key ? t : p[1]+t)*2+side)*64+lane;
+    float4 x[2] = { rows[0], rows[32] };
+    if (key) {
+        const float inv = rsqrt(simd_sum(dot(x[0], x[0])+dot(x[1], x[1]))/256.0f + as_type<float>(p[2]));
+        x[0] *= inv*gamma[lane];
+        x[1] *= inv*gamma[32+lane];
+        // The first 32 channels rotate against the next 32.
+        const float4 other = simd_shuffle(x[0], ushort(lane^8));
+        device const float4 *angle = rope+t*16+lane%8;
+        if (lane < 16) x[0] = x[0]*angle[0] + (lane < 8 ? -other : other)*angle[8];
+    }
+    device Quartet &out = key ? pools[pos/4].heads[side].keys : pools[pos/4].heads[side].values;
+    UNROLL for (uint i = 0; i < 2; ++i) {
+        const float4 a = abs(x[i]);
+        float peak = max(max(a.x, a.y), max(a.z, a.w));
+        peak = max(peak, simd_shuffle_xor(peak, 1));
+        peak = max(peak, simd_shuffle_xor(peak, 2));
+        const uchar scale = e4m3_bits(float4(max(peak*(1.0f/6.0f), 0x1p-9f))).x;
+        const float s = e4m3_scales(uchar4(scale)).x;
+        // Take the nearest code, and the even one of two.
+        uint4 code = uint4(a > 0.25f*s)+uint4(a >= 0.75f*s)+uint4(a > 1.25f*s)+uint4(a >= 1.75f*s)
+                   + uint4(a > 2.5f*s)+uint4(a >= 3.5f*s)+uint4(a > 5.0f*s);
+        code = (code | as_type<uint4>(x[i]) >> 31 << 3) << uint4(0, 4, 8, 12);
+        // Other groups write the other components at the same time, so this
+        // must not store whole vectors. A scale of 0xFF is not a number.
+        reinterpret_cast<device ushort *>(out.words+i*32+lane)[pos%4] = code.x | code.y | code.z | code.w;
+        if (lane%4 == 0) reinterpret_cast<device uchar *>(out.scales+i*8+lane/4)[pos%4] = peak < INFINITY ? scale : 0xFF;
+    }
+}
+
+// Unpack rows of keys and values for the tokens of a prompt that see them all.
+kernel void cache_open(device const Pool *pools [[buffer(0)]], device half4 *keys [[buffer(1)]], device half4 *values [[buffer(2)]],
+                       uint pool [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    const uint side = sg%2;
+    const Share share = share_of(sg < 2 ? pools[pool].heads[side].keys : pools[pool].heads[side].values, lane);
+    device half4 *to = (sg < 2 ? keys : values)+(pool*8+side)*64+lane;
+    UNROLL for (uint i = 0; i < 2; ++i) {
+        const float4x4 rows = open_rows(share, i);
+        UNROLL for (uint c = 0; c < 4; ++c) to[c*128+i*32] = half4(rows[c]);
+    }
+}
+"""

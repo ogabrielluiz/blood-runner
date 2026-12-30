@@ -11,6 +11,7 @@ priv struct PromptKernels {
     priv score: GpuObject
     priv queries: GpuObject
     priv attend: GpuObject
+    priv pools: GpuObject
     priv group: GpuObject
     priv gather: GpuObject
     priv gate_up: (GpuObject, GpuObject)
@@ -45,6 +46,7 @@ priv fn prompt_kernels(d: GpuObject, lib: GpuObject) -> PromptKernels needs { Me
         score: gpu_pipeline(d, lib, "prompt_score")?
         queries: gpu_pipeline(d, lib, "prompt_queries")?
         attend: gpu_pipeline(d, lib, "prompt_attend")?
+        pools: gpu_pipeline(d, lib, "prompt_pools")?
         group: gpu_pipeline(d, lib, "prompt_group")?
         gather: gpu_pipeline(d, lib, "prompt_gather")?
         gate_up: (gpu_pipeline(d, lib, "prompt_gate_up_32")?, gpu_pipeline(d, lib, "prompt_gate_up_64")?)
@@ -94,34 +96,52 @@ priv fn prompt_delta(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, w: Gpu
     q4_project(e, q, w.output, b.out, g.state, n)
 }
 
+// The tokens before this one see all keys. Prompts unpack those once for many
+// tokens. Later ones look at pools of their own choice, and unpack them for
+// themselves.
+priv const ALL_SEEN: u64 = 2051
+priv fn tokens_before_choice(pos: u64, n: u64) -> u64 { std.num.min(n, ALL_SEEN-std.num.min(pos, ALL_SEEN)) }
+
 priv fn prompt_attention(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, w: GpuAttention, b: GpuHybrid, s: SparseAttention,
     layer: u64, pos: u64, n: u64, saves: Vec<Save>) needs { Metal } {
     let ordinal = layer/b.shape.interval
-    let base = ordinal*g.capacity*512
-    let offset = base+pos*512
     qsa_remember(e, g, q, s, c, q.prompt.input, ordinal, pos, n, saves, false)
     qsa_choose(e, g, q, s, c, q.prompt.input, ordinal, pos, n, false)
+    q4_project(e, q, w.k, q.prompt.input, b.qkv, n)
+    q4_project(e, q, w.v, q.prompt.input, b.qkv, n, n*512)
+    cache_add(e, g, s, c, b.qkv, 0, w.k_param, ordinal, pos, n)
     q4_project(e, q, w.q, q.prompt.input, b.qkv, n)
-    q4_project(e, q, w.k, q.prompt.input, g.keys, n, offset)
-    q4_project(e, q, w.v, q.prompt.input, g.values, n, offset)
-    q4_heads(e, g, q, c, g.keys, w.k_param, c.kv_heads, offset, pos, n)
-    Metal.bind(e, b.qkv, 0, 0)
-    Metal.bind(e, w.q_param, 0, 1)
-    Metal.bind(e, g.rotary, pos*rotary_width(c)*4, 2)
-    Metal.bind(e, g.q, 0, 3)
-    dispatch(e, q.prompt.kernel.queries, Args { a: n.to_u32(), b: c.eps.to_bits() }, 16, n, 32)
-    prompt_attend(e, q.prompt.kernel.attend, g, s, b.qkv, base, pos, n)
+    let early = tokens_before_choice(pos, n)
+    if early > 0 {
+        prompt_queries(e, g, q, c, w, b, pos, 0, early)
+        bind_pools(e, g, s, ordinal, 0)
+        Metal.bind(e, g.keys, 0, 1)
+        Metal.bind(e, g.values, 0, 2)
+        dispatch(e, s.open, Args {}, (pos+early+3)/4, 1, 128)
+        Metal.bind(e, g.q, 0, 0)
+        Metal.bind(e, b.qkv, 0, 3)
+        Metal.bind(e, g.attention, 0, 4)
+        dispatch(e, q.prompt.kernel.attend, Args { a: pos.to_u32(), b: early.to_u32() }, (early+3)/4, 2, 128)
+    }
+    if early < n {
+        prompt_queries(e, g, q, c, w, b, pos, early, n-early)
+        Metal.bind(e, g.q, early*4096*4, 0)
+        bind_pools(e, g, s, ordinal, 1)
+        Metal.bind(e, s.chosen, early*512*4, 2)
+        Metal.bind(e, b.qkv, early*8192*4, 3)
+        Metal.bind(e, g.attention, early*4096*4, 4)
+        dispatch(e, q.prompt.kernel.pools, Args { a: (pos+early).to_u32(), b: (n-early).to_u32() }, 2, n-early, 128)
+    }
     q4_project(e, q, w.out, g.attention, g.state, n)
 }
 
-priv fn prompt_attend(e: GpuObject, kernel: GpuObject, g: GpuSession, s: SparseAttention, both: GpuObject, base: u64, pos: u64, n: u64) needs { Metal } {
-    Metal.bind(e, g.q, 0, 0)
-    Metal.bind(e, g.keys, base*4, 1)
-    Metal.bind(e, g.values, base*4, 2)
-    Metal.bind(e, s.chosen, 0, 3)
-    Metal.bind(e, both, 0, 4)
-    Metal.bind(e, g.attention, 0, 6)
-    dispatch(e, kernel, Args { a: pos.to_u32(), b: n.to_u32(), c: s.words.to_u32() }, (n+3)/4, 2, 128)
+// The queries of count tokens, from the first one of a step at pos on.
+priv fn prompt_queries(e: GpuObject, g: GpuSession, q: GpuQwen4, c: Config, w: GpuAttention, b: GpuHybrid, pos: u64, first: u64, count: u64) needs { Metal } {
+    Metal.bind(e, b.qkv, first*8192*4, 0)
+    Metal.bind(e, w.q_param, 0, 1)
+    Metal.bind(e, g.rotary, (pos+first)*rotary_width(c)*4, 2)
+    Metal.bind(e, g.q, first*4096*4, 3)
+    dispatch(e, q.prompt.kernel.queries, Args { a: count.to_u32(), b: c.eps.to_bits() }, 16, count, 32)
 }
 
 priv fn prompt_route(e: GpuObject, g: GpuSession, q: GpuQwen4, w: Experts, n: u64) needs { Metal } {

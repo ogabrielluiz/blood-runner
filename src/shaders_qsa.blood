@@ -2,10 +2,10 @@ namespace brunner
 
 // Qwen sparse attention (QSA). Pool four *raw* index keys from a ring of p[2],
 // apply the learned normalization, then rotate at the first position of that
-// pool.
+// pool. A pooled key has a byte for each channel.
 priv const QSA_SHADERS: str = """
 kernel void qsa_pool(device const float *keys [[buffer(0)]], device const float *gamma [[buffer(1)]],
-                     device const float *rope [[buffer(2)]], device float *pooled [[buffer(3)]],
+                     device const float *rope [[buffer(2)]], device uchar *pooled [[buffer(3)]],
                      constant uint *p [[buffer(5)]], uint group [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_threadgroup]]) {
     uint block = p[0]+group, pos = block*4;
@@ -17,22 +17,20 @@ kernel void qsa_pool(device const float *keys [[buffer(0)]], device const float 
     float inv = rsqrt(simd_sum(dot(v,v))/128.0f + as_type<float>(p[1]));
     for (uint j = 0; j < 4; ++j) v[j] *= inv*gamma[lane+j*32];
     float cs = rope[pos*64+lane], sn = rope[pos*64+lane+32];
-    uint out = block*128+lane;
-    pooled[out] = v.x*cs - v.y*sn;
-    pooled[out+32] = v.x*sn + v.y*cs;
-    pooled[out+64] = v.z;
-    pooled[out+96] = v.w;
+    v.xy = float2(v.x*cs - v.y*sn, v.x*sn + v.y*cs);
+    const uint4 bits = e4m3_bits(abs(v)) | as_type<uint4>(v) >> 31 << 7;
+    for (uint j = 0; j < 4; ++j) pooled[block*128+lane+32*j] = bits[j];
 }
 
 // Sum rectified dot products across the four index query heads. The
 // common positive scale does not change the ordering of the pools.
-kernel void qsa_score(device const float4 *q [[buffer(0)]], device const float4 *keys [[buffer(1)]],
+kernel void qsa_score(device const float4 *q [[buffer(0)]], device const uchar4 *keys [[buffer(1)]],
                       device float *score [[buffer(2)]], constant uint *p [[buffer(5)]],
                       uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     uint t = group.y, pool = group.x*4+tid/32, lane = tid%32;
     uint count = (p[0]+t+1)/4;
     if (pool >= count || count <= 512) return;
-    float4 k = keys[pool*32+lane];
+    float4 k = e4m3_floats(keys[pool*32+lane]);
     float v = 0;
     for (uint h = 0; h < 4; ++h) {
         float dotp = simd_sum(dot(q[(t*4+h)*32+lane], k));
@@ -54,11 +52,10 @@ inline uint sum_before(uint value, threadgroup uint *totals, uint sg, uint lane)
 // Find the 512th score with four radix passes. Non-negative binary32
 // scores have the same ordering as unsigned integers. Compact in time
 // order and resolve ties by earliest position; never admit a future key.
-// Leave the result as a list of pools and as one bit for each pool. A thread
-// owns a radix bucket, then a run of words for 32 pools each.
+// A thread owns a radix bucket, then a run of words with a bit for each of 32
+// pools.
 template <uint WORDS>
-kernel void qsa_select(device const uint *all [[buffer(0)]], device uint *selected [[buffer(1)]],
-                       device uint *chosen [[buffer(2)]], constant uint *p [[buffer(5)]],
+kernel void qsa_select(device const uint *all [[buffer(0)]], device uint *chosen [[buffer(1)]], constant uint *p [[buffer(5)]],
                        uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     const uint count = (p[0]+t+1)/4, words = (count+31)/32, sg = tid/32, lane = tid%32;
     if (count <= 512) return;
@@ -103,14 +100,13 @@ kernel void qsa_select(device const uint *all [[buffer(0)]], device uint *select
         above[w] |= ties;
         taken += popcount(above[w]);
     }
-    device uint *out = selected + t*512 + sum_before(taken, totals, sg, lane);
+    device uint *out = chosen + t*512 + sum_before(taken, totals, sg, lane);
     for (uint w = first; w < end; ++w) {
-        chosen[t*p[2]+w] = above[w];
         for (uint word = above[w]; word; word &= word-1) *out++ = w*32+ctz(word);
     }
 }
 // For contexts of 32,768 and 262,144 tokens. A group that needs less memory
 // leaves room for others.
-template [[host_name("qsa_select")]] kernel void qsa_select<256>(device const uint *, device uint *, device uint *, constant uint *, uint, uint);
-template [[host_name("qsa_select_long")]] kernel void qsa_select<2048>(device const uint *, device uint *, device uint *, constant uint *, uint, uint);
+template [[host_name("qsa_select")]] kernel void qsa_select<256>(device const uint *, device uint *, constant uint *, uint, uint);
+template [[host_name("qsa_select_long")]] kernel void qsa_select<2048>(device const uint *, device uint *, constant uint *, uint, uint);
 """

@@ -1,0 +1,314 @@
+namespace brunner
+
+// The format that Qwen4 was trained with, once more and in another way: these
+// functions look for the nearest of all values, where the kernels compare and
+// work with the bits of a float.
+priv fn byte_value(b: u64) -> f64 { (if b < 8 { b } else { (8+b%8) << (b/8-1) }).to_f64()/512.0 }
+
+priv fn code_value(code: u64) -> f64 {
+    let size: Vec<f64> = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+    if code < 8 { size[code] } else { -size[code-8] }
+}
+
+// The number of the nearest of some growing values, the even one of two.
+priv fn nearest(x: f64, count: u64, value: u64 -> f64) -> u64 {
+    let best: u64 = 0
+    for i in 1..count {
+        let more = std.f64.abs(value(i)-x)-std.f64.abs(value(best)-x)
+        if more < 0.0 || (more == 0.0 && i%2 == 0) { best = i }
+    }
+    best
+}
+
+// The byte for the scale of 16 channels. Like vLLM, this multiplies by a sixth
+// in 32 bits.
+priv fn scale_byte(x: [f32]) -> u64 {
+    let peak: f32 = 0.0
+    for v in x { peak = std.num.max(peak, std.f32.abs(v)) }
+    let scale = std.num.min(std.num.max(peak*(1.0/6.0), 1.0/512.0), 448.0)
+    nearest(scale.to_f64(), 127, { b => byte_value(b) })
+}
+
+priv fn channel_code(x: f32, scale: f64) -> u64 {
+    nearest(std.f64.abs(x.to_f64()), 8, { i => scale*code_value(i) }) | ((x.to_bits() >> 31) << 3).to_u64()
+}
+
+// The index has a byte for each channel, with its sign in the highest bit.
+priv fn index_byte(x: f32) -> u64 {
+    nearest(std.f64.abs(x.to_f64()), 127, { b => byte_value(b) }) | ((x.to_bits() >> 31) << 7).to_u64()
+}
+
+priv fn index_value(byte: u64) -> f32 { (if byte < 128 { byte_value(byte) } else { -byte_value(byte-128) }).to_f32() }
+
+priv fn index_words(keys: [f32]) -> Vec<u32> {
+    let words: Vec<u32> = Vec.filled(keys.len()/4, 0)
+    for i in 0..keys.len() { words[i/4] |= index_byte(keys[i]).to_u32() << (8*(i%4)).to_u32() }
+    move words
+}
+
+// A pool of four tokens has 576 words: 144 for each of the two heads' keys and
+// values. They start with a half word for every four channels of a token, and
+// end with a byte for every 16.
+priv const POOL_WORDS: u64 = 576
+
+priv fn part_of(token: u64, side: u64, values: bool) -> u64 { (token/4*4+side*2+(if values { 1 } else { 0 }))*144 }
+
+priv fn kept_scale(words: [u32], token: u64, side: u64, values: bool, group: u64) -> u64 {
+    ((words[part_of(token, side, values)+128+group] >> (8*(token%4)).to_u32()) & 255).to_u64()
+}
+
+priv fn kept_code(words: [u32], token: u64, side: u64, values: bool, i: u64) -> u64 {
+    let c = token%4
+    ((words[part_of(token, side, values)+i/4*2+c/2] >> (16*(c%2)+4*(i%4)).to_u32()) & 15).to_u64()
+}
+
+// Put rows of 512 keys or values into the words of their pools.
+priv fn pack_rows(mut words: Vec<u32>, rows: [f32], values: bool) {
+    for i in 0..rows.len()/16 {
+        let token = i/32
+        let x = rows[i*16..i*16+16]
+        let byte = scale_byte(x)
+        let at = part_of(token, i/16%2, values)
+        words[at+128+i%16] |= byte.to_u32() << (8*(token%4)).to_u32()
+        for j in 0..16 {
+            let code = channel_code(x[j], byte_value(byte)).to_u32()
+            words[at+(i%16*4+j/4)*2+token%4/2] |= code << (16*(token%2)+4*(j%4)).to_u32()
+        }
+    }
+}
+
+priv fn packed_pools(keys: [f32], values: [f32]) -> Vec<u32> {
+    let words: Vec<u32> = Vec.filled((keys.len()/512+3)/4*POOL_WORDS, 0)
+    pack_rows(mut words, keys, false)
+    pack_rows(mut words, values, true)
+    move words
+}
+
+// What the pools hold of the first tokens, in rows of 512.
+priv fn kept_rows(words: [u32], tokens: u64, values: bool) -> Vec<f32> {
+    let rows: Vec<f32> = []
+    for i in 0..tokens*512 {
+        let token = i/512
+        let scale = byte_value(kept_scale(words, token, i/256%2, values, i%256/16))
+        rows.push((scale*code_value(kept_code(words, token, i/256%2, values, i%256))).to_f32())
+    }
+    move rows
+}
+
+priv fn eps_of_tests() -> f32 { 0.000001 }
+
+// Groups of 16 channels whose scales cover all sizes. In some of them the
+// scale lies halfway between two that a byte can have, or gets there because a
+// sixth is rounded. In all with even steps some channels lie halfway between
+// two codes. Together they have each of these cases.
+priv fn hard_group(i: u64, mut rng: std.rand.Rng) -> Vec<f32> {
+    let unit = std.f32.from_bits((118+(i%18).to_u32()) << 23)
+    let x: Vec<f32> = []
+    match i%8 {
+        0 | 1 | 2 | 3 | 4 => {
+            let peak: f32 = [6.0f32, 6.375, 7.125, 7.1249995, 15.0][i%8]
+            for k in 0..16 { x.push(unit*0.25*(((k*11+i*5)%49).to_f32()-24.0)) }
+            x[i%16] = if i%2 == 0 { unit*peak } else { -unit*peak }
+        }
+        5 => { for _ in 0..16 { x.push(rng.range_f32(-6.0, 6.0)*unit) } }
+        6 => { for _ in 0..16 { x.push(rng.range_f32(-6.0, 6.0)/1048576.0) } }
+        _ => { for _ in 0..16 { x.push(rng.range_f32(-20000.0, 20000.0)) } }
+    }
+    move x
+}
+
+// The first of these tokens is the last one of its pool, and the last one the
+// second. The others in both pools must stay as they are.
+test "keys and values are kept in the format that Qwen4 was trained with" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let pos: u64 = 3
+        let n: u64 = 7
+        let rng = std.rand.seeded(1)
+        let keys: Vec<f32> = []
+        for i in 0..n*512 { keys.push(rng.range_f32(-1.0, 1.0)*(1+i/16%5).to_f32()) }
+        let values: Vec<f32> = []
+        for i in 0..n*32 { values.append_copy(hard_group(i, mut rng)) }
+        // One token has a key that is not a number, another an infinite value.
+        keys[2*512+300] = std.f32.NAN
+        values[4*512+20] = std.f32.INFINITY
+        let raw = keys.clone()
+        raw.append_copy(values)
+        let scale: Vec<f32> = []
+        for i in 0..256 { scale.push(0.5+i.to_f32()/256.0) }
+        let rope: Vec<f32> = []
+        for i in 0..n*64 { rope.push(noise(i*3)/2.0) }
+        let before: Vec<u32> = Vec.filled(3*POOL_WORDS, 0xA5A5A5A5)
+        let pools = gpu_words(b.d, before)?
+        run_kernel(b, "cache_add", [
+            (0, gpu_floats(b.d, raw)?), (1, gpu_floats(b.d, scale)?), (2, gpu_floats(b.d, rope)?), (3, pools)
+        ], Args { a: pos.to_u32(), b: n.to_u32(), c: eps_of_tests().to_bits() }, n, 1, 128)?
+        let words = words_of(pools, before.len())
+        for token in 0..12 {
+            for side in 0..2 {
+                for group in 0..16 {
+                    let inside = token >= pos && token < pos+n
+                    let t = if inside { token-pos } else { 0 }
+                    let from = t*512+side*256+group*16
+                    if !inside {
+                        for part in [false, true] {
+                            assert kept_scale(words, token, side, part, group) == 0xA5
+                            for i in group*16..group*16+16 { assert kept_code(words, token, side, part, i) == if i%2 == 0 { 5 } else { 10 } }
+                        }
+                        continue
+                    }
+                    // The values are there to the bit.
+                    let x = values.view_of()[from..from+16]
+                    let byte = kept_scale(words, token, side, true, group)
+                    if t == 4 && side == 0 && group == 1 { assert byte == 0xFF } else {
+                        std.test.assert_eq("scale of value $token $side $group", byte, scale_byte(x))
+                        for i in 0..16 {
+                            std.test.assert_eq("value $token $side $group $i", kept_code(words, token, side, true, group*16+i), channel_code(x[i], byte_value(byte)))
+                        }
+                    }
+                    if t == 2 && side == 1 { assert kept_scale(words, token, side, false, group) == 0xFF }
+                }
+            }
+        }
+        // The keys are normalized and rotated first, which rounds. So leave
+        // out what is close to the middle between two codes or two scales.
+        let left_out: u64 = 0
+        for t in 0..n {
+            for side in 0..2 {
+                if t == 2 && side == 1 { continue }
+                let key = keys.view_of()[(t*2+side)*256..(t*2+side+1)*256]
+                let square: f64 = 0.0
+                for v in key { square += v.to_f64()*v.to_f64() }
+                let rms = std.f64.sqrt(square/256.0+eps_of_tests().to_f64())
+                let turned: Vec<f64> = []
+                for j in 0..256 {
+                    let v = key[j].to_f64()*scale[j].to_f64()
+                    if j < 32 { v = v*rope[t*64+j].to_f64()-key[j+32].to_f64()*scale[j+32].to_f64()*rope[t*64+j+32].to_f64() }
+                    else if j < 64 { v = v*rope[t*64+j-32].to_f64()+key[j-32].to_f64()*scale[j-32].to_f64()*rope[t*64+j].to_f64() }
+                    turned.push(v/rms)
+                }
+                for group in 0..16 {
+                    let low: Vec<f32> = []
+                    let high: Vec<f32> = []
+                    for i in 0..16 {
+                        low.push((turned[group*16+i]*0.99999).to_f32())
+                        high.push((turned[group*16+i]*1.00001).to_f32())
+                    }
+                    let byte = scale_byte(low)
+                    if byte != scale_byte(high) { left_out += 16; continue }
+                    std.test.assert_eq("scale of key $t $side $group", kept_scale(words, pos+t, side, false, group), byte)
+                    for i in 0..16 {
+                        let code = channel_code(low[i], byte_value(byte))
+                        if std.f32.abs(low[i]) < 0.00001 || code != channel_code(high[i], byte_value(byte)) { left_out += 1; continue }
+                        std.test.assert_eq("key $t $side $group $i", kept_code(words, pos+t, side, false, group*16+i), code)
+                    }
+                }
+            }
+        }
+        std.test.assert_msg(left_out < 40, "left out $left_out of 3328 channels")
+    }
+}
+
+// Two pools have 512 groups of 16 channels, enough for each of the 126 scales
+// with all 16 codes.
+test "every code of every scale opens to its value" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let words: Vec<u32> = Vec.filled(2*POOL_WORDS, 0)
+        for token in 0..8 {
+            for side in 0..2 {
+                for values in [false, true] {
+                    let at = part_of(token, side, values)
+                    for i in 0..256 {
+                        let code = ((i+token+i/16)%16).to_u32()
+                        words[at+i/4*2+token%4/2] |= code << (16*(token%2)+4*(i%4)).to_u32()
+                    }
+                    for group in 0..16 {
+                        let scale = (((token*2+side)*2+(if values { 1 } else { 0 }))*16+group)%126+1
+                        words[at+128+group] |= scale.to_u32() << (8*(token%4)).to_u32()
+                    }
+                }
+            }
+        }
+        let keys = gpu_buffer(b.d, 8*256)?
+        let values = gpu_buffer(b.d, 8*256)?
+        run_kernel(b, "cache_open", [(0, gpu_words(b.d, words)?), (1, keys), (2, values)], Args {}, 2, 1, 128)?
+        for item in [(false, words_of(keys, 8*256)), (true, words_of(values, 8*256))] {
+            for token in 0..8 {
+                for i in 0..512 {
+                    let code = kept_code(words, token, i/256, item.0, i%256)
+                    let scale = byte_value(kept_scale(words, token, i/256, item.0, i%256/16))
+                    let expected: u32 = if code == 8 { 0x8000 } else { half_bits((scale*code_value(code)).to_f32()) }
+                    let found = (item.1[token*256+i/2] >> (16*(i%2)).to_u32()) & 0xFFFF
+                    std.test.assert_eq("code $code times $scale", found, expected)
+                }
+            }
+        }
+    }
+}
+
+// From 2,052 keys on a token sees 512 chosen pools and the last incomplete one.
+// Nobody chooses the fourth pool, which is not a number, and each token leaves
+// out some others that its neighbors need. The keys of later tokens have the
+// highest scores, and what follows the last token is not a number.
+// The index starts to choose once there are more than 512 complete pools.
+test "a step is split where the index starts to choose" {
+    for pos in 2030..2070 {
+        for n in [1u64, 2, 17, 256] {
+            let early: u64 = 0
+            for t in 0..n { if (pos+t+1)/4 <= 512 { early += 1 } }
+            std.test.assert_eq("position $pos, $n tokens", tokens_before_choice(pos, n), early)
+        }
+    }
+}
+
+test "later tokens of a prompt see their chosen pools and the keys after them" {
+    provide { Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let b = kernel_bench()?
+        let n: u64 = 6
+        for pos in [2051u64, 2701] {
+            let keys: Vec<f32> = []
+            let values: Vec<f32> = []
+            steep_rows(pos+n, mut keys, mut values)
+            let words = packed_pools(keys, values)
+            keys = kept_rows(words, pos+n, false)
+            values = kept_rows(words, pos+n, true)
+            for part in 0..4 {
+                for i in 128..144 {
+                    words[3*POOL_WORDS+part*144+i] = 0xFFFFFFFF
+                    words[words.len()-POOL_WORDS+part*144+i] |= 0xFFFFFFFFu32 << (8*((pos+n)%4)).to_u32()
+                }
+            }
+            let chosen: Vec<u32> = []
+            let seen: Vec<bool> = Vec.filled(n*(pos+n), true)
+            for t in 0..n {
+                let pools = (pos+t+1)/4
+                let out: Vec<bool> = Vec.filled(pools, false)
+                out[3] = true
+                let left = pools-513
+                let k = t*37
+                while left > 0 {
+                    if !out[k%pools] { out[k%pools] = true; left -= 1 }
+                    k += 11
+                }
+                for i in 0..pools {
+                    if out[i] { for j in i*4..i*4+4 { seen[t*(pos+n)+j] = false } } else { chosen.push(i.to_u32()) }
+                }
+                assert chosen.len() == (t+1)*512
+            }
+            let queries = steep_queries(n)
+            let both = noises(n*16*512)
+            let out = gpu_buffer(b.d, n*4096)?
+            run_kernel(b, "prompt_pools", [
+                (0, gpu_floats(b.d, queries)?), (1, gpu_words(b.d, words)?), (2, gpu_words(b.d, chosen)?), (3, gpu_floats(b.d, both)?), (4, out)
+            ], Args { a: pos.to_u32(), b: n.to_u32() }, 2, n, 128)?
+            assert sums_agree(floats_of(out, n*4096), queries, keys, values, both, pos, n, [0, 3, 4, 7, 8, 13], { t, i => seen[t*(pos+n)+i] })
+        }
+    }
+}

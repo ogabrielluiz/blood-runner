@@ -68,6 +68,13 @@ priv fn half_bits(x: f32) -> u32 {
     ((bits >> 16) & 0x8000) | (((bits >> 13) & 0x3FFFF)-0x1C000)
 }
 
+// Pairs of half floats for values that have one.
+priv fn half_pairs(values: [f32]) -> Vec<u32> {
+    let pairs: Vec<u32> = []
+    for i in 0..values.len()/2 { pairs.push(half_bits(values[2*i]) | (half_bits(values[2*i+1]) << 16)) }
+    move pairs
+}
+
 priv fn silu(x: f32) -> f32 { x/(1.0+std.f32.exp(-x)) }
 
 // Unlike those of quant_bytes, these blocks differ between rows and experts.
@@ -178,9 +185,7 @@ test "Qwen4 expert bundles agree with independent unpacked dots" {
             // The last bundle can start at the last pick and still reads 32 rows.
             assert pick_rows(count/8) >= count-1+32
             while x.len() < pick_rows(count/8)*cols { x.push(std.f32.NAN) }
-            let halves: Vec<u32> = []
-            for i in 0..x.len()/2 { halves.push(half_bits(x[2*i]) | (half_bits(x[2*i+1]) << 16)) }
-            let input = if gated { gpu_words(b.d, halves)? } else { gpu_floats(b.d, x)? }
+            let input = if gated { gpu_words(b.d, half_pairs(x))? } else { gpu_floats(b.d, x)? }
             let bundles: Vec<u32> = [2, 0, split.to_u32(), 1, split.to_u32(), 10]
             let found: Vec<u32> = []
             // The up weights start one expert after the gate weights.
@@ -305,19 +310,19 @@ test "Qwen4 prompt queries are normalized, rotated and grouped by key head" {
 // Neither the tokens nor the pools fill their last tile. What follows the last
 // token is not a number.
 priv fn prompt_scores(b: Bench, queries: [f32], keys: [f32], n: u64, room: u64, pos: u64) -> Vec<f32>
-    needs { Metal, TextSystem } fails { Problem } {
+    needs { Metal, TextSystem, std.Unsafe } fails { Problem } {
     let rows: Vec<f32> = Vec.filled((n+31)/32*32*512, std.f32.NAN)
     for i in 0..n*512 { rows[i] = queries[i] }
     let blank: Vec<f32> = Vec.filled((n+1)*room, -1.0)
     let out = gpu_floats(b.d, blank)?
-    run_kernel(b, "prompt_score", [(0, gpu_floats(b.d, rows)?), (1, gpu_floats(b.d, keys)?), (2, out)],
+    run_kernel(b, "prompt_score", [(0, gpu_floats(b.d, rows)?), (1, gpu_words(b.d, index_words(keys))?), (2, out)],
         Args { a: n.to_u32(), b: room.to_u32() }, ((pos+n)/4+31)/32, 1, 128)?
     floats_of(out, (n+1)*room)
 }
 
-// Half floats hold these values exactly, and 32 bits hold their sums.
+// The bytes of the index hold these values exactly, and 32 bits their sums.
 test "every token of a prompt scores all pools behind it" {
-    provide { Metal, TextSystem } {
+    provide { Metal, TextSystem, std.Unsafe } {
         let pool = Metal.pool()
         defer Metal.drain(pool)
         let b = kernel_bench()?
@@ -342,7 +347,7 @@ test "every token of a prompt scores all pools behind it" {
 }
 
 test "a token gives the pools the same scores wherever a prompt is cut" {
-    provide { Metal, TextSystem } {
+    provide { Metal, TextSystem, std.Unsafe } {
         let pool = Metal.pool()
         defer Metal.drain(pool)
         let b = kernel_bench()?
@@ -363,73 +368,72 @@ test "a token gives the pools the same scores wherever a prompt is cut" {
     }
 }
 
-// Past 2,051 visible keys a token only sees the chosen pools and the last
-// incomplete one. Nobody chooses from the third block of 128 keys, so it is
-// not even read, or from the last block, whose incomplete pool still counts.
-// Every other token also ignores the first block, which its neighbors need.
-// Unread keys and those past the last token are not numbers. Scores grow
-// along the prompt for some heads and fall for others.
-test "Qwen4 prompt attention sees the chosen keys up to each token and no others" {
+// The scores of some tokens against what they may see: for each head the gated
+// sum of the values, weighted by a softmax. The queries of the eight heads with
+// the same keys lie together, and those of all tokens for the first keys before
+// the others.
+priv fn sums_agree(actual: [f32], queries: [f32], keys: [f32], values: [f32], both: [f32], pos: u64, n: u64, heads: [u64],
+    sees: (u64, u64) -> bool) -> bool {
+    for t in 0..n {
+        for head in heads {
+            let side = head/8
+            let at = ((side*n+t)*8+head%8)*256
+            let sum: Vec<f64> = Vec.filled(256, 0.0)
+            let total: f64 = 0.0
+            for i in 0..pos+t+1 {
+                if !sees(t, i) { continue }
+                let weight = std.f64.exp(dot_of(queries[at..at+256], keys, i*512+side*256).0.to_f64()/16.0)
+                total += weight
+                for j in 0..256 { sum[j] += weight*values[i*512+side*256+j].to_f64() }
+            }
+            for j in 0..256 {
+                let gate = both[(t*16+head)*512+256+j]
+                let expected = (sum[j]/total).to_f32()/(1.0+std.f32.exp(-gate))
+                if !(std.f32.abs(actual[(t*16+head)*256+j]-expected) < 0.002) { return false }
+            }
+        }
+    }
+    true
+}
+
+// Scores that grow along the prompt for some heads and fall for others.
+priv fn steep_queries(n: u64) -> Vec<f32> {
+    let queries = noises(n*4096, 0.5)
+    for h in 0..n*16 { queries[h*256] = if h%3 == 0 { -16.0 } else { 16.0 } }
+    move queries
+}
+
+// Rows of keys and values for some tokens. Half floats hold them exactly.
+priv fn steep_rows(count: u64, mut keys: Vec<f32>, mut values: Vec<f32>) {
+    for i in 0..count*512 {
+        keys.push(if i%256 == 0 { (384*(i/512)/count).to_f32()/64.0 } else { noise(i)/8.0 })
+        values.push(noise(i/512*77+i%512*5))
+    }
+}
+
+// Rows past the last token are not numbers.
+test "the first tokens of a prompt see all keys up to their own" {
     provide { Metal, TextSystem, std.Unsafe } {
         let pool = Metal.pool()
         defer Metal.drain(pool)
         let b = kernel_bench()?
         let n: u64 = 6
-        let starts: Vec<u64> = [0, 125, 2048, 2055]
-        for pos in starts {
-            let words = (pos+n+127)/128
-            let chosen: Vec<u32> = Vec.filled(n*words, 0)
-            for t in 0..n {
-                for p in 0..(pos+t+1)/4 {
-                    if p/32 == 2 || p/32 == 16 || (p < 32 && t%2 == 0) { continue }
-                    if (p*7+t)%5 > 0 { chosen[t*words+p/32] |= 1u32 << (p%32).to_u32() }
-                }
-            }
-            let rows = (pos+n+127)/128*128
-            let keys: Vec<f32> = Vec.filled(rows*512, std.f32.NAN)
-            let values: Vec<f32> = Vec.filled(rows*512, std.f32.NAN)
-            for i in 0..pos+n {
-                if pos > 2050 && i/128 == 2 { continue }
-                let slope = 6.0*i.to_f32()/(pos+n).to_f32()
-                for j in 0..512 {
-                    keys[i*512+j] = if j%256 == 0 { slope } else { noise(i*512+j)/8.0 }
-                    values[i*512+j] = noise(i*77+j*5)
-                }
-            }
-            let queries = noises(n*4096, 0.5)
-            for h in 0..n*16 { queries[h*256] = if h%3 == 0 { -16.0 } else { 16.0 } }
+        for pos in [0u64, 125, 2045] {
+            let keys: Vec<f32> = []
+            let values: Vec<f32> = []
+            steep_rows(pos+n, mut keys, mut values)
+            while keys.len() < (pos+n+127)/128*128*512 { keys.push(std.f32.NAN); values.push(std.f32.NAN) }
+            let queries = steep_queries(n)
             // The last four tokens are read as a whole.
             while queries.len() < (n+(n+3)/4*4)*2048 { queries.push(std.f32.NAN) }
             let both = noises(n*16*512)
             let out = gpu_buffer(b.d, n*4096)?
             run_kernel(b, "prompt_attend", [
-                (0, gpu_floats(b.d, queries)?), (1, gpu_floats(b.d, keys)?), (2, gpu_floats(b.d, values)?)
-                (3, gpu_words(b.d, chosen)?), (4, gpu_floats(b.d, both)?), (6, out)
-            ], Args { a: pos.to_u32(), b: n.to_u32(), c: words.to_u32() }, (n+3)/4, 2, 128)?
-            let actual = floats_of(out, n*4096)
+                (0, gpu_floats(b.d, queries)?), (1, gpu_words(b.d, half_pairs(keys))?), (2, gpu_words(b.d, half_pairs(values))?)
+                (3, gpu_floats(b.d, both)?), (4, out)
+            ], Args { a: pos.to_u32(), b: n.to_u32() }, (n+3)/4, 2, 128)?
             let heads: Vec<u64> = if pos > 2000 { [0, 7, 8, 13] } else { [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] }
-            for t in 0..n {
-                let seen = pos+t+1
-                for head in heads {
-                    let side = head/8
-                    let q = queries.view_of()[((side*n+t)*8+head%8)*256..((side*n+t)*8+head%8+1)*256]
-                    let sum: Vec<f64> = Vec.filled(256, 0.0)
-                    let total: f64 = 0.0
-                    for i in 0..seen {
-                        let p = i/4
-                        if seen >= 2052 && p < seen/4 && (chosen[t*words+p/32] >> (p%32).to_u32()) & 1 == 0 { continue }
-                        let score = dot_of(q, keys, i*512+side*256).0
-                        let weight = std.f64.exp(score.to_f64()/16.0)
-                        total += weight
-                        for j in 0..256 { sum[j] += weight*values[i*512+side*256+j].to_f64() }
-                    }
-                    for j in 0..256 {
-                        let gate = both[(t*16+head)*512+256+j]
-                        let expected = (sum[j]/total).to_f32()/(1.0+std.f32.exp(-gate))
-                        assert std.f32.abs(actual[(t*16+head)*256+j]-expected) < 0.002
-                    }
-                }
-            }
+            assert sums_agree(floats_of(out, n*4096), queries, keys, values, both, pos, n, heads, { _t, _i => true })
         }
     }
 }

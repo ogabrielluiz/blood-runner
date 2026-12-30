@@ -134,12 +134,13 @@ priv fn draft_read(e: GpuObject, g: GpuSession, q: GpuQwen4, d: GpuDraft, c: Con
     q4_rows(e, q, d.join, q.outputs, streams, 4*n, 0, exact)
     q4_mix(e, q, streams, d.block.attention, c.eps, n, 0, q.prompt.input, q.low, 0, exact)
     let .Full { weights } = d.block.mixer else { return }
+    let .Some(b) = g.hybrid else { return }
+    let .Some(a) = g.sparse else { return }
     let ordinal = c.layers/4
-    let offset = (ordinal*g.capacity+pos)*512
-    q4_rows(e, q, weights.k, q.prompt.input, g.keys, n, offset, exact)
-    q4_rows(e, q, weights.v, q.prompt.input, g.values, n, offset, exact)
-    q4_heads(e, g, q, c, g.keys, weights.k_param, c.kv_heads, offset, pos, n)
-    if g.sparse is .Some(a) { qsa_remember(e, g, q, a, c, q.prompt.input, ordinal, pos, n, saves, exact) }
+    q4_rows(e, q, weights.k, q.prompt.input, b.qkv, n, 0, exact)
+    q4_rows(e, q, weights.v, q.prompt.input, b.qkv, n, n*512, exact)
+    cache_add(e, g, a, c, b.qkv, 0, weights.k_param, ordinal, pos, n)
+    qsa_remember(e, g, q, a, c, q.prompt.input, ordinal, pos, n, saves, exact)
 }
 
 // Take the last token just read, which is in the given row and at pos, through
@@ -157,7 +158,7 @@ priv fn draft_guess(mut line: GpuLine, g: GpuSession, q: GpuQwen4, s: GpuStep, d
     q4_queries(e, g, q, b, 1)
     q4_heads(e, g, q, c, g.q, weights.q_param, c.heads, 0, pos, 1)
     qsa_choose(e, g, q, a, c, q.prompt.input, ordinal, pos, 1, true, row*2048)
-    step_attend(e, g, s, a, b, ordinal*g.capacity*512, pos, 1)
+    step_attend(e, g, s, a, b, ordinal, pos, 1)
     q4_rows(e, q, weights.out, g.attention, g.state, 1, 0, true)
     q4_inject(e, q, streams, g.state, q.low, 1, row, row)
     q4_mix(e, q, streams, d.block.ffn, c.eps, 1, row, g.normalized, q.low)

@@ -165,7 +165,7 @@ constexpr constant bool HEAD_NORM = ${c.qk_norm}, GATED = $gated;
     }
     let picks = "$EXACT_MATH\n$PICK_SHADERS"
     if shapes.tiles.is_empty() { return gpu_library(d, "$sizes\n$SHADERS\n$SMALL_SHADERS\n$delta\n$made\n$picks")? }
-    made = "${made}PROMPT_ATTEND(${c.heads}, ${c.kv_heads}, ${c.head_dim}, half, $gated, false, false)\n"
+    made = "${made}PROMPT_ATTEND(${c.heads}, ${c.kv_heads}, ${c.head_dim}, $gated, false)\n"
     gpu_library(d, "$sizes\n$SHADERS\n$TILE_SHADERS\n$SMALL_SHADERS\n$delta\n$made\n$picks", .Some(tile_language()?))?
 }
 
@@ -301,8 +301,8 @@ priv fn small_prompt_attend(e: GpuObject, g: GpuSession, c: Config, w: GpuAttent
     Metal.bind(e, p.turned, 0, 0)
     Metal.bind(e, g.keys, base, 1)
     Metal.bind(e, g.values, base, 2)
-    Metal.bind(e, queries, 0, 4)
-    Metal.bind(e, g.attention, 0, 6)
+    Metal.bind(e, queries, 0, 3)
+    Metal.bind(e, g.attention, 0, 4)
     dispatch(e, p.attend, Args { a: run.pos.to_u32(), b: run.n.to_u32() }, (run.n+span-1)/span, c.kv_heads, 128)
 }
 

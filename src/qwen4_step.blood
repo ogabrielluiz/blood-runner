@@ -164,35 +164,33 @@ priv fn step_scan(e: GpuObject, s: GpuStep, b: GpuHybrid, ordinal: u64, first: u
 
 priv fn step_attention(e: GpuObject, g: GpuSession, q: GpuQwen4, s: GpuStep, c: Config, w: GpuAttention, b: GpuHybrid,
     layer: u64, pass: Pass) needs { Metal } {
+    let .Some(a) = g.sparse else { return }
     let ordinal = layer/b.shape.interval
-    let base = ordinal*g.capacity*512
-    let offset = base+pass.pos*512
+    // The keys and values go behind the queries and gates of two tokens.
+    let raw: u64 = 2*8192
     Metal.bind(e, w.q.data, w.q.offset, 0)
     Metal.bind(e, g.normalized, 0, 1)
     Metal.bind(e, b.qkv, 0, 2)
     Metal.bind(e, w.k.data, w.k.offset, 3)
-    Metal.bind(e, g.keys, offset*4, 4)
+    Metal.bind(e, b.qkv, raw*4, 4)
     Metal.bind(e, w.v.data, w.v.offset, 6)
-    Metal.bind(e, g.values, offset*4, 7)
+    Metal.bind(e, b.qkv, (raw+pass.n*512)*4, 7)
     dispatch(e, s.kernel.sized[pass.n-1].queries, Args {}, 2304, 1, 128)
     q4_queries(e, g, q, b, pass.n)
     q4_heads(e, g, q, c, g.q, w.q_param, c.heads, 0, pass.pos, pass.n)
-    q4_heads(e, g, q, c, g.keys, w.k_param, c.kv_heads, offset, pass.pos, pass.n)
-    if g.sparse is .Some(a) {
-        qsa_remember(e, g, q, a, c, g.normalized, ordinal, pass.pos, pass.n, [], true)
-        qsa_choose(e, g, q, a, c, g.normalized, ordinal, pass.pos, pass.n, true)
-        step_attend(e, g, s, a, b, base, pass.pos, pass.n)
-    }
+    cache_add(e, g, a, c, b.qkv, raw, w.k_param, ordinal, pass.pos, pass.n)
+    qsa_remember(e, g, q, a, c, g.normalized, ordinal, pass.pos, pass.n, [], true)
+    qsa_choose(e, g, q, a, c, g.normalized, ordinal, pass.pos, pass.n, true)
+    step_attend(e, g, s, a, b, ordinal, pass.pos, pass.n)
     step_out(e, q, s, w.out, g.attention, pass.n)
 }
 
-priv fn step_attend(e: GpuObject, g: GpuSession, s: GpuStep, a: SparseAttention, b: GpuHybrid, base: u64, pos: u64, n: u64) needs { Metal } {
+priv fn step_attend(e: GpuObject, g: GpuSession, s: GpuStep, a: SparseAttention, b: GpuHybrid, ordinal: u64, pos: u64, n: u64) needs { Metal } {
     let args = Args { a: pos.to_u32() }
     Metal.bind(e, g.q, 0, 0)
-    Metal.bind(e, g.keys, base*4, 1)
-    Metal.bind(e, g.values, base*4, 2)
-    Metal.bind(e, a.selected, 0, 3)
-    Metal.bind(e, s.partials, 0, 4)
+    bind_pools(e, g, a, ordinal, 1)
+    Metal.bind(e, a.chosen, 0, 2)
+    Metal.bind(e, s.partials, 0, 3)
     dispatch(e, s.kernel.partial, args, (std.num.min(pos+n, 2051)+127)/128, 16*n, 128)
     Metal.bind(e, s.partials, 0, 0)
     Metal.bind(e, b.qkv, 0, 1)

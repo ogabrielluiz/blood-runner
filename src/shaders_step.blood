@@ -253,32 +253,30 @@ SIZES(step_queries)
 // calculation covers short prefixes without consulting the index.
 constexpr constant uint RUN = 32, PART = 65, PARTS = 2048/RUN+1;
 inline uint selected_keys(uint visible) { return min(visible/4, 512u)*4+visible%4; }
-kernel void step_partial(device const float4 *query [[buffer(0)]], device const float4 *keys [[buffer(1)]],
-                         device const float4 *values [[buffer(2)]], device const uint *pools [[buffer(3)]],
-                         device float4 *partial [[buffer(4)]], constant uint *p [[buffer(5)]],
+kernel void step_partial(device const float4 *query [[buffer(0)]], device const Pool *context [[buffer(1)]],
+                         device const uint *chosen [[buffer(2)]], device float4 *partial [[buffer(3)]], constant uint *p [[buffer(5)]],
                          uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     uint t = group.y/16, head = group.y%16, part = group.x*4+tid/32, lane = tid%32;
     uint visible = p[0]+t+1, n = selected_keys(visible), begin = part*RUN;
     if (begin >= n) return;
     query += group.y*64+lane;
-    pools += t*512;
+    chosen += t*512;
     float4 q0 = query[0], q1 = query[32], v0 = 0, v1 = 0;
     float peak = -INFINITY, denom = 0;
     for (uint j = begin; j < min(n, begin+RUN); j += 4) {
-        // The keys of a pool lie next to each other.
-        uint k = j;
-        if (visible >= 2052) k = j < 2048 ? pools[j/4]*4 : visible/4*4;
-        uint i = (k*2+head/8)*64+lane;
+        uint k = j/4;
+        if (visible >= 2052) k = k < 512 ? chosen[k] : visible/4;
+        const Share keys = share_of(context[k].heads[head/8].keys, lane), values = share_of(context[k].heads[head/8].values, lane);
         bool4 live = j+uint4(0,1,2,3) < n;
-        float4 dots;
-        UNROLL for (uint c = 0; c < 4; ++c) dots[c] = dot(q0, keys[i+c*128]) + dot(q1, keys[i+c*128+32]);
+        float4 dots = q0*open_rows(keys, 0) + q1*open_rows(keys, 1);
         float4 s = select(float4(-INFINITY), simd_sum(dots)*0.0625f, live);
         float high = max(peak, max(max(s.x, s.y), max(s.z, s.w))), a = exp(peak-high);
         float4 b = exp(s-high);
         denom = denom*a + dot(b, 1.0f);
         v0 *= a;
         v1 *= a;
-        UNROLL for (uint c = 0; c < 4; ++c) if (live[c]) { v0 += b[c]*values[i+c*128]; v1 += b[c]*values[i+c*128+32]; }
+        const float4x4 front = open_rows(values, 0), back = open_rows(values, 1);
+        UNROLL for (uint c = 0; c < 4; ++c) if (live[c]) { v0 += b[c]*front[c]; v1 += b[c]*back[c]; }
         peak = high;
     }
     partial += (group.y*PARTS+part)*PART;

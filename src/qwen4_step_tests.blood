@@ -416,8 +416,7 @@ test "generated tokens drop a whole pool and see only the tail up to themselves"
         for head in 0..32 { q[head*256] = 16.0 }
         // The output gate of the second token's first channel is another one.
         both[8192+256] = 3.0
-        // The kernel reads four keys at a time, even at the end.
-        let keys: Vec<f32> = Vec.filled((count+1)*512, 0.0)
+        let keys: Vec<f32> = Vec.filled(count*512, 0.0)
         let values: Vec<f32> = Vec.filled(count*512, 0.0)
         for i in 0..count {
             for h in 0..2 {
@@ -430,9 +429,13 @@ test "generated tokens drop a whole pool and see only the tail up to themselves"
         }
         let pools: Vec<u32> = []
         for t in 0..2 { for i in 1..513 { pools.push(i.to_u32()) } }
+        // The last token of the last pool is not a number.
+        let words = packed_pools(keys, values)
+        for part in 0..4 { for i in 0..16 { words[count/4*POOL_WORDS+part*144+128+i] |= 0xFF000000 } }
+        let context = gpu_words(b.d, words)?
+        keys = kept_rows(words, count, false)
+        values = kept_rows(words, count, true)
         let query = gpu_floats(b.d, q)?
-        let key = gpu_floats(b.d, keys)?
-        let value = gpu_floats(b.d, values)?
         let picked = gpu_words(b.d, pools)?
         let gates = gpu_floats(b.d, both)?
         for item in [(2u64, 1u64), (31, 2), (2049, 2), (2050, 1), (2050, 2), (2051, 2), (2053, 2), (2054, 1)] {
@@ -442,7 +445,7 @@ test "generated tokens drop a whole pool and see only the tail up to themselves"
             let partials = gpu_floats(b.d, noises(2*16*65*260, 500.0))?
             let out = gpu_buffer(b.d, 2*4096)?
             let args = Args { a: pos.to_u32() }
-            run_kernel(b, "step_partial", [(0, query), (1, key), (2, value), (3, picked), (4, partials)], args, (std.num.min(pos+n, 2051)+127)/128, 16*n, 128)?
+            run_kernel(b, "step_partial", [(0, query), (1, context), (2, picked), (3, partials)], args, (std.num.min(pos+n, 2051)+127)/128, 16*n, 128)?
             run_kernel(b, "step_merge", [(0, partials), (1, gates), (2, out)], args, 16*n, 1, 32)?
             let actual = floats_of(out, n*4096)
             for t in 0..n {

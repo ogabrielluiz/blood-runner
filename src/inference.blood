@@ -55,19 +55,22 @@ priv struct Session {
     priv logits: Vec<f32>
 }
 
+// The index of Qwen4 chooses among the pools of this many tokens at most.
+priv const MOST_CONTEXT: u64 = 262144
+
 priv fn session(c: Config, capacity: u64, metal: bool = false, places: u64 = COPIES) -> Session fails { Problem } {
     if c.qwen4 && !metal { fail Problem { message: "Qwen4-35B-A3B requires --metal" } }
-    if capacity == 0 || capacity > c.limit || capacity > 32768 {
-        fail Problem { message: "context must fit the model and be between 1 and 32768 tokens" }
-    }
+    let longest = std.num.min(c.limit, MOST_CONTEXT)
+    if capacity == 0 || capacity > longest { fail Problem { message: "the context of this model can have between 1 and $longest tokens" } }
     let full = if c.hybrid is .Some(h) { c.layers/h.interval } else { c.layers }
     let cache_elements = capacity * full * c.kv_heads * c.head_dim
     let small = metal && !c.qwen4
     if small { small_check(c)? }
-    // On the GPU, small models keep half floats.
+    // On the GPU, small models keep half floats. Qwen4 has four bits for each
+    // value and checks its memory once it knows what else needs some.
     let bytes = 2*cache_elements*if small { 2 } else { 4 }
     let most: u64 = if small { 4 } else { 2 }
-    if bytes > most*1073741824 { fail Problem { message: "KV cache would exceed $most GiB, reduce --ctx" } }
+    if !c.qwen4 && bytes > most*1073741824 { fail Problem { message: "KV cache would exceed $most GiB, reduce --ctx" } }
     let rewinds = c.hybrid.is_none()
     let copies: Vec<u64> = if rewinds { [] } else { Vec.filled(places, 0) }
     if metal {

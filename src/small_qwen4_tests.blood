@@ -98,7 +98,7 @@ priv fn add_small(mut f: SmallFile, name: str, format: Format, start: u64, rows:
 priv fn small_config() -> Config {
     let h = Hybrid { interval: 4, rotary: 64, kernel: 4, key_heads: 16, value_heads: 32, dk: 128, dv: 128, nested: false }
     Config {
-        width: 2048, hidden: 512, layers: 4, heads: 16, kv_heads: 2, head_dim: 256, vocab: 512, limit: 32768
+        width: 2048, hidden: 512, layers: 4, heads: 16, kv_heads: 2, head_dim: 256, vocab: 512, limit: 1048576
         eps: 0.000001, theta: 10000000.0, tied: false, qk_norm: true, hybrid: .Some(h), qwen4: true
     }
 }
@@ -256,6 +256,24 @@ priv fn small_tokens(count: u64, seed: u64) -> Vec<u64> {
     move ids
 }
 
+// Leave nothing that is a number of the tokens in a pool from the given one on.
+priv fn spoil_pool(mut pool: [u32], first: u64) {
+    for i in 0..POOL_WORDS {
+        let kept = if i%144 >= 128 { 8*first } else { 16*first-std.num.min(16*first, i%2*32) }
+        if kept < 32 { pool[i] |= 0xFFFFFFFFu32 << kept.to_u32() }
+    }
+}
+
+// The pools of a layer's first tokens, and nothing of the tokens after them.
+priv fn first_pools(s: Session, layer: u64, tokens: u64) -> Vec<u32> needs { Metal } fails { Problem } {
+    let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
+    let .Some(a) = g.sparse else { fail Problem { message: "no sparse attention" } }
+    let room = (s.capacity+3)/4*POOL_WORDS
+    let words = words_of(a.pools, (layer+1)*room).slice(layer*room, layer*room+(tokens+3)/4*POOL_WORDS)
+    if tokens%4 > 0 { spoil_pool(mut words[tokens/4*POOL_WORDS..], tokens%4) }
+    move words
+}
+
 // Put values that are not numbers into the live state, into copies that hold
 // nothing of use, and into the caches from a position on.
 priv fn spoil_small(s: Session, from: u64) needs { Metal, std.Unsafe } fails { Problem } {
@@ -290,10 +308,13 @@ priv fn spoil_small(s: Session, from: u64) needs { Metal, std.Unsafe } fails { P
         for p in 0..RAW_ROWS {
             if p < from%RING/4*4 || p >= from%RING { gpu_write_words(x.raw, (k*RAW_ROWS+p)*128*4, words[0..128])? }
         }
-        for p in from..s.capacity {
-            for cache in [g.keys, g.values] { gpu_write_words(cache, (k*s.capacity+p)*512*4, words[0..512])? }
-            if p/4 < s.capacity/4 { gpu_write_words(x.pooled, (k*(s.capacity/4)+p/4)*128*4, words[0..128])? }
-        }
+        let pools = first_pools(s, k, from)?
+        let room = (s.capacity+3)/4*POOL_WORDS
+        while pools.len() < room { pools.push(0xFFFFFFFF) }
+        gpu_write_words(a.pools, k*room*4, pools)?
+        // The bytes of the index are always numbers. These are huge.
+        let rest: Vec<u32> = Vec.filled((s.capacity/4-from/4)*32, 0xFFFFFFFF)
+        gpu_write_words(x.pooled, (k*(s.capacity/4)+from/4)*128, rest)?
     }
 }
 
@@ -304,9 +325,12 @@ priv fn add_caches(s: Session, mut found: Vec<Vec<f32>>) needs { Metal } fails {
     let .Some(a) = g.sparse else { fail Problem { message: "no sparse attention" } }
     let .Some(x) = a.index else { fail Problem { message: "no index" } }
     let layers = x.weights.len()
-    for item in [(g.keys, s.capacity, 512u64, s.pos), (g.values, s.capacity, 512, s.pos), (x.pooled, s.capacity/4, 128, s.pos/4)] {
-        let all = floats_of(item.0, layers*item.1*item.2)
-        for k in 0..layers { found.push(all.slice(k*item.1*item.2, (k*item.1+item.3)*item.2)) }
+    let pooled = floats_of(x.pooled, layers*(s.capacity/4)*32)
+    for k in 0..layers {
+        found.push(pooled.slice(k*(s.capacity/4)*32, (k*(s.capacity/4)+s.pos/4)*32))
+        let bits: Vec<f32> = []
+        for word in first_pools(s, k, s.pos)? { bits.push(std.f32.from_bits(word)) }
+        found.push(move bits)
     }
     let raw = floats_of(x.raw, layers*RAW_ROWS*128)
     for k in 0..layers { found.push(raw.slice((k*RAW_ROWS+s.pos%RING/4*4)*128, (k*RAW_ROWS+s.pos%RING)*128)) }
@@ -401,16 +425,16 @@ priv fn with_small(work: (Engine, Engine, mut Session) -> () fails E, guess: boo
 test "a token of context takes few bytes" {
     provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe } {
         let sizes: Vec<u64> = []
-        for capacity in [8192u64, 24576] {
+        for capacity in [8192u64, 139264] {
             with_small({ _engine, _broken, s =>
                 let .Some(g) = s.gpu else { fail Problem { message: "no GPU session" } }
                 let .Some(q) = g.qwen4 else { fail Problem { message: "no Qwen4 state" } }
                 sizes.push(Metal.allocated(q.device))
             }, true, true, 2, capacity)?
         }
-        let bytes = (sizes[1]-sizes[0])/16384
-        let expected: u64 = 2*(4096+128)+256+256+8
-        std.test.assert_msg(bytes > expected-256 && bytes < expected+256, "$bytes bytes for each token")
+        let bytes = (sizes[1]-sizes[0])/131072
+        let expected: u64 = 2*(576+32)+256+256
+        std.test.assert_msg(bytes > expected-160 && bytes < expected+160, "$bytes bytes for each token")
     }
 }
 
@@ -485,13 +509,28 @@ test "a small Qwen4 goes on from its copies past a window of its prompt" {
 }
 
 @tag("slow")
+test "a small Qwen4 goes on from a copy past 32,768 tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_small({ engine, _broken, s =>
+            let ids = small_tokens(32800, 26)
+            assert read_prompt(engine, mut s, Prompt { ids: ids.slice(0, 32765), marks: [32761] })? == 0
+            // The live state has a token that the next prompt lacks.
+            forward(engine, mut s, [(ids[32765]+1)%512])?
+            assert reads_differ(engine, mut s, ids, [32761, 32795], 32761)? == 0
+        }, true, true, 2, 33024)?
+    }
+}
+
+@tag("slow")
 test "a small Qwen4 does not notice where a prompt is cut" {
     provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
-        // One token more than fits a step, a batch or a window.
+        // One token more than fits a step, a batch or a window. The first
+        // context has room for no more than that. The second has more than
+        // 32,768 tokens, so another kernel chooses its pools.
         let long = small_tokens(4097, 24)
         for count in [257u64, 1025, 4097] {
             let seen: Vec<Vec<f32>> = []
-            for room in [2u64, 3] {
+            for item in [(2u64, 4097u64), (3, 40960)] {
                 with_small({ engine, _broken, s =>
                     forward(engine, mut s, long.view_of()[0..count])?
                     seen.push(s.logits.clone())
@@ -499,7 +538,7 @@ test "a small Qwen4 does not notice where a prompt is cut" {
                     forward(engine, mut s, long.view_of()[0..200])?
                     forward(engine, mut s, long.view_of()[200..count])?
                     seen.push(s.logits.clone())
-                }, true, true, room)?
+                }, true, true, item.0, item.1)?
             }
             for scores in seen { assert scores == seen[0] }
         }

@@ -45,7 +45,7 @@ priv fn qwen4_config(data: [u8]) -> Config fails { Problem } {
     }
     let c = Config {
         width: 2048, hidden: 512, layers: 40, heads: 16, kv_heads: 2, head_dim: 256
-        vocab: 248320, limit: std.num.min(32768, gg_number(data, "qwen4exp.context_length")?)
+        vocab: 248320, limit: gg_number(data, "qwen4exp.context_length")?
         eps: gguf.get_f32(data, "qwen4exp.attention.layer_norm_rms_epsilon") ?? 0.000001
         theta: gguf.get_f32(data, "qwen4exp.rope.freq_base") ?? 10000000.0
         tied: false, qk_norm: true, hybrid: .Some(h), qwen4: true

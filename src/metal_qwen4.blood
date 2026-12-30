@@ -75,7 +75,7 @@ priv struct GpuQwen4 {
 
 priv fn q4_library(d: GpuObject) -> GpuObject needs { Metal, TextSystem } fails { Problem } {
     if !has_tiles(d) { fail Problem { message: "Qwen4 needs Metal 4, which came with macOS 26" } }
-    let exact = "$SHADERS\n$QWEN4_SHADERS\n$QSA_SHADERS\n$STEP_SHADERS\n$DRAFT_SHADERS\n$PICK_SHADERS"
+    let exact = "$SHADERS\n$QWEN4_SHADERS\n$CACHE_SHADERS\n$QSA_SHADERS\n$STEP_SHADERS\n$DRAFT_SHADERS\n$PICK_SHADERS"
     gpu_library(d, "$exact\n$FAST_MATH\n$TILE_SHADERS\n$PROMPT_SHADERS", .Some(tile_language()?), true)?
 }
 

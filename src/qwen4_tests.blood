@@ -59,9 +59,15 @@ test "Qwen4 PLE hashes past the prefill boundary and cuts history at EOS" {
 test "Qwen4 enforces architecture, context, file and residency limits" {
     let c = tiny_config()
     c.qwen4 = true
+    // The model could take a million tokens. The index chooses among 65,536
+    // pools of four.
     c.limit = 1048576
-    assert (try session(c, 32769, true)).is_err()
+    assert session(c, 262144, true)?.capacity == 262144 && (try session(c, 262145, true)).is_err()
+    c.limit = 131072
+    assert (try session(c, 131073, true)).is_err()
     assert (try session(c, 128, false)).is_err()
+    assert parse_options(["--ctx", "262144", "--metal", "hi"])?.limit == 262144
+    assert (try parse_options(["--ctx", "262145", "--metal", "hi"])).is_err()
     assert (try qwen4_config([])).is_err()
     assert (try q4_second("model-00002-of-00002.gguf")).is_err()
     assert q4_second("my model-00001-of-00002.gguf")? == "my model-00002-of-00002.gguf"
@@ -90,20 +96,16 @@ test "Metal QSA picks 512 causal pools with ties in contexts of any length" {
         for item in [(2051u64, 8192u64), (4091, 8192), (32760, 8192), (65528, 16384), (100001, 32768), (131064, 32768), (262136, 65536)] {
             let pos = item.0
             let room = item.1
-            let words = room/32
-            let k = gpu_pipeline(b.d, b.lib, select_kernel(words))?
+            let k = gpu_pipeline(b.d, b.lib, select_kernel(room/32))?
             let activations: Vec<f32> = []
             for i in 0..8*room { activations.push(pool_score(i/room, i%room)) }
             let out = gpu_buffer(b.d, 8*512)?
-            let bits = gpu_buffer(b.d, 8*words)?
             let cmd = gpu_command(b.queue)?
             Metal.bind(cmd.1, gpu_floats(b.d, activations)?, 0, 0)
             Metal.bind(cmd.1, out, 0, 1)
-            Metal.bind(cmd.1, bits, 0, 2)
-            dispatch(cmd.1, k, Args { a: pos.to_u32(), b: room.to_u32(), c: words.to_u32() }, 8, 1, 256)
+            dispatch(cmd.1, k, Args { a: pos.to_u32(), b: room.to_u32() }, 8, 1, 256)
             complete_gpu(cmd.0, cmd.1)?
             let indices = words_of(out, 8*512)
-            let chosen = words_of(bits, 8*words)
             for t in 0..8 {
                 let visible = (pos+t+1)/4
                 let best: Vec<u64> = []
@@ -113,9 +115,6 @@ test "Metal QSA picks 512 causal pools with ties in contexts of any length" {
                 best.truncate(512)
                 best.sort()
                 for i in 0..512 { std.test.assert_eq("position $pos, token $t, pool $i", indices[t*512+i].to_u64(), best[i]) }
-                let taken: u64 = 0
-                for i in 0..visible { if (chosen[t*words+i/32] >> (i%32).to_u32()) & 1 == 1 { assert best[taken] == i; taken += 1 } }
-                assert taken == 512
             }
         }
     }
@@ -191,7 +190,8 @@ test "Qwen4 matrix tiles agree with independent unpacked dots" {
 
 // Distinct rotations only at the *first* token of two adjacent pools.
 // This catches averaging post-normalization, a shifted RoPE position,
-// rotating all 128 coordinates, or admitting an incomplete pool.
+// rotating all 128 coordinates, or admitting an incomplete pool. The index
+// rounds its keys to a byte for each channel.
 test "QSA pools raw keys, rotates 64 channels and sums four rectified head scores" {
     provide { Metal, TextSystem } {
         let pool = Metal.pool()
@@ -232,9 +232,8 @@ test "QSA pools raw keys, rotates 64 channels and sums four rectified head score
                 else { expected[p*128+j] = v }
             }
         }
-        let pooled: Vec<f32> = Vec.filled(514*128, 0.0)
         let scores: Vec<f32> = Vec.filled(5*514, -1.0)
-        let out = gpu_floats(b.d, pooled)?
+        let out = gpu_buffer(b.d, 514*32)?
         let dst = gpu_floats(b.d, scores)?
         let cmd = gpu_command(b.queue)?
         Metal.bind(cmd.1, gpu_floats(b.d, keys)?, 0, 0)
@@ -247,10 +246,13 @@ test "QSA pools raw keys, rotates 64 channels and sums four rectified head score
         Metal.bind(cmd.1, dst, 0, 2)
         dispatch(cmd.1, score, Args { a: 2051, b: 514 }, 129, 5, 128)
         complete_gpu(cmd.0, cmd.1)?
-        gpu_output(out, mut pooled)
+        let pooled = words_of(out, 514*32)
         gpu_output(dst, mut scores)
         for j in 0..256 {
-            assert std.f32.abs(pooled[512*128+j]-expected[j]) < 0.00001
+            // Rounding on the way can move a key across the middle between two.
+            let found = index_value(((pooled[512*32+j/4] >> (8*(j%4)).to_u32()) & 255).to_u64())
+            assert found == index_value(index_byte(expected[j]*0.99999)) || found == index_value(index_byte(expected[j]*1.00001))
+            expected[j] = found
         }
         for t in 0..5 {
             for p in 0..2 {

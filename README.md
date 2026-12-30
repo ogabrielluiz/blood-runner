@@ -1,6 +1,6 @@
 # Blood Runner
 
-Blood Runner runs Qwen language models on Macs with Apple Silicon. The largest is Qwen4 35B, a mixture of experts whose files take 33 GB. It runs on a Mac with 24 GB of memory. You can chat in the terminal, send prompts from scripts, or connect an app to the local server, which follows OpenAI's chat API. The models can [think before they answer](#thinking), [look at pictures](#pictures), [call the tools](#tools) that an app offers them, and [reply in JSON](#replies-in-json) that follows a schema.
+Blood Runner runs Qwen language models on Macs with Apple Silicon. The largest is Qwen4 35B, a mixture of experts whose files take 33 GB. It runs on a Mac with 24 GB of memory. You can chat in the terminal, send prompts from scripts, or connect [an app](#use-it-from-an-app) or [Codex](#codex) to the local server, which follows OpenAI's API. The models can [think before they answer](#thinking), [look at pictures](#pictures), [call the tools](#tools) that an app offers them, and [reply in JSON](#replies-in-json) that follows a schema.
 
 Tokenizer, model, sampling, JSON schemas and server are written in [Blood](https://github.com/anomalyco/blood), with Metal kernels for the GPU. The program does not use Python or another inference library.
 
@@ -173,7 +173,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 The runner [reads the reply byte by byte](src/json_guide.blood) and picks among the tokens after which it can still become a value that fits.
 
-- The schema steers the reply, but the model does not see it. Describe the fields in the prompt too. Every required field gets some value, so allow `null` where there may be nothing to say.
+- The model reads the schema at the end of its instructions, except with `--raw`. Clear names and a `description` for a field tell it what belongs there. Every required field gets some value, so allow `null` where there may be nothing to say. If the schema changes during a conversation, the model reads the conversation again.
+- With [tools](#tools) and a schema in one request, the model can call a function or answer in JSON. What it says before that counts as a thought, because libraries take all other text for the answer. The small models sometimes call a function over and over instead of answering.
 - Fields come in the order of the schema. Optional fields can be missing. If the schema lists `properties`, a reply only has fields that are named there or under `required`, unless `additionalProperties` allows others.
 - These rules hold: `type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`, `prefixItems`, `anyOf`, `allOf`, `$ref` within the schema, the limits for lengths, counts and numbers, `multipleOf`, `pattern`, and the formats `date`, `time`, `date-time`, `duration`, `uuid`, `hostname`, `email`, `ipv4` and `ipv6`. Other formats are not checked, and neither is the length of a `hostname`. `oneOf` is read as `anyOf`. `propertyNames` can only list the names.
 - A schema with a rule that the runner cannot promise is refused with status 400 and a message that says why. That concerns `not`, `if`, `patternProperties`, `minProperties`, `uniqueItems`, `contains`, `dependentRequired` and their relatives, references to other files, and patterns with word boundaries, back references, look-behind or look-ahead, except `(?!x)` with a single character or class. A schema that takes too much work to read is refused as too large. Keywords that only describe a value change nothing.
@@ -188,7 +189,7 @@ The runner [reads the reply byte by byte](src/json_guide.blood) and picks among 
 ./blood-runner --model qwen4 --metal --ctx 32768 --serve 8080
 ```
 
-Point the app at `http://127.0.0.1:8080/v1` with the model name `blood-runner`. If it insists on a key, any text will do. Many apps send long instructions and dozens of tools with every message, so give the server plenty of context. The first message from Open WebUI or Hermes Agent had about 11,000 tokens, and those from six other apps between 1,700 and 7,900.
+Point the app at `http://127.0.0.1:8080/v1` with the model name `blood-runner`. If it insists on a key, any text will do. Many apps send long instructions and dozens of tools with every message, so give the server plenty of context. The first message from Open WebUI or Hermes Agent had about 11,000 tokens, and those from seven other apps between 1,700 and 8,200.
 
 To try it from another terminal:
 
@@ -199,14 +200,46 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 - `POST /v1/chat/completions` takes messages from the system, the user, the assistant and tools. If the last one is from the assistant, the reply goes on from there and has only what is new. Under a schema, that message has to be the start of a value that fits. Send the whole conversation every time. The server goes on from the last point that it still knows, so a follow-up waits for little more than its new part. Qwen3 and Qwen3.5 also read their last reply again. `usage.prompt_tokens_details.cached_tokens` tells how many tokens it did not read again.
-- Conversations can take turns, for example those of two apps, or a chat and the requests with which Open WebUI suggests questions after each reply. While the server answers one, [the others wait in a file](src/store.blood). On the Mac mini, going back to one of 10,500 tokens took 0.2 seconds until the first text, and reading it again took 7. The file takes up to 4 GB, and the conversation that was used longest ago leaves it first. `--remember 10` allows 10 GB, and `--remember 0` keeps nothing but the last conversation. The server writes no more than 100 GB in 24 hours, and nothing while less than 10 GB of the disk are free. The file lies in your folder for temporary files, without a name, and is gone when the server ends, even if it crashes. As with every deleted file, its contents stay on the disk until macOS uses the space again.
+- `POST /v1/responses` is the address of OpenAI's newer interface, the Responses API. It takes the same messages, pictures, tools and settings, some of them under other names: `input`, `instructions`, `max_output_tokens`, `reasoning.effort` and `text.format`. Thoughts come as items of the type `reasoning`, or as their summary if the request asks for one. The server keeps no replies, so here, too, send the whole conversation every time. A request with `previous_response_id` or an `item_reference` is refused. With Vercel's AI SDK, `providerOptions: { openai: { store: false } }` avoids that. Tools can come in groups or take free text instead of JSON. If such a tool has a grammar, the model reads it, but the runner does not enforce it. `web_search` is left out, and other tools that run at OpenAI are refused.
+- Conversations can take turns, for example those of two apps, or a chat and the requests with which Open WebUI suggests questions after each reply. While the server answers one, [the others wait in a file](src/store.blood). On the Mac mini, going back to one of 10,500 tokens took 0.2 seconds until the first text, and reading it again took 7. Conversations often start with the same instructions and tools. The server notices where they part, and from the third one on it goes on from there. The file takes up to 4 GB, and the conversation that was used longest ago leaves it first. `--remember 10` allows 10 GB, and `--remember 0` keeps nothing but the last conversation. The server writes no more than 100 GB in 24 hours, and nothing while less than 10 GB of the disk are free. The file lies in your folder for temporary files, without a name, and is gone when the server ends, even if it crashes. As with every deleted file, its contents stay on the disk until macOS uses the space again.
 - These settings work: `max_tokens` or `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, `stop`, `tools`, `tool_choice`, `parallel_tool_calls`, `response_format`, `stream`, `stream_options.include_usage` and `cache_prompt`, and [those for thinking](#thinking). Without a limit, a reply can take the rest of the context. At most 256 tokens take part in a random choice. The texts in `stop` can have 64 KiB together.
 - Notes for OpenAI's own service, such as `metadata` or `store`, change nothing, and neither do other settings that are off. A request that asks for more is refused with a message that says why. That concerns several choices, sound and pictures at web addresses.
 - A conversation that does not fit into the context is refused with the code `context_length_exceeded`, as at OpenAI, and the message says how many tokens it has. Many apps know this error and then shorten the conversation.
 - `GET /health` and `GET /v1/models` also answer while a reply runs. The second one tells the names of the model and the length of the context. `--alias NAMES` gives it other names instead of `blood-runner`, for apps that insist on theirs. `--serve 0` picks a free port and prints it.
-- The other addresses of OpenAI's service do not exist here, such as `/v1/responses`, which Codex needs, and `/v1/completions`. If a library uses one of them, tell it to use chat completions.
+- The other addresses of OpenAI's service do not exist here, such as `/v1/completions` and `/v1/embeddings`.
 - It writes one reply at a time, and up to 200 other requests wait for their turn. If there are more, `/health` waits, too. When a client leaves or closes its sending side, its request is dropped, but a prompt that is being read is read to its end first.
 - The server listens on `127.0.0.1` only and has no password. Every program on this Mac can use it, and so can most desktop apps that are made like web pages, pages that this Mac serves itself, and Docker containers, as `http://host.docker.internal:8080/v1`. Sites on the web cannot. Do not make it reachable from the network.
+
+### Codex
+
+[Codex](https://github.com/openai/codex) can use Qwen4 for its work. Its instructions and tools take about 8,000 tokens, and what it reads and writes comes on top, so start the server with a larger context:
+
+```sh
+./blood-runner --model qwen4 --metal --ctx 65536 --serve 8080
+```
+
+Write this into the file `~/.codex/blood.config.toml`:
+
+```toml
+model = "blood-runner"
+model_provider = "blood"
+model_context_window = 65536
+model_reasoning_effort = "none"
+
+[model_providers.blood]
+name = "Blood Runner"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+```
+
+`codex --profile blood` then works with the local model, and `codex` alone as before.
+
+- `model_context_window` is the number after `--ctx`. When a conversation fills nine tenths of it, Codex asks for a summary and goes on with that. The model reads the conversation again for it.
+- For harder work, `model_reasoning_effort` can be `low`, `high` or `xhigh`. Without this line, the one in your normal settings counts.
+- Codex says that it has no metadata for the model `blood-runner`. That does no harm.
+- Codex cannot search the web with it, because that search runs at OpenAI.
+
+This was tested with Codex 0.180.0 on a Mac mini with M5 Pro. The first text of a new session came after about 6.5 seconds, and from the third session on after less than one. In small folders made for the test, Qwen4 repaired a program with failing tests in 20 seconds and renamed a function in several files in 16.
 
 ## Limits of the small models
 
@@ -218,7 +251,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ## Source guide
 
-- [Tokenizer](src/tokenizer.blood), [how each model writes a conversation](src/chat.blood), [generation](src/generate.blood) with sampling, [what a reply may say next](src/reply.blood), [thoughts](src/thinking.blood), [chat requests](src/api.blood), [server](src/server.blood), [what a session remembers](src/resume.blood), and how conversations [take turns](src/turns.blood) and [wait in a file](src/store.blood).
+- [Tokenizer](src/tokenizer.blood), [how each model writes a conversation](src/chat.blood), [generation](src/generate.blood) with sampling, [what a reply may say next](src/reply.blood), [thoughts](src/thinking.blood), [chat requests](src/api.blood), [the newer interface](src/responses.blood), [server](src/server.blood), [what a session remembers](src/resume.blood), and how conversations [take turns](src/turns.blood) and [wait in a file](src/store.blood).
 - Small models: [on the CPU](src/inference.blood) with [the recurrent part](src/delta.blood) of Qwen3.5, and [on the GPU](src/metal_small.blood) with [kernels](src/shaders_small.blood) that are compiled for the sizes and formats of the model. Where the most likely token wins, the GPU starts on the next one before the program has seen the last.
 - Qwen4: [layout and lookup table](src/qwen4.blood), [memory on the GPU](src/metal_qwen4.blood), [shared kernels](src/shaders_qwen4.blood), [a context in four bits](src/shaders_cache.blood) and [sparse attention](src/shaders_qsa.blood). Prompts take [one path](src/qwen4_prompt.blood) with [its own kernels](src/shaders_prompt.blood), generated tokens take [another](src/qwen4_step.blood) with [theirs](src/shaders_step.blood). [The CPU keeps the set of experts](src/qwen4_experts.blood), [the GPU asks for them](src/shaders_ask.blood), and [the extra block guesses](src/qwen4_draft.blood).
 - For all of them: [Blood's side of Metal](src/metal.blood), which is a small set of Objective-C calls, [the weights on the GPU](src/metal_model.blood), [the products of prompts](src/shaders_tiles.blood) on the matrix units, and [the choice of the best token](src/shaders.blood).

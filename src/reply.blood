@@ -126,9 +126,7 @@ priv fn may_call(opts: Options, rules: CallRules, r: Reply) -> bool {
     }
 }
 
-/// Go on with a token that fits, other than one for the end. The first text to
-/// stop at ends the reply and is no part of it. Of several that end at the same
-/// place, the longest counts.
+/// Go on with a token that fits, other than one for the end.
 priv fn reply_take(t: Tokenizer, opts: Options, mut r: Reply, id: u64) fails { Problem } {
     let piece = t.pieces[id]
     if piece.is_empty() { fail Problem { message: "generated unmapped token $id" } }
@@ -144,7 +142,13 @@ priv fn reply_take(t: Tokenizer, opts: Options, mut r: Reply, id: u64) fails { P
         guide_take(schema, mut r.guide, piece)?
         r.done = guide_closed(r.guide)
     }
-    for b in piece {
+    add_answer(mut r, piece)
+}
+
+// The first text to stop at ends the reply and is no part of it. Of several that
+// end at the same place, the longest counts.
+priv fn add_answer(mut r: Reply, part: [u8]) {
+    for b in part {
         r.text.push_byte(b)
         let found: u64 = 0
         for i in 0..r.stops.len() {
@@ -156,6 +160,24 @@ priv fn reply_take(t: Tokenizer, opts: Options, mut r: Reply, id: u64) fails { P
             return
         }
     }
+}
+
+/// Take the answer from the end of a remark, if it is there. Models write it in a
+/// fence or after a few words, and they would only write it once more.
+priv fn take_remarked(opts: Options, mut r: Reply) -> bool {
+    let .Some(s) = opts.schema else { return false }
+    let text = r.thoughts.text.view_of()[r.thoughts.now.from..r.thoughts.text.len()].to_vec()
+    let end = text.len()
+    while end > 0 && (text[end-1] == '`' || std.bytes.is_space(text[end-1])) { end -= 1 }
+    for i in 0..end {
+        if text[i] != '{' && text[i] != '[' { continue }
+        let answer = text.view_of()[i..end]
+        let g = guide(s.root)
+        if (try guide_take(s, mut g, answer, true)).is_err() || !guide_done(g) { continue }
+        add_answer(mut r, answer)
+        return true
+    }
+    false
 }
 
 // Whether a token belongs to a call or stands between two of them.

@@ -120,9 +120,9 @@ priv fn guide_fits(s: Schema, mut g: Guide, piece: [u8]) -> bool {
     (g.starts[i] ?? false) && guide_tries(s, mut g, piece, true)
 }
 
-/// Go on with a token that fits, or with the start of a reply that a request
-/// brought. That can have any white space of JSON. If it does not fit, nothing
-/// can come next.
+/// Go on with a token that fits, or with a text that is given: the start of a
+/// reply in a request, or an answer in a remark. That can have any white space of
+/// JSON. If it does not fit, nothing can come next.
 priv fn guide_take(s: Schema, mut g: Guide, piece: [u8], given: bool = false) fails { Problem } {
     if read_piece(s, mut g, piece, given) is .Crowded {
         fail Problem { message: "the schema leaves more than $MOST_READINGS ways to read the reply" }

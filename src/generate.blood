@@ -90,6 +90,7 @@ priv fn next_token(t: Tokenizer, opts: Options, mut state: Session, used: std.Ma
         let leaves = is_end(t, id) || if opts.calls is .Some(rules) { id == rules.open } else { false }
         if leaves && r.stage is .Thinking { return r.thoughts.plan.end[0] }
         if !(r.stage is .Remark && is_end(t, id)) { return id }
+        if take_remarked(opts, mut r) { return id }
         end_remark(mut r)
     }
     let id = r.due[0]

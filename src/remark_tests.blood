@@ -182,6 +182,57 @@ test "such words follow the thoughts of a model that thinks" {
     }
 }
 
+// What a reply ends with if the model says this before the answer and then wants
+// to end its turn.
+priv fn ending(form: Form, schema: str, text: str, thoughts: str = "", stop: Vec<str> = []) -> str needs { Metal, TextSystem, std.Unsafe } fails { Problem, std.json.Bad } {
+    let t = form_tokenizer(form)?
+    let opts = Options { limit: 2048, effort: if thoughts.is_empty() { .Off } else { .High } }
+    let r = seven(t, form, mut opts)?
+    opts.schema = .Some(schema_of(schema)?)
+    opts.stop = stop.clone()
+    r = new_reply(opts, 7, r.thoughts.plan)
+    let ids: Vec<u64> = []
+    if !thoughts.is_empty() {
+        ids.append_copy(cut_tokens(mut t, thoughts, 1000))
+        ids.push(token_named(t, "</think>") ?? 0)
+    }
+    ids.append_copy(cut_tokens(mut t, text, 1000))
+    let _ = wished(t, opts, mut r, ids)?
+    assert r.stage is .Remark
+    let id = given(t, opts, mut r, t.end_msg)?
+    if is_end(t, id) { news_signs(mut r, opts, true) } else { "nothing" }
+}
+
+test "an answer at the end of such words is not written again" {
+    provide { std.Unsafe, Metal, TextSystem } {
+        let schema = r#"{"type":"object","properties":{"a":{"type":"array","items":{"type":"integer"}}},"required":["a"]}"#
+        for form in FORMS {
+            for case in [
+                ("It is {\"a\":[1]}", "{\"a\":[1]}"),
+                // In a fence, with white space that an answer cannot have.
+                ("Here:\n```json\n{\n\n\n  \"a\" : [ 1 ]\r\n}\n```\n", "{\n\n\n  \"a\" : [ 1 ]\r\n}"),
+                ("`{\"a\":[1]}` ", "{\"a\":[1]}"),
+                // The last one counts.
+                ("Not {\"a\":[1]}, but {\"a\":[2,3]}", "{\"a\":[2,3]}"),
+                // It does not fit, is cut short, or is not at the end.
+                ("It is {\"b\":1}", "nothing"),
+                ("It is {\"a\":[1]", "nothing"),
+                ("It is {\"a\":[1]}, I think", "nothing"),
+                ("Hm. ```", "nothing"),
+            ] { std.test.assert_eq_str(case.0, ending(form, schema, case.0)?, case.1) }
+        }
+        for form in THINKERS {
+            std.test.assert_eq_str("said", ending(form, schema, "It is {\"a\":[1]}", "Hm.")?, "{\"a\":[1]}")
+            std.test.assert_eq_str("thought", ending(form, schema, "\n", "{\"a\":[1]}")?, "nothing")
+        }
+        std.test.assert_eq_str("list", ending(.Qwen4, r#"{"type":"array"}"#, "So [[1],[2]]")?, "[[1],[2]]")
+        // A number at the end of a sentence can be anything.
+        std.test.assert_eq_str("number", ending(.Qwen4, r#"{"type":"integer"}"#, "It has 17")?, "nothing")
+        // Texts to stop at count as in any other answer.
+        std.test.assert_eq_str("stop", ending(.Qwen4, schema, "It is {\"a\":[1,2]}", "", [",2"])?, "{\"a\":[1")
+    }
+}
+
 // These models have learned nothing, and they never choose a control token.
 priv fn check_remark_talk(engine: Engine, t: Tokenizer, mut s: Session) needs { std.test.Asserts, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { Problem, blas.Error, std.json.Bad } {
     let person = schema_of(PERSON)?

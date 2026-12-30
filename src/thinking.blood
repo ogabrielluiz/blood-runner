@@ -215,6 +215,8 @@ priv struct Thoughts {
 /// What counts for the thoughts and then again for a remark.
 @derive(Copy)
 priv struct Stretch {
+    // Where its text starts.
+    priv from: u64 = 0
     // How many thoughts there are in all when it has to end.
     priv until: u64 = 0
     // How long the model has only repeated itself.
@@ -256,10 +258,10 @@ priv fn may_remark(r: Reply) -> bool {
 /// A remark comes behind the thoughts, and it counts as one of them.
 priv fn begin_remark(mut r: Reply) {
     r.stage = .Remark
-    r.thoughts.now = Stretch { until: r.thoughts.ids.len()+r.thoughts.plan.remark }
     let end = thoughts_end(r)
     r.thoughts.text.truncate(end)
     if end > 0 { r.thoughts.text.push_str("\n\n") }
+    r.thoughts.now = Stretch { from: r.thoughts.text.len(), until: r.thoughts.ids.len()+r.thoughts.plan.remark }
 }
 
 /// The model has said what it wanted, or enough. Only the answer is missing now.

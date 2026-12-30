@@ -34,12 +34,11 @@ priv fn items_request(body: [u8], t: Tokenizer, base: Options, qwen3: bool, id: 
     let pictures: Vec<Picture> = []
     let rules = j.str_or("instructions", "")?
     let messages: Vec<Message> = if rules.is_empty() { [] } else { [text_message(.System, rules)] }
-    read_items(j.field("input")?, base, mut messages, mut pictures)?
+    let input = j.field("input")?
+    read_items(input, base, mut messages, mut pictures)?
+    let request = finish_request(j, t, form, move opts, move messages, move pictures, offers)?
     // Codex asks for this to have a model loaded. Ours always is.
-    let bare = messages.is_empty() && opts.limit == 1 && !j.bool_or("stream", false)?
-    let request = if bare { ApiPrompt { model: j.str_or("model", opts.names[0])?, options: move opts, prompt: Prompt { ids: [] }, pictures: [], fresh: false, stream: false } } else {
-        finish_request(j, t, form, move opts, move messages, move pictures, offers)?
-    }
+    if rules.is_empty() && is_off(input)? && request.options.limit == 1 && !request.stream { request.prompt = Prompt { ids: [] } }
     let voice = item_voice(j, request, move names, id, created)?
     (move request, move voice)
 }
@@ -66,11 +65,7 @@ priv fn item_voice(j: std.json.Cursor, request: ApiPrompt, move names: Vec<ToolN
 /// Add the input of a request to its messages. Thoughts, a text and calls that
 /// follow each other are one message of the model.
 priv fn read_items(input: std.json.Cursor, opts: Options, mut messages: Vec<Message>, mut pictures: Vec<Picture>) fails { Problem, std.json.Bad } {
-    if input.kind()? is .Str {
-        let text = input.as_str()?
-        if !text.is_empty() { messages.push(text_message(.User, text)) }
-        return
-    }
+    if input.kind()? is .Str { messages.push(text_message(.User, input.as_str()?)); return }
     let left = input
     let i: u64 = 0
     while left.next_elem()? is .Some(item) {

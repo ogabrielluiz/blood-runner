@@ -33,6 +33,7 @@ priv fn check_same(items: str, chat: str, base: Options = ROOMY) needs { std.tes
 test "a conversation gives the same prompt at both addresses" {
     let cases: Vec<(str, str)> = [
         ("\"Hi\"", r#"{"role":"user","content":"Hi"}"#)
+        ("\"\"", r#"{"role":"user","content":""}"#)
         (r#"[{"role":"user","content":"Hi"}]"#, r#"{"role":"user","content":"Hi"}"#)
         // Clients send all that they got with a message.
         (r#"[{"type":"message","id":"msg_1","status":"completed","role":"user","content":[{"type":"input_text","text":"Hi "},{"type":"text","text":"you"}],"phase":null}]"#, r#"{"role":"user","content":"Hi you"}"#)
@@ -122,6 +123,7 @@ test "instructions come before the conversation" {
         check_same(r#""instructions":"Be brief.","input":[{"role":"developer","content":"Be kind."},{"role":"user","content":"Hi"}]"#, "\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"system\",\"content\":\"Be kind.\"},$hi]")?
         // Without them, those of the command line count.
         let base = Options { capacity: 32768, limit: 32768, system: .Some("Be nice.") }
+        check_same(r#""instructions":"Say hi.","input":"","max_output_tokens":1"#, r#""messages":[{"role":"system","content":"Say hi."},{"role":"user","content":""}],"max_tokens":1"#)?
         for none in ["null", "\"\""] { check_same("\"instructions\":$none,\"input\":\"Hi\"", "\"messages\":[$hi]", base)? }
     }
 }
@@ -258,7 +260,7 @@ test "what a server without memory cannot do is refused with a way out" {
         (r#"{"input":"Hi","include":["message.output_text.logprobs"]}"#, "unsupported request field 'include: message.output_text.logprobs'")
         (r#"{"input":"Hi","max_output_tokens":0}"#, "a reply needs a limit of at least 1 token")
         (r#"{"input":"Hi","model":"gpt"}"#, "use model 'blood-runner'")
-        (r#"{"input":""}"#, "a conversation needs a message"), (r#"{"input":[]}"#, "a conversation needs a message")
+        (r#"{"input":[]}"#, "a conversation needs a message")
         (r#"{"input":[{"type":"reasoning","summary":[]}]}"#, "a conversation needs a message")
         ("{\"input\":[$hi,{\"type\":\"function_call\",\"call_id\":\"x\",\"name\":\"f\",\"arguments\":\"{}\"}]}", "the last message calls tools, and their results are missing")
         (r#"{"input":"Hi","tools":[{"type":"file_search"}]}"#, "a tool has the type 'file_search', and only 'function', 'custom' and 'namespace' are supported")
@@ -292,12 +294,9 @@ test "a request that only loads the model has nothing to read" {
         let t = form_tokenizer(.Qwen4)?
         let (request, _) = items_request(r#"{"model":"blood-runner","input":"","max_output_tokens":1}"#, t, ROOMY, true, 7, 5)?
         assert request.prompt.ids.is_empty() && !request.stream
-        // With a message, it is like any other.
+        // Every other one is about a message, even if that is empty.
         assert !items_read(r#","max_output_tokens":1"#)?.prompt.ids.is_empty()
-        // Anything else without a message is a mistake.
-        for body in [r#"{"input":"","max_output_tokens":2}"#, r#"{"input":"","max_output_tokens":1,"stream":true}"#] {
-            std.test.assert_eq_str(body, items_error(body), "a conversation needs a message")
-        }
+        for body in [r#"{"input":"","max_output_tokens":2}"#, r#"{"input":"","max_output_tokens":1,"stream":true}"#] { assert !items_text(.Qwen4, body)?.is_empty() }
     }
 }
 

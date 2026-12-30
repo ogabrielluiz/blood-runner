@@ -1,0 +1,186 @@
+namespace brunner
+
+// A session has one conversation in memory. Others wait in a file, so that apps
+// can take turns without every one being read again. macOS takes the space of
+// the file back when the program ends, however that happens.
+
+// So many tokens share a unit of the file. Conversations that go on from the
+// same tokens share those units.
+priv const SECTION: u64 = 256
+
+// How many bytes to write within a day at most, so that the SSD lasts, and how
+// many to leave free on it.
+priv const MOST_WRITTEN: u64 = 100000000000
+priv const LEAST_FREE: u64 = 10000000000
+priv const DAY_NS: u64 = 86400000000000
+
+/// A place where a conversation can go on: its tokens so far, and the units that
+/// have the rest. There is one with the keys and values of every SECTION. The
+/// others have the recurrent state behind the last token.
+priv struct Point {
+    priv ids: Vec<u64>
+    priv rows: Vec<u64>
+    priv state: Vec<u64>
+    priv used: u64
+}
+
+priv struct Store {
+    priv file: i32 = -1
+    // The size of a unit in bytes.
+    priv unit: u64 = 0
+    // For each unit, how many points have it, and whether the session does.
+    // Without any, nothing is kept.
+    priv users: Vec<u64> = []
+    priv points: Vec<Point> = []
+    // The units with what the session has in memory, from its first SECTION on.
+    priv live: Vec<u64> = []
+    // Counts the uses of points.
+    priv uses: u64 = 0
+    // The bytes written since then.
+    priv written: u64 = 0
+    priv since: u64 = 0
+}
+
+// A stretch of memory.
+@derive(Copy)
+priv struct Extent {
+    priv start: std.ffi.MutPtr<u8>
+    priv bytes: u64
+}
+
+/// Where a conversation is in memory: the keys and values of every SECTION, and
+/// the state behind its last token.
+priv struct InMemory {
+    priv rows: Vec<Vec<Extent>>
+    priv state: Vec<Extent>
+}
+
+/// Open a file for conversations. Nobody else can, because it has no name.
+priv fn open_scratch(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.OsPath.from_str("$folder/blood-runner-${std.perf.now_ns()}")
+    let file = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 0o600)?
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.remove_os(path)?
+    // The cache is for the file of the model. These bytes would push it out.
+    std.sys.set_file_nocache(file.borrow(), true)?
+    move file
+}
+
+priv fn new_store(file: i32, unit: u64, bytes: u64) -> Store { Store { file, unit, users: Vec.filled(bytes/unit, 0) } }
+
+priv fn use_now(mut store: Store) -> u64 {
+    store.uses += 1
+    store.uses
+}
+
+priv fn units_of(p: Point) -> Vec<u64> {
+    let units = p.rows.clone()
+    units.append_copy(p.state)
+    move units
+}
+
+priv fn leave_units(mut store: Store, units: [u64]) { for u in units { store.users[u] -= 1 } }
+
+priv fn drop_point(mut store: Store, i: u64) {
+    let .Some(p) = store.points.try_remove(i) else { return }
+    leave_units(mut store, units_of(p))
+}
+
+/// The session goes on from an earlier token. What comes after it will be
+/// written over.
+priv fn cut_live(mut store: Store, tokens: u64) {
+    let kept = std.num.min(store.live.len(), tokens/SECTION)
+    let left = store.live.slice(kept, store.live.len())
+    leave_units(mut store, left)
+    store.live.truncate(kept)
+}
+
+priv fn free_units(users: [u64]) -> Vec<u64> {
+    let free: Vec<u64> = []
+    for i in 0..users.len() { if users[i] == 0 { free.push(i) } }
+    move free
+}
+
+// Take so many units. The points used longest ago make room for them, unless not
+// even that would be enough.
+priv fn take_units(mut store: Store, count: u64) -> Option<Vec<u64>> {
+    let others = store.users.clone()
+    for p in store.points { for u in units_of(p) { others[u] -= 1 } }
+    if free_units(others).len() < count { return .None }
+    while free_units(store.users).len() < count {
+        let oldest: u64 = 0
+        for i in 1..store.points.len() { if store.points[i].used < store.points[oldest].used { oldest = i } }
+        drop_point(mut store, oldest)
+    }
+    let taken = free_units(store.users).slice(0, count)
+    for u in taken { store.users[u] = 1 }
+    .Some(move taken)
+}
+
+// Which bytes of the file belong to which memory, if this lies in these units.
+priv fn pieces_of(store: Store, memory: Vec<Extent>, units: [u64]) -> Vec<Piece> needs { std.Unsafe } {
+    let pieces: Vec<Piece> = []
+    let at: u64 = 0
+    for m in memory {
+        let done: u64 = 0
+        while done < m.bytes {
+            let n = std.num.min(m.bytes-done, store.unit-at%store.unit)
+            pieces.push(Piece { at: units[at/store.unit]*store.unit+at%store.unit, bytes: n, to: m.start.byte_add(done) })
+            done += n
+            at += n
+        }
+    }
+    move pieces
+}
+
+/// Whether to write anything now, with so many bytes free on the disk.
+priv fn may_write(mut store: Store, free: u64, now: u64) -> bool {
+    if now >= store.since+DAY_NS {
+        store.since = now
+        store.written = 0
+    }
+    free >= LEAST_FREE && store.written < MOST_WRITTEN
+}
+
+/// Keep the first tokens of the session's conversation, unless they are there or
+/// have no room.
+priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch, std.Unsafe } fails { Problem } {
+    let used = use_now(mut store)
+    for i in 0..store.points.len() {
+        if store.points[i].ids.view_of() == ids {
+            store.points[i].used = used
+            return
+        }
+    }
+    let full = ids.len()/SECTION
+    let known = std.num.min(store.live.len(), full)
+    let more = from.rows.len()-known
+    let state: u64 = 0
+    for m in from.state { state += m.bytes }
+    let .Some(taken) = take_units(mut store, more+(state+store.unit-1)/store.unit) else { return }
+    errdefer leave_units(mut store, taken)
+    let pieces = pieces_of(store, from.state, taken.view_of()[more..taken.len()])
+    for i in 0..more { pieces.append_copy(pieces_of(store, from.rows[known+i], taken.view_of()[i..i+1])) }
+    Scratch.write(store.file, pieces)?
+    for p in pieces { store.written += p.bytes }
+    let rows = store.live.slice(0, known)
+    for u in rows { store.users[u] += 1 }
+    for u in taken.view_of()[0..full-known] {
+        store.users[u] += 1
+        store.live.push(u)
+    }
+    rows.append_copy(taken.slice(0, more))
+    store.points.push(Point { ids: ids.to_vec(), rows: move rows, state: taken.slice(more, taken.len()), used })
+}
+
+/// Bring the first tokens of a point back into the memory of a session that has
+/// none.
+priv fn load_point(mut store: Store, p: Point, tokens: u64, to: InMemory) needs { Reader, std.Unsafe } fails { Problem } {
+    let pieces = pieces_of(store, to.state, p.state)
+    for i in 0..(tokens+SECTION-1)/SECTION { pieces.append_copy(pieces_of(store, to.rows[i], p.rows.view_of()[i..i+1])) }
+    Reader.copy(store.file, pieces)?
+    for u in p.rows.view_of()[0..tokens/SECTION] {
+        store.users[u] += 1
+        store.live.push(u)
+    }
+}

@@ -30,7 +30,7 @@ Package {
             "objc_autorelease", "objc_retain", "maxTotalThreadsPerThreadgroup", "newBufferWithBytes:length:options:", "maxBufferLength",
             "threadExecutionWidth", "setBytes:length:atIndex:",
             "newBufferWithBytesNoCopy:length:options:deallocator:", "length",
-            "GPUStartTime", "GPUEndTime", "pread", "recommendedMaxWorkingSetSize", "currentAllocatedSize",
+            "GPUStartTime", "GPUEndTime", "pread", "pwrite", "fstatvfs", "recommendedMaxWorkingSetSize", "currentAllocatedSize",
             "mmap", "munmap", "poll", "localizedDescription", "gpuAddress", "fcntl", "usleep",
             "objc_getClass", "new", "newResidencySetWithDescriptor:error:", "addAllocation:", "setPurgeableState:", "containsAllocation:", "requestResidency", "endResidency", "addResidencySet:"
         ]

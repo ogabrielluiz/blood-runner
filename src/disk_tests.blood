@@ -103,3 +103,36 @@ test "weights are used in place, held in memory, decoded and copied from one fil
         })?
     }
 }
+
+test "pieces of memory go to their places in a file and come back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe } {
+        std.test.with_temp_dir("brunner", |dir| {
+            let pool = Metal.pool()
+            defer Metal.drain(pool)
+            let b = kernel_bench()?
+            let words: Vec<u32> = []
+            for i in 0..4096 { words.push(i.to_u32()*7) }
+            let from = gpu_words(b.d, words)?
+            let to = gpu_words(b.d, Vec.filled(4096, 0u32))?
+            let fd = std.sys.Fs.open("$dir/pieces", .ReadWriteCreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let file = fd.borrow().raw_fd()
+            // The last kilobyte goes first.
+            let out: Vec<Piece> = []
+            let back: Vec<Piece> = []
+            for i in 0..16 {
+                out.push(Piece { at: 1024*(15-i), bytes: 1024, to: gpu_range(from, 1024*i, 1024)? })
+                back.push(Piece { at: 1024*(15-i), bytes: 1024, to: gpu_range(to, 1024*i, 1024)? })
+            }
+            Scratch.write(file, out)?
+            assert std.sys.Fs.size(fd)? == 16384
+            Reader.copy(file, back)?
+            assert words_of(to, 4096) == words
+            assert Scratch.room(file) > 1000000
+            // This file is only open for reading.
+            let shut = std.sys.Fs.open_os(std.path.OsPath.from_str("$dir/pieces"), .Read)?
+            defer std.sys.Fs.close_quiet(move shut)
+            assert (try Scratch.write(shut.borrow().raw_fd(), out)).is_err()
+        })?
+    }
+}

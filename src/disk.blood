@@ -4,13 +4,27 @@ priv shareable extern service Disk {
     priv fn map(near: Option<std.ffi.MutPtr<u8>>, bytes: u64, access: i32, flags: i32, file: i32, offset: i64) -> std.ffi.MutPtr<u8> = "mmap";
     priv fn unmap(start: std.ffi.MutPtr<u8>, bytes: u64) -> i32 = "munmap";
     priv fn read(file: i32, dst: std.ffi.MutPtr<u8>, bytes: u64, at: i64) -> i64 = "pread";
+    priv fn write(file: i32, src: std.ffi.MutPtr<u8>, bytes: u64, at: i64) -> i64 = "pwrite";
     priv fn advise(file: i32, command: i32, ...mut range: FileRange) -> i32 = "fcntl";
+    priv fn volume(file: i32, mut about: Volume) -> i32 = "fstatvfs";
 }
 
 @repr(C) @derive(Copy)
 priv struct FileRange {
     priv at: i64
     priv bytes: i32
+}
+
+// macOS calls this a statvfs. The counts are in blocks.
+@repr(C) @derive(Copy)
+priv struct Volume {
+    priv preferred: u64 = 0
+    priv block: u64 = 0
+    priv blocks: u32 = 0
+    priv free: u32 = 0
+    priv available: u32 = 0
+    priv files: [u32; 3] = [0, 0, 0]
+    priv rest: [u64; 3] = [0, 0, 0]
 }
 
 // Weights that stay in their file. The GPU reads most of them in place, and
@@ -31,7 +45,7 @@ priv fn share_file(file: i32, size: u64) -> ModelFile needs { Disk } fails { Pro
     ModelFile { start, size }
 }
 
-// A range of a file and the memory that it goes to.
+// A range of a file and the memory that it goes to or comes from.
 @derive(Copy)
 priv struct Piece {
     priv at: u64
@@ -61,5 +75,26 @@ priv layer ParallelReader: Reader needs { Disk, std.tasks.Tasks } {
     fn expect(file: i32, at: u64, bytes: u64) {
         // F_RDADVISE
         let _ = Disk.advise(file, 44, mut FileRange { at: at.to_i64(), bytes: bytes.to_i32() })
+    }
+}
+
+// The file that this program keeps for itself.
+priv service Scratch {
+    priv fn write(file: i32, pieces: [Piece]) fails { Problem }
+    // How many more bytes its disk has room for.
+    priv fn room(file: i32) -> u64
+}
+
+priv layer ScratchDisk: Scratch needs { Disk, std.tasks.Tasks } {
+    fn write(file: i32, pieces: [Piece]) fails { Problem } {
+        let lost = std.sync.Atomic.new(0u64)
+        std.tasks.par_for(pieces, |p| {
+            if Disk.write(file, p.to, p.bytes, p.at.to_i64()) != p.bytes.to_i64() { let _ = lost.fetch_add(1, .Relaxed) }
+        })
+        if lost.load(.Relaxed) > 0 { fail Problem { message: "cannot write to the disk" } }
+    }
+    fn room(file: i32) -> u64 {
+        let about = Volume {}
+        if Disk.volume(file, mut about) == 0 { about.block*about.available.to_u64() } else { 0 }
     }
 }

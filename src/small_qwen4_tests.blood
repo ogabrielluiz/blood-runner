@@ -426,6 +426,23 @@ priv fn with_small(work: (Engine, Engine, mut Session) -> () fails E, guess: boo
     })?
 }
 
+// The last keys and values of a layer lie right before those of the next one.
+@tag("slow")
+test "a context of any size is good to its last token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        let ways: Vec<WentOn> = []
+        // The first one is full after the prompt and three tokens.
+        for capacity in [2301u64, 4608] {
+            with_small({ engine, _broken, s =>
+                ways.push(goes_on(engine, mut s, Prompt { ids: small_tokens(2298, 21) }, 0)?)
+                assert (s.pos == s.capacity) == (capacity == 2301)
+            }, true, true, 2, capacity)?
+        }
+        for i in 0..ways[0].seen.len() { assert difference(ways[0].seen[i], ways[1].seen[i]).count == 0 }
+        assert ways[0].guesses[0..2] == ways[1].guesses[0..2]
+    }
+}
+
 // Keys, values and the index of two layers with attention. All share the
 // angles, the scores of a step and what it chose. The driver also takes a few
 // MiB for itself, which depend on what ran before.

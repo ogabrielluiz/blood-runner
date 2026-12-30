@@ -162,13 +162,19 @@ priv fn pieces_of(store: Store, memory: Vec<Extent>, units: [u64]) -> Vec<Piece>
     move pieces
 }
 
-/// Whether to write anything now, with so many bytes free on the disk.
-priv fn may_write(mut store: Store, free: u64, now: u64) -> bool {
+// Whether so many bytes may be written now, with this room on the disk.
+priv fn may_write(mut store: Store, room: u64, now: u64, bytes: u64) -> bool {
     if now >= store.since+DAY_NS {
         store.since = now
         store.written = 0
     }
-    free >= LEAST_FREE && store.written < MOST_WRITTEN
+    room >= LEAST_FREE+bytes && store.written+bytes <= MOST_WRITTEN
+}
+
+priv fn bytes_of(memory: Vec<Extent>) -> u64 {
+    let bytes: u64 = 0
+    for m in memory { bytes += m.bytes }
+    bytes
 }
 
 /// Keep the first tokens of the session's conversation, unless they are there or
@@ -184,17 +190,18 @@ priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch
     let full = ids.len()/SECTION
     let known = std.num.min(store.live.len(), full)
     let more = from.rows.len()-known
-    let state: u64 = 0
-    for m in from.state { state += m.bytes }
+    let state = bytes_of(from.state)
+    let bytes = state
+    for i in 0..more { bytes += bytes_of(from.rows[known+i]) }
+    if !may_write(mut store, Scratch.room(store.file), std.perf.now_ns(), bytes) { fail Problem { message: "the disk is nearly full or was written to enough today" } }
     let .Some(taken) = take_units(mut store, more+(state+store.unit-1)/store.unit) else { return }
     errdefer leave_units(mut store, taken)
     let pieces = pieces_of(store, from.state, taken.view_of()[more..taken.len()])
     for i in 0..more { pieces.append_copy(pieces_of(store, from.rows[known+i], taken.view_of()[i..i+1])) }
+    // If this fails, some of it may have reached the disk.
+    store.written += bytes
     Scratch.write(store.file, pieces)?
-    for p in pieces {
-        store.written += p.bytes
-        store.saved.bytes += p.bytes
-    }
+    store.saved.bytes += bytes
     let rows = store.live.slice(0, known)
     for u in rows { store.users[u] += 1 }
     for u in taken.view_of()[0..full-known] {

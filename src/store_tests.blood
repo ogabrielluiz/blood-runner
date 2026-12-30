@@ -220,18 +220,51 @@ test "a point that cannot be written leaves nothing behind" {
                 assert (try save_point(mut store, small_tokens(900, 1), toy_place(t, 900)?)).is_err()
             }
             assert store.points.len() == 1 && units_used(store) == used && store.live.len() == 2 && count_right(store)
+            // Some of it may have reached the SSD. Of the second conversation
+            // that would be 388 tokens and the state.
+            assert store.saved.bytes == 600*64+40000 && store.written == store.saved.bytes+388*64+40000
         })?
     }
 }
 
 test "an SSD keeps some room and is not worn out" {
     let day: u64 = 86400000000000
-    let store = Store { since: 1000, written: 99999999999 }
-    assert may_write(mut store, 10000000000, 1001) && !may_write(mut store, 9999999999, 1001)
+    let store = Store { since: 1000, written: 99999999000 }
+    assert may_write(mut store, 10000001000, 1001, 1000) && !may_write(mut store, 10000000999, 1001, 1000)
+    assert !may_write(mut store, 50000000000, 1001, 1001)
     store.written = 100000000000
-    assert !may_write(mut store, 50000000000, day+999)
+    assert !may_write(mut store, 50000000000, day+999, 1)
     // What was written on another day does not count.
-    assert may_write(mut store, 50000000000, day+1000) && store.written == 0
+    assert may_write(mut store, 50000000000, day+1000, 1) && store.written == 0
     store.written = 100000000000
-    assert !may_write(mut store, 50000000000, 2*day+999) && may_write(mut store, 50000000000, 2*day+1000)
+    assert !may_write(mut store, 50000000000, 2*day+999, 1) && may_write(mut store, 50000000000, 2*day+1000, 1)
+}
+
+// Only 600 tokens and a state may still go to this disk.
+priv layer ScarceDisk: Scratch needs { Scratch } {
+    fn write(file: i32, pieces: [Piece]) fails { Problem } { Scratch.write(file, pieces)? }
+    fn room(_file: i32) -> u64 { 10000000000+600*64+40000 }
+}
+
+test "what would cross a limit is not begun, and nothing makes room for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ScratchDisk, Metal, TextSystem, std.Unsafe } {
+        let pool = Metal.pool()
+        defer Metal.drain(pool)
+        let t = toy()?
+        std.test.with_temp_dir("brunner", |dir| {
+            let file = open_scratch(dir)?
+            defer std.sys.Fs.close_quiet(move file)
+            // Room for one conversation.
+            let store = toy_store(file, 10)
+            save_point(mut store, small_tokens(600, 1), toy_place(t, 600)?)?
+            cut_live(mut store, 0)
+            provide { ScarceDisk } {
+                let written = store.written
+                assert (try save_point(mut store, small_tokens(601, 2), toy_place(t, 601)?)).is_err()
+                assert kept_seeds(store) == [1] && store.written == written && count_right(store)
+                save_point(mut store, small_tokens(600, 3), toy_place(t, 600)?)?
+                assert kept_seeds(store) == [3] && count_right(store)
+            }
+        })?
+    }
 }

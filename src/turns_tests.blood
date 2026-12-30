@@ -224,7 +224,7 @@ test "trouble with the file costs time and nothing else" {
             provide { BrokenScratch } {
                 let reply = ask(engine, t, mut s, asked[1])?
                 assert reply.output_ids == whole[1] && s.store.points.is_empty() && units_used(s.store) == 0
-                assert s.store.trouble == "a conversation could not be written"
+                assert s.store.trouble == "not everything was kept: the disk is gone"
             }
             assert ask(engine, t, mut s, asked[0])?.cached_tokens < 100 && s.store.trouble.is_empty()
             // The second one was written, but it cannot be read.
@@ -239,10 +239,14 @@ test "trouble with the file costs time and nothing else" {
             let again = ask(engine, t, mut s, asked[0])?
             assert again.output_ids == whole[0] && again.cached_tokens > 900
 
-            // Nor does a disk that is nearly full take anything.
-            let units = units_used(s.store)
-            provide { FullDisk } { assert ask(engine, t, mut s, asked[1])?.output_ids == whole[1] && units_used(s.store) <= units }
-            assert s.store.trouble == "a conversation is lost, because the disk is nearly full or was written to enough today"
+            // A disk that is nearly full gives back what is there, and takes
+            // nothing new.
+            provide { FullDisk } {
+                assert ask(engine, t, mut s, asked[2])?.output_ids == whole[2] && s.store.trouble.is_empty()
+                assert ask(engine, t, mut s, asked[0])?.cached_tokens > 900
+                assert s.store.trouble == "not everything was kept: the disk is nearly full or was written to enough today"
+            }
+            assert ask(engine, t, mut s, asked[2])?.cached_tokens < 100 && count_right(s.store)
             assert ask(engine, t, mut s, asked[0])?.cached_tokens > 900
 
             // Who wants everything read again does not take it from others, and

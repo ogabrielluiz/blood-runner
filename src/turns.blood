@@ -87,9 +87,7 @@ priv fn turn_to(engine: Engine, mut s: Session, ids: [u64], marks: [u64]) needs 
     let point: Option<Point> = if go { s.store.points.try_remove(at) } else { .None }
     let begun = std.perf.now_ns()
     if s.asked >= LEAST_POINT {
-        if may_write(mut s.store, Scratch.room(s.store.file), begun) {
-            try { save(engine, mut s)? } catch { Problem { .. } => { s.store.trouble = "a conversation could not be written" } }
-        } else { s.store.trouble = "a conversation is lost, because the disk is nearly full or was written to enough today" }
+        try { save(engine, mut s)? } catch { Problem { message } => { s.store.trouble = "not everything was kept: $message" } }
     }
     let saved = std.perf.now_ns()
     s.store.saved.ns = saved-begun

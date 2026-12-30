@@ -215,10 +215,11 @@ priv struct Thoughts {
 /// What counts for the thoughts and then again for a remark.
 @derive(Copy)
 priv struct Stretch {
-    // Where its text starts.
+    // Where its tokens and its text start.
+    priv first: u64 = 0
     priv from: u64 = 0
-    // How many thoughts there are in all when it has to end.
-    priv until: u64 = 0
+    // The most tokens that the model chooses for it.
+    priv most: u64 = 0
     // How long the model has only repeated itself.
     priv circles: u64 = 0
     // How many tokens a character that has begun has held up the end.
@@ -236,10 +237,10 @@ priv const CIRCLES: u64 = 256
 /// has come three times before, each time with the same seven in front of it,
 /// speaks for that. Any other takes three of these back.
 priv fn circling(mut thoughts: Thoughts) -> bool {
-    let size = thoughts.ids.len()
+    let ids = thoughts.ids.view_of()[thoughts.now.first..thoughts.ids.len()]
+    let size = ids.len()
     let times: u64 = 0
     if size > 8 {
-        let ids = thoughts.ids.view_of()
         for i in 0..size-8 {
             if ids[i..i+8] == ids[size-8..size] { times += 1 }
             if times == 3 { break }
@@ -261,7 +262,7 @@ priv fn begin_remark(mut r: Reply) {
     let end = thoughts_end(r)
     r.thoughts.text.truncate(end)
     if end > 0 { r.thoughts.text.push_str("\n\n") }
-    r.thoughts.now = Stretch { from: r.thoughts.text.len(), until: r.thoughts.ids.len()+r.thoughts.plan.remark }
+    r.thoughts.now = Stretch { first: r.thoughts.ids.len(), from: r.thoughts.text.len(), most: r.thoughts.plan.remark }
 }
 
 /// The model has said what it wanted, or enough. Only the answer is missing now.
@@ -279,7 +280,7 @@ priv fn take_thought(mut r: Reply, id: u64, piece: [u8]) {
         r.due = r.thoughts.plan.end.slice(1, r.thoughts.plan.end.len())
     } else if !r.thoughts.now.over {
         r.thoughts.ids.push(id)
-        let enough = circling(mut r.thoughts) || r.thoughts.ids.len() >= r.thoughts.now.until
+        let enough = circling(mut r.thoughts) || r.thoughts.ids.len()-r.thoughts.now.first >= r.thoughts.now.most
         for b in piece { if !r.thoughts.text.is_empty() || !std.bytes.is_space(b) { r.thoughts.text.push_byte(b) } }
         if r.due.is_empty() && enough {
             let size = r.thoughts.text.len()

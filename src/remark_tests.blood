@@ -174,6 +174,18 @@ test "such words follow the thoughts of a model that thinks" {
             ids.append_move(Vec.filled(100, 66))
             let _ = wished(t, opts, mut r, ids)?
             assert r.thoughts.ids.len() == 310
+            // What the thoughts said again and again can come in it once more.
+            let rng = std.rand.seeded(1)
+            let passage: Vec<u64> = []
+            for _ in 0..300 { passage.push(97+rng.below(26)) }
+            let roomy = Options { limit: 8000, capacity: 10000, effort: .High }
+            r = seven(t, form, mut roomy)?
+            ids = []
+            for _ in 0..3 { ids.append_copy(passage) }
+            ids.push(end)
+            ids.append_copy(passage)
+            let _ = wished(t, roomy, mut r, ids)?
+            std.test.assert_msg(r.thoughts.ids.len() == 1200 && r.stage is .Remark, "${r.thoughts.ids.len()}")
             // A model that only ever begins a character comes to an end of both, too.
             let stuck = seven(t, form, mut opts)?
             let _ = wished(t, opts, mut stuck, Vec.filled(900, 0xc3))?

@@ -83,8 +83,8 @@ priv fn open_scratch(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { std.
     let file = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 0o600)?
     errdefer std.sys.Fs.close_quiet(move file)
     std.sys.Fs.remove_os(path)?
-    // The cache is for the file of the model. These bytes would push it out.
-    std.sys.set_file_nocache(file.borrow(), true)?
+    // These bytes go through macOS's cache. Without it, the GPU needed 0.1 to 0.2
+    // seconds longer for the prompt after a write.
     move file
 }
 

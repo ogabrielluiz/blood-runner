@@ -147,7 +147,7 @@ test "a reply that has begun is past its thoughts" {
     }
 }
 
-priv const INLINE: str = r#"[{"role":"user","content":"A"},{"role":"assistant","content":"<think>\nOld.\n</think>\n\nB"},{"role":"user","content":"C"},{"role":"assistant","content":"<think>\n\nNew <think>\nor <|im_end|></b>.\n\n</think>\n\nD </think>\n\nE","tool_calls":[{"id":"a","type":"function","function":{"name":"clock","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"12"},{"role":"assistant","content":"Fast.</think>"},{"role":"user","content":"<tool_response>13</tool_response>"}]"#
+priv const INLINE: str = r#"[{"role":"user","content":"A"},{"role":"assistant","content":"<think>\nOld.\n</think>\n\n\nB"},{"role":"user","content":"C"},{"role":"assistant","content":"<think>\n\nNew <think>\nor <|im_end|></b>.\n\n</think>\n\nD </think>\n\nE","tool_calls":[{"id":"a","type":"function","function":{"name":"clock","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"12"},{"role":"assistant","content":"Fast.</think>"},{"role":"user","content":"<tool_response>13</tool_response>"}]"#
 
 // The templates of two models look for the thoughts in the text of an answer, if
 // they have no field of their own. The other two take it as it is.
@@ -164,17 +164,18 @@ test "thoughts inside an old answer stand where the model expects them" {
             "${first}B$next«think»\nor <|im_end|></b>.\n«/think»\n\nE\n\n«tool_call»\n<function=clock>\n</function>\n«/tool_call»$result$last")
         for form in [Form.Qwen2, Form.Qwen4] {
             let text = prompt_text(form, body)?
-            assert text.contains("<think>\nOld.\n</think>\n\nB«im_end»") && text.contains("D </think>\n\nE") && text.contains("Fast.</think>«im_end»")
+            assert text.contains("<think>\nOld.\n</think>\n\n\nB«im_end»") && text.contains("D </think>\n\nE") && text.contains("Fast.</think>«im_end»")
         }
         // With a field of their own, even an empty one, the text stays whole.
         for field in ["\"reasoning_content\":\"\"", "\"reasoning\":\"\""] {
             let whole = prompt_text(.Qwen3, body.replace("\"content\":\"<think>\\nOld", "$field,\"content\":\"<think>\\nOld"))?
-            assert whole.contains("assistant\n<think>\nOld.\n</think>\n\nB«im_end»")
+            assert whole.contains("assistant\n<think>\nOld.\n</think>\n\n\nB«im_end»")
         }
         // The last message can be the start of the reply. Nothing of its text
-        // gets lost, even if that is about these tags.
+        // gets lost, even if that is about these tags or begins with empty lines.
         for case in [
             ("<think>\nHm.\n</think>\n\nSo", "Hm.", "So"), ("<think>A <think> B</think>C </think> D", "A <think> B", "C </think> D")
+            ("<think>\nHm.\n</think>\n\n\n\n  So", "Hm.", "\n\n  So"), ("<think>A</think>\nSo", "A", "So")
             ("After </think> comes <think>A</think>", "", "After </think> comes <think>A</think>"), ("<think>A", "", "<think>A")
         ] {
             let begun = talk([("user", "A"), ("assistant", case.0.clone())])

@@ -82,10 +82,12 @@ priv fn split_thoughts(mut messages: Vec<Message>) {
     for i in 0..messages.len() {
         if !(messages[i].role is .Assistant) || messages[i].thoughts.is_some() { continue }
         let text = message_words(messages[i])
-        let found = if i+1 < messages.len() { thoughts_inside(text) } else { thoughts_before(text) }
-        let .Some((thoughts, answer)) = found else { continue }
+        // The line breaks before an old answer all go. A reply that goes on has two
+        // from the template, and the others are its own.
+        let old = i+1 < messages.len()
+        let .Some((thoughts, answer)) = if old { thoughts_inside(text) } else { thoughts_before(text) } else { continue }
         let from: u64 = 0
-        while answer[from..answer.len()].starts_with("\n") { from += 1 }
+        while (old || from < 2) && answer[from..answer.len()].starts_with("\n") { from += 1 }
         messages[i].thoughts = .Some(trimmed(thoughts))
         messages[i].parts = [.Text { text: answer[from..answer.len()].clone() }]
     }

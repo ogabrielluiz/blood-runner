@@ -16,6 +16,8 @@ priv struct Prompt {
     // tokens is only roughly known.
     priv more: bool = false
     priv marks: Vec<u64> = []
+    // The one where this conversation parts from another, or 0.
+    priv parting: u64 = 0
     // Where the reply starts, with the tokens that introduce it.
     priv reply: u64 = 0
     // The text that the reply begins with, if the request brought one.
@@ -157,6 +159,7 @@ priv fn read_prompt(engine: Engine, mut s: Session, p: Prompt, pictures: Vec<Pic
     let seen = see_new(engine, mut s, p.pictures, pictures, from)?
     forward(engine, mut s, p.ids.view_of()[from..p.ids.len()], saves, seen)?
     s.asked = p.ids.len()
+    s.parting = p.parting
     from
 }
 

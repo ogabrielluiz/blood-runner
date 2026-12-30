@@ -32,18 +32,17 @@ priv fn best_point(store: Store, rewinds: bool, ids: [u64]) -> (u64, u64) {
 /// Add a mark where a request parts from known tokens, if there is no copy
 /// anywhere near. Many conversations begin with the same tools and rules, and
 /// then differ in a folder or a date. Their tokens can differ a little earlier,
-/// so the mark stands before that place.
-priv fn mark_parting(mut s: Session, ids: [u64], mut marks: Vec<u64>) {
+/// so the mark stands before that place. It stays as the conversation goes on, or
+/// its copy would be the first to go.
+priv fn mark_parting(s: Session, ids: [u64], mut p: Prompt) {
     let live = shared_prefix(s.history.view_of()[0..s.pos], ids)
     let shared = live
-    for p in s.store.points { shared = std.num.max(shared, shared_prefix(p.ids, ids)) }
+    for point in s.store.points { shared = std.num.max(shared, shared_prefix(point.ids, ids)) }
     let known = std.num.max(known_tokens(s, ids), best_point(s.store, s.rewinds, ids).1)
-    if shared >= known+LEAST_POINT+WORTH { s.parting = shared-WORTH }
-    // Without its mark, the copy would be the first to go as the conversation goes on.
-    else if s.parting > live { s.parting = 0 }
-    if s.parting > 0 {
-        marks.push(s.parting)
-        marks.sort()
+    p.parting = if shared >= known+LEAST_POINT+WORTH { shared-WORTH } else if s.parting <= live { s.parting } else { 0 }
+    if p.parting > 0 {
+        p.marks.push(p.parting)
+        p.marks.sort()
     }
 }
 

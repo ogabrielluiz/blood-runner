@@ -34,7 +34,7 @@ priv struct Session {
     priv history: Vec<u64> = []
     // The length of the last prompt, as far as it is still there.
     priv asked: u64 = 0
-    // Where the conversation has a copy because it parted there from another one.
+    // Where the conversation has a copy because it parts from another one there.
     priv parting: u64 = 0
     priv store: Store = Store {}
     priv rewinds: bool

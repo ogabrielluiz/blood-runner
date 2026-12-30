@@ -543,11 +543,12 @@ priv fn has_read(mut s: Session, ids: Vec<u64>, copies: Vec<u64>) {
     s.copies = copies.clone()
 }
 
-// The marks of a request that comes with two of its own.
+// The marks of a request that comes with two of its own and is answered.
 priv fn marked(mut s: Session, ids: Vec<u64>) -> Vec<u64> {
-    let marks: Vec<u64> = [50, 1900]
-    mark_parting(mut s, ids, mut marks)
-    move marks
+    let p = Prompt { ids: ids.clone(), marks: [50, 1900] }
+    mark_parting(s, ids, mut p)
+    s.parting = p.parting
+    move p.marks
 }
 
 test "a request leaves a mark where it parts from known tokens without a copy" {
@@ -563,7 +564,7 @@ test "a request leaves a mark where it parts from known tokens without a copy" {
     // The conversation goes on, and so does the mark. That keeps the copy.
     has_read(mut s, second, [100, place, 1900])
     assert marked(mut s, parted(second, 1940, 2100, 2)) == [50, place, 1900]
-    assert marked(mut s, parted(second, 1600, 1950, 3)) == [50, place, 1900]
+    for from in [1600u64, place] { assert marked(mut s, parted(second, from, 1950, 3)) == [50, place, 1900] }
     // This one parts before it.
     assert marked(mut s, parted(second, 300, 1950, 4)) == [50, 1900]
     // The copy has to save enough.
@@ -572,6 +573,11 @@ test "a request leaves a mark where it parts from known tokens without a copy" {
         has_read(mut s, ids, [100, 0, 0])
         assert marked(mut s, parted(ids, case.0, 1950, 5)) == if case.1 { [50, case.0-WORTH, 1900] } else { [50, 1900] }
     }
+    // What an older conversation left behind the last token does not count.
+    s.parting = 0
+    has_read(mut s, ids, [100, 0, 0])
+    s.pos = 1200
+    assert marked(mut s, parted(ids, 1900, 1950, 8)) == [50, 1900]
     // A client that wants nothing from before leaves no mark.
     assert marked(mut s, []) == [50, 1900]
 
@@ -611,5 +617,9 @@ test "the third conversation with the same start does not read it again" {
             assert ask(engine, t, mut s, next)?.cached_tokens > same
             assert ask(engine, t, mut s, body.replace("\"messages\"", "\"seed\":1,\"messages\""))?.output_ids == reply.output_ids
         }
+        // A request that fails leaves the mark of the conversation alone.
+        let wrong = json_request([("system", RULES.repeat(10)), ("user", FIRST), ("assistant", "x")], r#"{"const":7}"#, "")
+        let failed: Option<Completion> = try ask(engine, t, mut s, wrong)
+        assert failed.is_none() && s.parting == same-WORTH
     }
 }

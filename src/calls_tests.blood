@@ -7,7 +7,7 @@ priv const KINDS: str = r#"{"anyOf":[{"properties":{"kind":{"const":"label"},"va
 priv fn rules_of(form: Form, tools: str, extra: str = "") -> CallRules fails { Problem, std.json.Bad } {
     let cursor = std.json.Cursor.new("{\"tools\":$tools$extra}")
     let .Some(request) = cursor.next_doc()? else { fail Problem { message: "no request" } }
-    let .Some(rules) = read_tools(form_tokenizer(form)?, form, request)?.rules else { fail Problem { message: "no calls" } }
+    let .Some(rules) = tool_rules(form_tokenizer(form)?, form, request, read_tools(request)?)?.rules else { fail Problem { message: "no calls" } }
     rules
 }
 
@@ -213,6 +213,7 @@ test "tools that no call could use are refused with a reason" {
         ("[${tool("b", "{}")},${tool("a", r#"{"type":"string"}"#)}]", "the tool 'a': no value fits the schema")
         ("[${tool("a", "false")}]", "the tool 'a': no value fits the schema")
         ("[${tool("a", "[]")}]", "the tool 'a': expected a schema at #")
+        ("[${tool("ok", "{}")},${tool("a", r#"{"required":5}"#)}]", "the tool 'a': expected an array near byte 12 of its parameters")
         ("[${tool("a", r##"{"properties":{"x":{"$ref":"#/$defs/x"}}}"##)}]", "the tool 'a': the schema has nothing at '#/$$defs/x'")
     ]
     for case in cases { for form in FORMS { std.test.assert_eq_str(case.0, tools_error(form, case.0), case.1) } }

@@ -1,5 +1,6 @@
 namespace brunner
 
+/// What a request asks for.
 priv struct ApiPrompt {
     priv model: str
     priv options: Options
@@ -7,7 +8,18 @@ priv struct ApiPrompt {
     priv pictures: Vec<Picture>
     priv fresh: bool
     priv stream: bool
-    priv include_usage: bool
+}
+
+/// How an address writes its answers.
+priv trait Voice {
+    /// For a client that reads along: the start, every new part, and the end.
+    fn opening(mut v: Self) -> str
+    fn news(mut v: Self, part: Output) -> str
+    fn ending(mut v: Self, reply: Completion) -> str
+    /// The end for such a client if the reply breaks off.
+    fn broken(mut v: Self, reason: str) -> str
+    /// The whole answer for all others.
+    fn whole(mut v: Self, reply: Completion) -> str
 }
 
 /// What a client hears if the prompt does not fit. LangChain looks for "prompt is
@@ -20,41 +32,61 @@ priv fn too_long(prompt: Prompt, capacity: u64) -> Option<str> {
     .Some("This model's maximum context length is $capacity tokens. However, your messages and tools resulted in $count, so the prompt is too long. Shorten them, or start the server with a larger --ctx")
 }
 
-/// HTTP requests always bring all their history. The session finds out which
-/// part of it the model has already read.
+/// A request to chat completions. HTTP requests always bring all their history.
+/// The session finds out which part of it the model has already read.
 priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiPrompt needs { TextSystem } fails { Problem, std.json.Bad } {
-    let cursor = std.json.Cursor.new(body)
-    let .Some(j) = cursor.next_doc()? else { fail Problem { message: "expected a JSON object" } }
-    if !cursor.at_end() { fail Problem { message: "unexpected text after request" } }
-    let model = j.str_or("model", base.names[0])?
-    if !base.names.contains(model) { fail Problem { message: "use model '${base.names[0]}'" } }
-    let known: Vec<str> = [
-        "model", "messages", "max_tokens", "max_completion_tokens", "top_k", "stream", "stream_options", "seed", "n", "cache_prompt",
-        "response_format", "modalities", "chat_template_kwargs", "stop", "tools", "tool_choice", "parallel_tool_calls",
-        // Notes for OpenAI's own service, which change nothing in a reply.
-        "user", "metadata", "store", "service_tier", "prompt_cache_key", "prompt_cache_retention", "safety_identifier", "prediction",
-    ]
-    let rules = drawings()
-    for rule in rules { known.push(rule.name.clone()) }
-    known.append_move(thinking_fields())
-    check_fields(j, "", known)?
+    let j = open_request(body, base)?
+    let form = chat_form(t, qwen3)
+    let opts = read_settings(j, form, base, ["messages", "n", "modalities", "stream_options", "response_format", "prediction"], ["max_tokens", "max_completion_tokens"], [])?
     if (open_number(j, "n")? ?? 1) != 1 { fail Problem { message: "a request gets one reply, so n can only be 1" } }
     if j.opt_field("modalities")? is .Some(kinds) {
         for kind in read_strings(kinds)? { if kind != "text" { fail Problem { message: "a reply can only be a text, so modalities can only be [\"text\"]" } } }
     }
-    let form = chat_form(t, qwen3)
+    if j.opt_field("response_format")? is .Some(format) { opts.schema = read_format(format)? }
+    let pictures: Vec<Picture> = []
+    let messages = read_messages(j.field("messages")?, base, mut pictures)?
+    finish_request(j, t, form, move opts, move messages, move pictures, read_tools(j)?)?
+}
+
+// The JSON of a request to one of the server's models.
+priv fn open_request(body: [u8], base: Options) -> std.json.Cursor fails { Problem, std.json.Bad } {
+    let whole = std.json.Cursor.new(body)
+    if whole.next_doc()?.is_none() { fail Problem { message: "expected a JSON object" } }
+    if !whole.at_end() { fail Problem { message: "unexpected text after request" } }
+    let j = std.json.Cursor.new(body)
+    if !base.names.contains(j.str_or("model", base.names[0])?) { fail Problem { message: "use model '${base.names[0]}'" } }
+    j
+}
+
+/// The settings that a request can have at every address. An address has `own`
+/// fields beside them, names for the `limits` of a reply, and maybe other
+/// places that say how much to think.
+priv fn read_settings(j: std.json.Cursor, form: Form, base: Options, own: [str], limits: [str], move places: Vec<(std.json.Cursor, str)>) -> Options fails { Problem, std.json.Bad } {
+    let known: Vec<str> = [
+        "model", "stream", "top_k", "seed", "stop", "cache_prompt", "chat_template_kwargs", "tools", "tool_choice", "parallel_tool_calls",
+        // Notes for OpenAI's own service, which change nothing in a reply.
+        "user", "metadata", "store", "service_tier", "prompt_cache_key", "prompt_cache_retention", "safety_identifier",
+    ]
+    let rules = drawings()
+    for rule in rules { known.push(rule.name.clone()) }
+    known.append_move(thinking_fields())
+    known.append_cloned(own.to_vec())
+    known.append_cloned(limits.to_vec())
+    check_fields(j, "", known)?
     let opts = base.clone()
-    let places: Vec<std.json.Cursor> = [j]
+    places.push((j, "reasoning_effort"))
     if j.opt_field("chat_template_kwargs")? is .Some(settings) {
-        let names = thinking_fields()
-        check_fields(settings, "chat_template_kwargs.", names)?
-        places.push(settings)
+        check_fields(settings, "chat_template_kwargs.", thinking_fields())?
+        places.push((settings, "reasoning_effort"))
     }
     read_thinking(mut opts, places, form != .Qwen2)?
-    let limit = open_number(j, "max_tokens")?
-    let cap = open_number(j, "max_completion_tokens")?
-    if limit.is_some() && cap.is_some() { fail Problem { message: "supply only one output limit" } }
-    opts.limit = limit ?? (cap ?? base.limit)
+    let limit: Option<u64> = .None
+    for name in limits {
+        let .Some(most) = open_number(j, name)? else { continue }
+        if limit.is_some() { fail Problem { message: "supply only one output limit" } }
+        limit = .Some(most)
+    }
+    opts.limit = limit ?? base.limit
     if opts.limit == 0 { fail Problem { message: "a reply needs a limit of at least 1 token" } }
     if open_number(j, "seed")? is .Some(seed) { opts.seed = .Some(seed) }
     // At most 256 tokens take part in a draw. Clients that want no limit send 0 or -1.
@@ -64,37 +96,37 @@ priv fn api_prompt(body: [u8], t: Tokenizer, base: Options, qwen3: bool) -> ApiP
         opts.given.push("top_k")
     }
     for rule in rules { if j.opt_field(rule.name)? is .Some(value) { set_drawing(mut opts, rule, value.as_f64()?, rule.name)? } }
-    let stream = j.bool_or("stream", false)?
-    let usage = if j.opt_field("stream_options")? is .Some(o) { o.bool_or("include_usage", false)? } else { false }
-    if j.opt_field("response_format")? is .Some(format) { opts.schema = read_format(format)? }
     if j.opt_field("stop")? is .Some(stop) {
         opts.stop = if stop.kind()? is .Str { [stop.as_str()?] } else { read_strings(stop)? }
         let size: u64 = 0
         for text in opts.stop { size += text.len() }
         if size > MOST_STOPS { fail Problem { message: "the texts to stop at are longer than ${MOST_STOPS/1024} KiB together" } }
     }
-    let pictures: Vec<Picture> = []
-    let messages = read_messages(j.field("messages")?, base, mut pictures)?
+    move opts
+}
+
+/// Turn the conversation and the tools of a request into its prompt.
+priv fn finish_request(j: std.json.Cursor, t: Tokenizer, form: Form, move opts: Options, move messages: Vec<Message>, move pictures: Vec<Picture>, offers: Vec<Offered>) -> ApiPrompt
+    needs { TextSystem } fails { Problem, std.json.Bad } {
     if form == .Qwen3 || form == .Qwen35 { split_thoughts(mut messages) }
     if messages.is_empty() { fail Problem { message: "a conversation needs a message" } }
     if !messages[messages.len()-1].calls.is_empty() { fail Problem { message: "the last message calls tools, and their results are missing" } }
-    let tools = read_tools(t, form, j)?
+    let tools = tool_rules(t, form, j, offers)?
     opts.calls = move tools.rules
     sort_results(mut messages)
     // A conversation that is too long is counted, so that apps and people learn how much too long it is.
     // But no prompt that fits has more text than this: joining letters with their accents makes a text
     // less than four times shorter.
-    let room = 4*t.longest*base.capacity
+    let room = 4*t.longest*opts.capacity
     let prompt = chat_prompt(t, form, opts, tools.shown, add_system(opts, form, move messages), room)?
     if prompt.thinking.most > 0 { advise(mut opts, form) }
     ApiPrompt {
-        model
+        model: j.str_or("model", opts.names[0])?
         options: move opts
         prompt: move prompt
         pictures: move pictures
         fresh: !j.bool_or("cache_prompt", true)?
-        stream
-        include_usage: usage
+        stream: j.bool_or("stream", false)?
     }
 }
 
@@ -244,6 +276,45 @@ priv fn api_reply(engine: Engine, t: Tokenizer, request: ApiPrompt, move r: Repl
     let rng = dice(request.options)
     generate(engine, t, request.options, mut s, mut rng, request.prompt, request.pictures, move r, 0.0, emit)?
 }
+
+/// Read a request to chat completions, and find out how to answer it. The answer
+/// gets this number and time.
+priv fn chat_request(body: [u8], t: Tokenizer, base: Options, qwen3: bool, id: u64, created: i64) -> (ApiPrompt, ChatVoice) needs { TextSystem } fails { Problem, std.json.Bad } {
+    let request = api_prompt(body, t, base, qwen3)?
+    let wishes = std.json.Cursor.new(body).opt_field("stream_options")?
+    let counts = if wishes is .Some(o) { o.bool_or("include_usage", false)? } else { false }
+    let meta = "\"id\":\"chatcmpl-$id\",\"created\":$created,\"model\":${std.json.encode(request.model)}"
+    (move request, ChatVoice { meta: move meta, counts })
+}
+
+/// The voice of /v1/chat/completions.
+priv struct ChatVoice {
+    // What every part of an answer has.
+    priv meta: str
+    // Whether a stream ends with the number of its tokens.
+    priv counts: bool
+}
+
+priv impl Voice for ChatVoice {
+    fn opening(mut v: Self) -> str { api_chunk(v.meta, r#"{"role":"assistant","content":""}"#, "null") }
+    fn news(mut v: Self, part: Output) -> str { api_chunk(v.meta, api_delta(part), "null") }
+    fn ending(mut v: Self, reply: Completion) -> str {
+        let usage = if v.counts { "data: {${v.meta},\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":${api_usage(reply)}}\n\n" } else { "" }
+        "${api_chunk(v.meta, "{}", api_finish(reply))}${usage}data: [DONE]\n\n"
+    }
+    fn broken(mut v: Self, reason: str) -> str { "data: ${error_body("server_error", reason)}\n\ndata: [DONE]\n\n" }
+    fn whole(mut v: Self, reply: Completion) -> str {
+        let choice = "{\"index\":0,\"message\":${api_message(reply.text, reply.tool_calls, reply.thinking)},\"finish_reason\":${api_finish(reply)}}"
+        "{${v.meta},\"object\":\"chat.completion\",\"choices\":[$choice],\"usage\":${api_usage(reply)}}"
+    }
+}
+
+priv fn api_chunk(meta: str, delta: str, finish: str) -> str {
+    let choice = "{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}"
+    "data: {$meta,\"object\":\"chat.completion.chunk\",\"choices\":[$choice]}\n\n"
+}
+
+priv fn api_finish(reply: Completion) -> str { if reply.finish_reason == "context" { "\"length\"" } else { "\"${reply.finish_reason}\"" } }
 
 priv fn api_usage(reply: Completion) -> str {
     let cached = reply.cached_tokens

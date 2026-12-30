@@ -29,21 +29,21 @@ priv fn thinking_fields() -> Vec<str> {
     move names
 }
 
-/// Read how much the model shall think, from a request and from the settings for
-/// its template. One no counts more than the rest.
-priv fn read_thinking(mut opts: Options, places: Vec<std.json.Cursor>, able: bool) fails { Problem, std.json.Bad } {
+/// Read how much the model shall think, from all places where a request can say
+/// it, each with its name for the effort. One no counts more than the rest.
+priv fn read_thinking(mut opts: Options, places: Vec<(std.json.Cursor, str)>, able: bool) fails { Problem, std.json.Bad } {
     let named: Option<Effort> = .None
     let yes = false
     let no = false
-    for place in places {
+    for (place, effort) in places {
         if place.opt_field("enable_thinking")? is .Some(wanted) { if wanted.as_bool()? { yes = true } else { no = true } }
-        if place.opt_field("reasoning_effort")? is .Some(wanted) {
+        if place.opt_field(effort)? is .Some(wanted) {
             let word = wanted.as_str()?
             match effort_of(word) {
                 .Some(.Off) => { no = true }
-                .Some(effort) => { named = .Some(effort) }
+                .Some(level) => { named = .Some(level) }
                 // Some apps leave the field empty. A model that does not think takes any word.
-                .None => { if able && !word.is_empty() { fail Problem { message: "unknown reasoning_effort '$word'. It can be none, low, high or xhigh" } } }
+                .None => { if able && !word.is_empty() { fail Problem { message: "unknown $effort '$word'. It can be none, low, high or xhigh" } } }
             }
         }
         for name in THOUGHT_LIMITS {
@@ -55,7 +55,7 @@ priv fn read_thinking(mut opts: Options, places: Vec<std.json.Cursor>, able: boo
     }
     if yes && !no && !able { fail Problem { message: "this model does not think, so enable_thinking can only be false" } }
     if no || !able { opts.effort = .Off }
-    else if named is .Some(effort) { opts.effort = effort }
+    else if named is .Some(level) { opts.effort = level }
     else if yes && opts.effort == .Off { opts.effort = .High }
 }
 

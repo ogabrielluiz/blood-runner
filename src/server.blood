@@ -48,11 +48,6 @@ priv fn reject(to: Client, status: str, reason: str, code: str = "null") needs {
     send_json(to, status, error_body("invalid_request_error", reason, code))?
 }
 
-priv fn chunk(fd: std.os.Fd, meta: str, delta: str, finish: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let choice = "{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}"
-    send_bytes(fd, "data: {$meta,\"object\":\"chat.completion.chunk\",\"choices\":[$choice]}\n\n")?
-}
-
 // A client that has gone needs no reply, and others may be waiting. If it only
 // closes its sending side, that looks the same from here, so its reply ends too.
 priv fn check_client(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -64,59 +59,51 @@ priv fn check_client(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoErro
     if count == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "client" } }
 }
 
-priv fn break_off(to: Client, opts: Options, stream: bool, reason: str)
+priv fn break_off<V: Voice>(to: Client, opts: Options, stream: bool, mut voice: V, reason: str)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     if opts.stats { std.sys.Stdio.eprintln("generation interrupted: $reason") }
-    let body = error_body("server_error", reason)
-    if stream { send_bytes(to.fd, "data: $body\n\ndata: [DONE]\n\n")? } else { send_json(to, "500 Internal Server Error", body)? }
+    if stream { send_bytes(to.fd, voice.broken(reason))? } else { send_json(to, "500 Internal Server Error", error_body("server_error", reason))? }
 }
 
+/// Answer a request.
 priv fn answer(to: Client, body: [u8], engine: Engine, t: Tokenizer, opts: Options, mut s: Session)
     needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { std.sys.IoError } {
     let start = std.perf.now_ns()
     // Some leave before it is their turn.
     check_client(to.fd)?
-    let (request, begun) = try {
-        let asked = api_prompt(body, t, opts, engine.model.config.qk_norm)?
-        if too_long(asked.prompt, opts.capacity) is .Some(reason) {
-            // Many apps look for this code, and then shorten the conversation.
-            reject(to, "400 Bad Request", reason, "\"context_length_exceeded\"")?
-            return
-        }
-        let r = start_reply(engine, t, mut asked, mut s, start)?
-        (move asked, move r)
+    let created = std.sys.Clock.wall().ns/1000000000
+    try {
+        let (request, voice) = chat_request(body, t, opts, engine.model.config.qk_norm, start, created)?
+        speak(to, engine, t, opts, mut s, move request, move voice, start)?
     } catch {
-        Problem { message } => { reject(to, "400 Bad Request", message)?; return }
-        std.json.Bad { at, expected, .. } => { reject(to, "400 Bad Request", "expected $expected near byte $at")?; return }
+        Problem { message } => { reject(to, "400 Bad Request", message)? }
+        std.json.Bad { at, expected, .. } => { reject(to, "400 Bad Request", "expected $expected near byte $at")? }
         _ => ?
     }
-    let created = std.sys.Clock.wall().ns / 1000000000
-    let meta = "\"id\":\"chatcmpl-$start\",\"created\":$created,\"model\":${std.json.encode(request.model)}"
-    let stream = request.stream
-    let include_usage = request.include_usage
-    if stream {
-        send_head(to, "200 OK", "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n")?
-        chunk(to.fd, meta, r#"{"role":"assistant","content":""}"#, "null")?
+}
+
+// Answer a request that came at this time. A problem is one that shows before
+// the answer begins.
+priv fn speak<V: Voice>(to: Client, engine: Engine, t: Tokenizer, opts: Options, mut s: Session, move request: ApiPrompt, move voice: V, start: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, blas.Blas, std.Unsafe, Scratch, Reader, Metal, TextSystem } fails { std.sys.IoError, Problem } {
+    if too_long(request.prompt, opts.capacity) is .Some(reason) {
+        // Many apps look for this code, and then shorten the conversation.
+        reject(to, "400 Bad Request", reason, "\"context_length_exceeded\"")?
+        return
     }
+    let begun = start_reply(engine, t, mut request, mut s, start)?
+    let stream = request.stream
+    if stream { send_head(to, "200 OK", "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n", voice.opening())? }
     let reply = api_reply(engine, t, request, move begun, mut s, { news =>
         // Text can wait for a long time until it is clear what it belongs to.
-        if !stream || news.is_empty() { check_client(to.fd)? } else { for part in news { chunk(to.fd, meta, api_delta(part), "null")? } }
+        if !stream || news.is_empty() { check_client(to.fd)? } else { for part in news { send_bytes(to.fd, voice.news(part))? } }
     }) catch {
-        Problem { message } => { break_off(to, opts, stream, message)?; return }
+        Problem { message } => { break_off(to, opts, stream, mut voice, message)?; return }
         std.sys.IoError { kind, path } => { fail std.sys.IoError { kind, path } }
-        _ => { break_off(to, opts, stream, "inference failed")?; return }
+        _ => { break_off(to, opts, stream, mut voice, "inference failed")?; return }
     }
-    let finish = if reply.finish_reason == "context" { "\"length\"" } else { "\"${reply.finish_reason}\"" }
-    let usage = api_usage(reply)
     if opts.stats { print_stats(reply, s) }
-    if stream {
-        chunk(to.fd, meta, "{}", finish)?
-        if include_usage { send_bytes(to.fd, "data: {$meta,\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":$usage}\n\n")? }
-        send_bytes(to.fd, "data: [DONE]\n\n")?
-    } else {
-        let choice = "{\"index\":0,\"message\":${api_message(reply.text, reply.tool_calls, reply.thinking)},\"finish_reason\":$finish}"
-        send_json(to, "200 OK", "{$meta,\"object\":\"chat.completion\",\"choices\":[$choice],\"usage\":$usage}")?
-    }
+    if stream { send_bytes(to.fd, voice.ending(reply))? } else { send_json(to, "200 OK", voice.whole(reply))? }
 }
 
 // Whether an address is one of this Mac. Containers and virtual machines use the

@@ -18,6 +18,17 @@ priv struct CallRules {
     priv many: bool
 }
 
+/// A tool that a request offers.
+priv struct Offered {
+    // What the model sees of it.
+    priv shown: str
+    priv name: str
+    // The schema of its arguments. Without one, it has none.
+    priv parameters: Option<str>
+    // Whether every rule of the schema has to count.
+    priv strict: bool
+}
+
 priv enum ToolChoice {
     Never
     Free
@@ -37,36 +48,46 @@ priv fn read_choice(request: std.json.Cursor) -> ToolChoice fails { Problem, std
     }
 }
 
-priv fn read_tools(t: Tokenizer, form: Form, request: std.json.Cursor) -> Tools fails { Problem, std.json.Bad } {
+priv fn read_tools(request: std.json.Cursor) -> Vec<Offered> fails { Problem, std.json.Bad } {
+    let tools: Vec<Offered> = []
+    let .Some(left) = request.opt_field("tools")? else { return move tools }
+    while left.next_elem()? is .Some(tool) {
+        let kind = tool.str_or("type", "function")?
+        if kind != "function" { fail Problem { message: "a tool has the type '$kind', and only 'function' is supported" } }
+        tools.push(offered(tool.field("function")?, spaced_json(tool.raw()?))?)
+    }
+    move tools
+}
+
+priv fn offered(function: std.json.Cursor, shown: str) -> Offered fails { std.json.Bad } {
+    let parameters: Option<str> = if function.opt_field("parameters")? is .Some(schema) { .Some(std.text.from_utf8_lossy(schema.raw()?)) } else { .None }
+    Offered { shown: shown.clone(), name: function.field("name")?.as_str()?, parameters: move parameters, strict: function.bool_or("strict", false)? }
+}
+
+/// Turn the tools of a request into rules for calls. It also says whether the
+/// model may call one, or has to.
+priv fn tool_rules(t: Tokenizer, form: Form, request: std.json.Cursor, offers: Vec<Offered>) -> Tools fails { Problem, std.json.Bad } {
     let choice = read_choice(request)?
     let many = request.bool_or("parallel_tool_calls", true)?
     let tags = form == .Qwen35 || form == .Qwen4
     let words = call_words(tags)
-    let shown: Vec<str> = []
     // How a call of each tool starts, and the shape of its arguments.
     let calls: Vec<(str, u64)> = []
     let b = schema_builder()
-    if request.opt_field("tools")? is .Some(list) {
-        let left = list
-        while left.next_elem()? is .Some(tool) {
-            shown.push(spaced_json(tool.raw()?))
-            let kind = tool.str_or("type", "function")?
-            if kind != "function" { fail Problem { message: "a tool has the type '$kind', and only 'function' is supported" } }
-            let function = tool.field("function")?
-            let name = function.field("name")?.as_str()?
-            if name.is_empty() || !is_plain_name(name, " \"\\") { fail Problem { message: "a tool cannot have the name '$name'" } }
-            b.lenient = !function.bool_or("strict", false)?
-            // A reference leads to a place in the schema of its own tool.
-            b.known.clear()
-            // Without calls, there is nothing to promise.
-            let shape = if choice is .Never { ANY_OBJECT } else {
-                read_arguments(function, mut b) catch {
-                    Problem { message } => { fail Problem { message: "the tool '$name': $message" } }
-                    _ => ?
-                }
+    for tool in offers {
+        let name = tool.name.clone()
+        if name.is_empty() || !is_plain_name(name, " \"\\") { fail Problem { message: "a tool cannot have the name '$name'" } }
+        b.lenient = !tool.strict
+        // A reference leads to a place in the schema of its own tool.
+        b.known.clear()
+        // Without calls, there is nothing to promise.
+        let shape = if choice is .Never { ANY_OBJECT } else {
+            read_arguments(tool.parameters, mut b) catch {
+                Problem { message } => { fail Problem { message: "the tool '$name': $message" } }
+                std.json.Bad { at, expected, .. } => { fail Problem { message: "the tool '$name': expected $expected near byte $at of its parameters" } }
             }
-            calls.push(("${words.open}$name${words.named}", shape))
         }
+        calls.push(("${words.open}$name${words.named}", shape))
     }
     if calls.is_empty() {
         if choice is .Some | .Named { .. } { fail Problem { message: "there is no tool to call" } }
@@ -88,16 +109,16 @@ priv fn read_tools(t: Tokenizer, form: Form, request: std.json.Cursor) -> Tools 
         fail Problem { message: "this model has no tokens for calls of tools" }
     }
     let must = choice is .Some | .Named { .. }
-    Tools { shown: move shown, rules: .Some(CallRules { open, close, schema: if choice is .Never { .None } else { .Some(move schema) }, must, many }) }
+    Tools { shown: offers.map({ tool => tool.shown.clone() }), rules: .Some(CallRules { open, close, schema: if choice is .Never { .None } else { .Some(move schema) }, must, many }) }
 }
 
 // Arguments are always an object. A tool that says nothing about them has none.
-priv fn read_arguments(function: std.json.Cursor, mut b: SchemaBuilder) -> u64 fails { Problem, std.json.Bad } {
-    let .Some(schema) = function.opt_field("parameters")? else {
+priv fn read_arguments(parameters: Option<str>, mut b: SchemaBuilder) -> u64 fails { Problem, std.json.Bad } {
+    let .Some(schema) = parameters else {
         return add_shape(mut b, .Object { fields: [], rest: NOTHING, said: true, needed: 0 })?
     }
     let from = b.shapes.len()
-    let shape = both(mut b, [read_shape(schema.raw()?, schema, "#", mut b, 0)?, ANY_OBJECT])?
+    let shape = both(mut b, [read_shape(schema, std.json.Cursor.new(schema), "#", mut b, 0)?, ANY_OBJECT])?
     // The next tool can be less strict, or more.
     mix_shapes(mut b, from)?
     shape

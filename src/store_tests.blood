@@ -295,6 +295,20 @@ test "a point that cannot be written leaves nothing behind" {
                 load_point(mut small, mut p, 600, toy_place(t, 600)?)?
                 assert toy_words(t, 600) == after
             }
+            // One that could not be replaced is as old as before.
+            let three = toy_store(file, 18)
+            for seed in [1u64, 2] {
+                cut_live(mut three, 0)
+                save_point(mut three, small_tokens(600, seed), toy_place(t, 600)?)?
+            }
+            cut_live(mut three, 0)
+            provide { BrokenScratch } { assert (try save_point(mut three, small_tokens(600, 2), toy_place(t, 600)?)).is_err() }
+            for seed in [3u64, 4] {
+                cut_live(mut three, 0)
+                save_point(mut three, small_tokens(600, seed), toy_place(t, 600)?)?
+            }
+            for seed in [1u64, 2, 3, 4] { assert point_after(three, small_tokens(600, seed)).is_some() == (seed > 1) }
+            assert count_right(three)
             // Then the older state goes, and not another conversation.
             let both = toy_store(file, 17)
             for seed in [5u64, 1, 1] {
@@ -302,6 +316,17 @@ test "a point that cannot be written leaves nothing behind" {
                 save_point(mut both, small_tokens(600, seed), toy_place(t, 600)?)?
             }
             assert both.points.len() == 2 && count_right(both)
+            // If its room is not enough, the others follow by their age. Here the
+            // same conversation goes on, so most of the room stays in use.
+            let more = toy_store(file, 18)
+            save_point(mut more, small_tokens(600, 1), toy_place(t, 600)?)?
+            save_point(mut more, small_tokens(900, 1), toy_place(t, 900)?)?
+            cut_live(mut more, 0)
+            save_point(mut more, small_tokens(600, 2), toy_place(t, 600)?)?
+            renew_points(mut more, small_tokens(900, 1), [900])
+            cut_live(mut more, 0)
+            save_point(mut more, small_tokens(600, 1), toy_place(t, 600)?)?
+            assert more.points.len() == 2 && point_after(more, small_tokens(900, 1)).is_some() && count_right(more)
         })?
     }
 }

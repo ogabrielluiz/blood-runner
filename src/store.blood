@@ -134,15 +134,17 @@ priv fn renew_points(mut store: Store, ids: [u64], marks: [u64]) {
 }
 
 // Take so many units. The points used longest ago make room for them, unless not
-// even that would be enough.
-priv fn take_units(mut store: Store, count: u64) -> Option<Vec<u64>> {
+// even that would be enough. One of them can be the first to go.
+priv fn take_units(mut store: Store, count: u64, first: Option<u64> = .None) -> Option<Vec<u64>> {
     let others = store.users.clone()
     for p in store.points { for u in units_of(p) { others[u] -= 1 } }
     if free_units(others).len() < count { return .None }
+    let next = first
     while free_units(store.users).len() < count {
         let oldest: u64 = 0
         for i in 1..store.points.len() { if store.points[i].used < store.points[oldest].used { oldest = i } }
-        drop_point(mut store, oldest)
+        drop_point(mut store, next ?? oldest)
+        next = .None
     }
     let taken = free_units(store.users).slice(0, count)
     for u in taken { store.users[u] = 1 }
@@ -199,8 +201,7 @@ priv fn save_point(mut store: Store, ids: [u64], from: InMemory) needs { Scratch
     let now = std.perf.now_ns()
     if !may_write(mut store, Scratch.room(store.file), now, bytes) { fail Problem { message: "the disk is nearly full or was written to enough today" } }
     // The older state stays until this one is written, unless its room is needed.
-    if old is .Some(i) { store.points[i].used = 0 }
-    let .Some(taken) = take_units(mut store, more+(state+store.unit-1)/store.unit) else { return }
+    let .Some(taken) = take_units(mut store, more+(state+store.unit-1)/store.unit, old) else { return }
     errdefer leave_units(mut store, taken)
     let pieces = pieces_of(store, from.state, taken.view_of()[more..taken.len()])
     for i in 0..more { pieces.append_copy(pieces_of(store, from.rows[known+i], taken.view_of()[i..i+1])) }

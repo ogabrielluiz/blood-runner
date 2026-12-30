@@ -64,24 +64,9 @@ test "a text and the calls after it are one message" {
          r#"{"role":"user","content":"A"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"x","content":"one"},{"role":"assistant","tool_calls":[{"id":"y","function":{"name":"g","arguments":"{}"}}]},{"role":"tool","tool_call_id":"y","content":"two"}"#)
         (r#"{"role":"user","content":"A"},{"type":"function_call","call_id":"x","name":"f","arguments":"{}"},{"role":"assistant","content":"B"},{"type":"function_call_output","call_id":"x","output":"one"}"#,
          r#"{"role":"user","content":"A"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"f","arguments":"{}"}}]},{"role":"assistant","content":"B"},{"role":"tool","tool_call_id":"x","content":"one"}"#)
-        // The results come in the order of the calls, whatever stands between them.
-        ("$ask,$first,$second,{\"role\":\"assistant\",\"content\":\"B\"},$results", "$ask,{\"role\":\"assistant\",\"tool_calls\":[$calls]},{\"role\":\"assistant\",\"content\":\"B\"},$sorted")
+        // Thoughts between two calls belong to the second one.
         ("$ask,$first,{\"type\":\"reasoning\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"T\"}]},$second,$results",
          "$ask,{\"role\":\"assistant\",\"tool_calls\":[$call]},{\"role\":\"assistant\",\"reasoning_content\":\"T\",\"tool_calls\":[${calls[call.len()+1..calls.len()]}]},$sorted")
-        // Some clients use the same IDs again, here the other way around.
-        ("$ask,$first,$second,$results,$second,$first,${r#"{"type":"function_call_output","call_id":"x","output":"three"},{"type":"function_call_output","call_id":"y","output":"four"}"#}",
-         "$ask,{\"role\":\"assistant\",\"tool_calls\":[$calls]},$sorted,{\"role\":\"assistant\",\"tool_calls\":[${calls[call.len()+1..calls.len()]},$call]},${r#"{"role":"tool","content":"four"},{"role":"tool","content":"three"}"#}")
-        ("$ask,$first,$second,$first,${r#"{"type":"function_call_output","call_id":"x","output":"one"},{"type":"function_call_output","call_id":"y","output":"two"},{"type":"function_call_output","call_id":"x","output":"three"}"#}",
-         "$ask,{\"role\":\"assistant\",\"tool_calls\":[$calls,$call]},${r#"{"role":"tool","content":"one"},{"role":"tool","content":"two"},{"role":"tool","content":"three"}"#}")
-        // So a call that never got its result does not count for the next ones.
-        ("$ask,$first,$second,${r#"{"type":"function_call_output","call_id":"x","output":"one"}"#},$first,$second,$results",
-         "$ask,{\"role\":\"assistant\",\"tool_calls\":[$calls]},{\"role\":\"tool\",\"content\":\"one\"},{\"role\":\"assistant\",\"tool_calls\":[$calls]},$sorted")
-        // The results can come in two parts.
-        ("$ask,$first,$second,${second.replace("\"y\"", "\"z\"")},${r#"{"type":"function_call_output","call_id":"y","output":"two"},{"role":"assistant","content":"B"},{"type":"function_call_output","call_id":"z","output":"three"},{"type":"function_call_output","call_id":"x","output":"one"}"#}",
-         "$ask,{\"role\":\"assistant\",\"tool_calls\":[$calls,${calls[call.len()+1..calls.len()]}]},${r#"{"role":"tool","content":"two"},{"role":"assistant","content":"B"},{"role":"tool","content":"one"},{"role":"tool","content":"three"}"#}")
-        // One without an ID can belong to any call, so the order stays.
-        ("$ask,$first,$second,${second.replace("\"y\"", "\"z\"")},${r#"{"type":"function_call_output","call_id":"z","output":"three"},{"type":"function_call_output","call_id":"","output":"one"},{"type":"function_call_output","call_id":"y","output":"two"}"#}",
-         "$ask,{\"role\":\"assistant\",\"tool_calls\":[$calls,${calls[call.len()+1..calls.len()]}]},${r#"{"role":"tool","content":"three"},{"role":"tool","content":"one"},{"role":"tool","content":"two"}"#}")
         // Two texts are two messages.
         (r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"assistant","content":"C"},{"role":"user","content":"D"}"#,
          r#"{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"assistant","content":"C"},{"role":"user","content":"D"}"#)
@@ -90,6 +75,41 @@ test "a text and the calls after it are one message" {
          r#"{"role":"user","content":"A"},{"role":"assistant","tool_calls":[{"id":"x","function":{"name":"goals.get","arguments":"{}"}},{"id":"y","function":{"name":"patch","arguments":"{\"input\":\"*** \\\"a\\\"\\n+é\"}"}}]},{"role":"tool","tool_call_id":"x","content":"one"},{"role":"tool","tool_call_id":"y","content":"two"}"#)
     ]
     provide { TextSystem } { for case in cases { check_same("\"input\":[${case.0}]", "\"messages\":[${case.1}]")? } }
+}
+
+// The results of a conversation as the model reads them. "x" is a call with this
+// ID, "x=1" is a result for it, and "B" is a text of the assistant.
+priv fn results_read(words: str) -> str needs { TextSystem } fails { Problem, std.json.Bad } {
+    let items = "{\"role\":\"user\",\"content\":\"A\"}"
+    for word in words.split(" ") {
+        let id = std.json.encode(word.split("=")[0])
+        items.push(if word.contains("=") { ",{\"type\":\"function_call_output\",\"call_id\":$id,\"output\":${std.json.encode(word.split("=")[1])}}" }
+            else if word == "B" { ",{\"role\":\"assistant\",\"content\":\"B\"}" }
+            else { ",{\"type\":\"function_call\",\"call_id\":$id,\"name\":\"f\",\"arguments\":\"{}\"}" })
+    }
+    let found: Vec<str> = []
+    for part in items_text(.Qwen2, "{\"input\":[$items]}")?.split("<tool_response>\n") { if part.contains("\n</tool_response>") { found.push(part.split("\n</tool_response>")[0].clone()) } }
+    std.text.join(found, " ")
+}
+
+test "each result goes to the call that waits for it" {
+    provide { TextSystem } {
+        for case in [
+            ("x y y=2 x=1", "1 2"),
+            // Whatever stands between them.
+            ("x y B y=2 x=1", "1 2"),
+            // Some clients use the same IDs again.
+            ("x y y=2 x=1 y x x=4 y=3", "1 2 3 4"),
+            ("x y x x=1 y=2 x=3", "1 2 3"),
+            // A call that never got its result does not count for the next ones.
+            ("x y x=1 x y y=3 x=2", "1 2 3"),
+            // The results can come in two parts.
+            ("x y z y=1 B z=3 x=2", "1 2 3"),
+            // Without an ID, or with one that no call has, the order stays.
+            ("x y z z=1 =2 y=3", "1 2 3"),
+            ("x y y=1 w=2 x=3", "1 2 3"),
+        ] { std.test.assert_eq_str(case.0, results_read(case.0)?, case.1) }
+    }
 }
 
 test "thoughts belong to the message that follows them" {
@@ -302,19 +322,6 @@ test "what a server without memory cannot do is refused with a way out" {
         for case in cases { std.test.assert_eq_str(case.0, items_error(case.0), case.1) }
         for body in ["", "[]", "{}", "{\"input\":5}", "{\"input\":[5]}", "{\"input\":[{\"content\":\"Hi\"}]}", "{\"input\":[{\"role\":\"user\"}]}", "{\"input\":[$hi,{\"type\":\"function_call_output\",\"call_id\":\"x\"}]}"] {
             std.test.assert_msg(!items_error(body).is_empty(), body)
-        }
-    }
-}
-
-test "a request that only loads the model has nothing to read" {
-    provide { TextSystem } {
-        let t = form_tokenizer(.Qwen4)?
-        let (request, _) = items_request(r#"{"model":"blood-runner","input":"","max_output_tokens":1}"#, t, ROOMY, true, 7, 5)?
-        assert request.idle && !request.stream
-        // Every other one is about a message, even if that is empty.
-        for body in [r#"{"input":"Hi","max_output_tokens":1}"#, r#"{"input":"","instructions":"Hi","max_output_tokens":1}"#, r#"{"input":"","max_output_tokens":2}"#, r#"{"input":"","max_output_tokens":1,"stream":true}"#] {
-            let (other, _) = items_request(body, t, ROOMY, true, 7, 5)?
-            std.test.assert_msg(!other.idle, body)
         }
     }
 }

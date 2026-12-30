@@ -129,7 +129,7 @@ priv fn finish_request(j: std.json.Cursor, t: Tokenizer, form: Form, move opts: 
     // But no prompt that fits has more text than this: joining letters with their accents makes a text
     // less than four times shorter.
     let room = 4*t.longest*opts.capacity
-    let prompt = chat_prompt(t, form, opts, tools.shown, add_system(opts, form, move messages, !tools.shown.is_empty()), room)?
+    let prompt = chat_prompt(t, form, opts, tools.shown, move messages, room)?
     if prompt.thinking.most > 0 { advise(mut opts, form) }
     ApiPrompt {
         model: j.str_or("model", opts.names[0])?

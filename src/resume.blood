@@ -18,8 +18,8 @@ priv struct Prompt {
     priv marks: Vec<u64> = []
     // The one where this conversation parts from another, or 0.
     priv parting: u64 = 0
-    // How many tokens behind the last question are rules for its answer. The
-    // next request has them behind another question, or has others.
+    // Where the rules for the answer begin, if only the reply comes after them, or
+    // 0. The next request has them behind another question, or has others.
     priv rules: u64 = 0
     // Where the reply starts, with the tokens that introduce it.
     priv reply: u64 = 0
@@ -168,7 +168,7 @@ priv fn read_prompt(engine: Engine, mut s: Session, p: Prompt, pictures: Vec<Pic
     defer Metal.drain(pool)
     let seen = see_new(engine, mut s, p.pictures, pictures, from)?
     forward(engine, mut s, p.ids.view_of()[from..p.ids.len()], saves, seen)?
-    s.asked = p.ids.len()-p.rules
+    s.asked = if p.rules > 0 { p.rules } else { p.ids.len() }
     s.parting = p.parting
     from
 }

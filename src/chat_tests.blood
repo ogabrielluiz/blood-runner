@@ -663,13 +663,13 @@ test "a conversation that is too long is not read to its end" {
         for form in FORMS {
             let t = form_tokenizer(form)?
             for item in long {
-                let whole = chat_prompt(t, form, Options {}, item.1, item.2, 1000000)?
+                let whole = chat_prompt(t, form, Options {}, item.1, item.2.clone(), 1000000)?
                 assert !whole.more
                 // A character has three bytes and a picture up to 64 tokens, and none of them is read in part.
                 let most = if item.0 == "pictures" { 64 } else { 3 }
                 for step in 0..20 {
                     let room = 3000+7*step
-                    let part = chat_prompt(t, form, Options {}, item.1, item.2, room)?
+                    let part = chat_prompt(t, form, Options {}, item.1, item.2.clone(), room)?
                     // Every byte of a text is a token here. Control tokens do not count.
                     let read = part.ids.filter({ id => id < 256 || id != plain(id) }).len()
                     let label = "$room bytes of the ${item.0}, $read read"
@@ -872,11 +872,11 @@ test "the places to go on from are the ends of the rules, the last question and 
             assert shown(t, p.ids.slice(p.reply, p.ids.len())).starts_with("«im_start»assistant\n")
             // And the end of the question's own words, if a schema stands behind them.
             let typed = api_prompt(body.replace("\"r\"}]", "\"r\"}],\"response_format\":{\"type\":\"json_object\"}"), t, Options { capacity: 4096 }, form != .Qwen2)?.prompt
-            assert typed.marks == [p.marks[0], p.marks[1], typed.marks[2], typed.reply] && typed.reply == p.reply+typed.rules
-            let own = typed.ids.slice(0, typed.marks[2])
-            assert shown(t, own).ends_with("«im_start»user\na") && own == p.ids.slice(0, own.len())
-            std.test.assert_eq_str("rules", shown(t, typed.ids.slice(own.len(), own.len()+typed.rules)), "\n\n# Response format\n\nYour answer has to be a JSON object.")
-            assert p.rules == 0
+            let from = typed.marks[2]
+            let own = typed.ids.slice(0, from)
+            assert typed.marks == [p.marks[0], p.marks[1], from, typed.reply] && own == p.ids.slice(0, from)
+            assert shown(t, own).ends_with("«im_start»user\na")
+            assert shown(t, typed.ids.slice(from, typed.ids.len())).starts_with("\n\n# Response format\n\nYour answer has to be a JSON object.«im_end»\n«im_start»assistant\n")
         }
     }
 }

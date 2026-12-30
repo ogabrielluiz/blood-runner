@@ -83,10 +83,10 @@ test "words before the answer end at their limit, after a whole character" {
             std.test.assert_eq_str(case.1, reply_text(r), "7")
         }
         // The context can leave less room than the request.
-        let opts = Options { limit: 2048, capacity: 100 }
-        let prompt = chat_prompt(t, .Qwen4, opts, [], [text_message(.User, "Hi")], 10000)?.ids.len()
-        opts.capacity = prompt+40
+        let opts = Options { limit: 2048 }
         let r = seven(t, .Qwen4, mut opts)?
+        opts.capacity = chat_prompt(t, .Qwen4, opts, [], [text_message(.User, "Hi")], 10000)?.ids.len()+40
+        r = seven(t, .Qwen4, mut opts)?
         let _ = wished(t, opts, mut r, cut_tokens(mut t, "abcdefgh", 1))?
         std.test.assert_eq_str("context", reply_thoughts(r), "abcde")
         // In a large one, they get half of what is kept for the answer.

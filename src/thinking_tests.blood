@@ -119,6 +119,10 @@ More.«/think»«tool_call»
             std.test.assert_eq_str("off", prompt_text(form, "{\"messages\":$THOUGHTFUL}")?, off)
             // Other servers have another name for the same field.
             std.test.assert_eq_str("name", prompt_text(form, "{\"messages\":${THOUGHTFUL.replace("reasoning_content", "reasoning")}}")?, off)
+            // If an app has cut away the questions, no thoughts are old.
+            let work = "[${THOUGHTFUL.split("{\"role\":\"user\",\"content\":\"C\"},")[1]}"
+            let rules = if form == .Qwen4 { high.split("«im_start»user")[0].clone() } else { "" }
+            std.test.assert_eq_str("work", prompt_text(form, "{\"messages\":$work$effort\"high\",\"preserve_thinking\":false}")?, "$rules${high.split("C«im_end»\n")[1]}")
         }
         // Qwen4 can do without the thoughts from before the last question.
         let short = expected[2].1.replace("Old <tool_call>.", "")

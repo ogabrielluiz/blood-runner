@@ -435,18 +435,42 @@ test "nothing moves for a few tokens" {
     }
 }
 
-// A schema at the end of the last question moves on with every question.
+// A request for an answer under a long schema.
+priv fn typed_prompt(t: Tokenizer, messages: str) -> Prompt needs { TextSystem } fails { Problem, std.json.Bad } {
+    let format = "{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"const\":7,\"description\":\"${"x".repeat(700)}\"}}}"
+    api_prompt("{\"messages\":[$messages],\"response_format\":$format}", t, Options { capacity: 4096 }, false)?.prompt
+}
+
+// How many conversations are in the file after a request that has only these
+// first tokens in common with the last one.
+priv fn kept_after(engine: Engine, mut s: Session, ids: Vec<u64>, same: u64) -> u64 needs { Scratch, Reader, Metal, std.Unsafe } {
+    let next = ids.slice(0, same)
+    next.push((ids[same]+1)%250)
+    turn_to(engine, mut s, next, [])
+    s.store.points.len()
+}
+
+// It stands behind the last question, so it moves on with every question.
 test "a schema that moves on is no reason to keep a conversation" {
     provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
-        with_talker(100, { engine, _t, s =>
-            let ids = small_tokens(2000, 24).map({ id => id%250 })
-            let _ = read_prompt(engine, mut s, Prompt { ids: ids.slice(0, 1600), rules: 600 })?
-            for item in [(489u64, 0u64), (488, 1)] {
-                let next = ids.slice(0, item.0)
-                next.push((ids[item.0]+1)%250)
-                turn_to(engine, mut s, next, [])
-                assert s.store.points.len() == item.1 && s.pos == 1600
-            }
+        with_talker(100, { engine, t, s =>
+            let p = typed_prompt(t, "{\"role\":\"user\",\"content\":\"${"z".repeat(1000)}\"}")?
+            let _ = read_prompt(engine, mut s, p)?
+            let asked = (std.Vec.find_index(p.ids, { id => id == 'z' }) ?? 0)+1000
+            assert kept_after(engine, mut s, p.ids, asked-511) == 0
+            assert kept_after(engine, mut s, p.ids, asked-512) == 1
+        })?
+    }
+}
+
+test "a conversation is worth keeping for what stands behind the schema" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Disk, ParallelReader, ScratchDisk, Metal, TextSystem, std.Unsafe, blas.cblas.Sys, blas.cblas.Live } {
+        with_talker(100, { engine, t, s =>
+            let call = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":{\"name\":\"f\"}}]}"
+            let p = typed_prompt(t, "{\"role\":\"user\",\"content\":\"a\"},$call,{\"role\":\"tool\",\"content\":\"${"b".repeat(1000)}\"}")?
+            let _ = read_prompt(engine, mut s, p)?
+            assert kept_after(engine, mut s, p.ids, p.ids.len()-511) == 0
+            assert kept_after(engine, mut s, p.ids, p.ids.len()-512) == 1
         })?
     }
 }

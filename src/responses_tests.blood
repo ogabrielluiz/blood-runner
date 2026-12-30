@@ -310,10 +310,12 @@ test "a request that only loads the model has nothing to read" {
     provide { TextSystem } {
         let t = form_tokenizer(.Qwen4)?
         let (request, _) = items_request(r#"{"model":"blood-runner","input":"","max_output_tokens":1}"#, t, ROOMY, true, 7, 5)?
-        assert request.prompt.ids.is_empty() && !request.stream
+        assert request.idle && !request.stream
         // Every other one is about a message, even if that is empty.
-        assert !items_read(r#","max_output_tokens":1"#)?.prompt.ids.is_empty()
-        for body in [r#"{"input":"","max_output_tokens":2}"#, r#"{"input":"","max_output_tokens":1,"stream":true}"#] { assert !items_text(.Qwen4, body)?.is_empty() }
+        for body in [r#"{"input":"Hi","max_output_tokens":1}"#, r#"{"input":"","instructions":"Hi","max_output_tokens":1}"#, r#"{"input":"","max_output_tokens":2}"#, r#"{"input":"","max_output_tokens":1,"stream":true}"#] {
+            let (other, _) = items_request(body, t, ROOMY, true, 7, 5)?
+            std.test.assert_msg(!other.idle, body)
+        }
     }
 }
 

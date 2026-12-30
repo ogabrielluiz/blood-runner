@@ -330,6 +330,7 @@ test "the newer address answers like the older one" {
             (posted("{", "", to), "400", "expected"), (posted("{}", "", to), "400", "\"the field 'input' is missing near byte 1\""), (posted(r#"{"input":"Hi","n":2}"#, "", to), "400", "unsupported request field 'n'")
             (posted(hi, "", to).replace("application/json", "text/plain"), "415", "application/json"), (posted(hi, "Origin: https://example.com\r\n", to), "403", "web pages")
             (posted(talk([("user", FIRST.repeat(8))]).replace("max_tokens", "max_output_tokens").replace("messages", "input"), "", to), "400", "\"code\":\"context_length_exceeded\"")
+            (posted("{\"max_output_tokens\":1,\"input\":\"\",\"text\":{\"format\":{\"type\":\"json_schema\",\"description\":\"${FIRST.repeat(8)}\",\"schema\":{\"type\":\"object\"}}}}", "", to), "400", "\"code\":\"context_length_exceeded\"")
             // There is nothing here that could be fetched later.
             ("GET /v1/responses/resp_1 HTTP/1.1\r\nHost: localhost\r\n\r\n", "404", "/v1/chat/completions, /v1/responses, /v1/models and /health"), (posted(hi, "", "/v1/responses/compact"), "404", "unknown route")
             // Codex adds its version.

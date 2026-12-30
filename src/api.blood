@@ -8,6 +8,8 @@ priv struct ApiPrompt {
     priv pictures: Vec<Picture>
     priv fresh: bool
     priv stream: bool
+    // Whether it only asks to have the model loaded.
+    priv idle: bool = false
 }
 
 /// How an address writes its answers.

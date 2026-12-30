@@ -1,10 +1,10 @@
 # Notices
 
-Blood Runner has the [MIT licence](LICENSE).
+Blood Runner has the [MIT license](LICENSE).
 
 ## llama.cpp
 
-The readers of the GGUF block formats, among them the sixteen levels of IQ4, the order of the steps in Qwen4, and the names in the file of its picture encoder follow the code of [llama.cpp](https://github.com/ggml-org/llama.cpp), which has this licence:
+The readers of the GGUF block formats, among them the sixteen levels of IQ4, the order of the steps in Qwen4, and the names in the file of its picture encoder follow the code of [llama.cpp](https://github.com/ggml-org/llama.cpp), which has this license:
 
 > MIT License
 >

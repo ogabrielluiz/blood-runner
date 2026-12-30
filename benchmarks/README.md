@@ -14,7 +14,7 @@ Both programs ran the same model file with the same prompts on a Mac mini with M
 | First text, 25,030 tokens | 25.9 s | 40.7 s | no guesses, no checkpoints | 39.5 s |
 | First text, follow-up to a long text | 0.17 s | 0.16 s | no guesses, no checkpoints | 0.15 s |
 
-Each number is a median, first over the runs of a reply and then over the replies. llama.cpp ran in two setups with its context in 16 bits, its default. Each row shows the one that did best in it, so two rows can come from different setups. [All numbers](#all-numbers) has them apart. The last column has the best of three setups of llama.cpp with a context in 8 bits, which takes less memory and rounds more. Blood Runner kept 32 bits for this model when this was measured. Since then it keeps [four](../README.md#qwen4-35b).
+Each number is a median, first over the runs of a reply and then over the replies. llama.cpp ran in two setups with its context in 16 bits, its default. Each row shows the one that did best in it, so two rows can come from different setups. [All numbers](#all-numbers) has them apart. The last column has the best of three setups of llama.cpp with a context in 8 bits, which takes less memory and rounds more. Blood Runner kept 32 bits for this model when this was measured. It now keeps four, and [the current version](#the-current-version) is faster with long texts.
 
 No other program held much of the memory. Still, llama.cpp needs about 20 GB for this model, so macOS swapped while it ran. Blood Runner keeps fewer experts in memory and reads the others from the disk when it needs them. To protect the rest of the Mac, a guard looked once a second and stopped the server, of either program, when macOS's memory warning reached its highest level. In the three rounds, that ended two of llama.cpp's 30 runs and none of Blood Runner's 6. What had failed ran again, until each setup had three complete runs of both tests. In all, 3 of llama.cpp's 33 runs failed. The numbers are the medians of the complete runs. [With less free memory](#with-less-free-memory) has the same test beside a virtual machine.
 
@@ -232,7 +232,7 @@ After the test beside the virtual machine, llama.cpp answered the 16 questions o
 | humanities 151 | 1 | ` Cor` (55.8%) | ` Economic` (32.7%) |
 | humanities 152 | 23 | ` touches` (41.4%) | ` sits` (36.6%) |
 
-How exact is each of them? Both read the same parts of an encyclopedia, of this project's README and of its source code. In 2,044 places, the token that they found most likely was compared with that of a slow version of Blood Runner, which computes everything with 32-bit numbers. Blood Runner had the same one in 95.9% of the places, and llama.cpp in 95.8%.
+How much does rounding change in each of them? Both read the same parts of an encyclopedia, of this project's README and of its source code. In 2,044 places, the token that they found most likely was compared with that of a slow version of Blood Runner, which computes everything with 32-bit numbers. Blood Runner had the same one in 95.9% of the places, and llama.cpp in 95.8%. Blood Runner still kept its context in 32 bits then. [Four bits](#the-current-version) round a little more.
 
 ## A small model
 
@@ -282,6 +282,34 @@ Beside the virtual machine, Blood Runner wrote 1 to 3% faster, and its first tex
 
 In the three rounds, the same guard ended eight of llama.cpp's 30 runs and none of Blood Runner's 12. One more of llama.cpp's ended with a compute error. What had failed ran again, until each setup had three complete runs of both tests. Two of the setups with a context in 8 bits joined only after the three rounds. In all, 12 of llama.cpp's 54 runs failed. The numbers are the medians of the complete runs. Outside these tests, the guard once stopped Blood Runner, too: an older build, while it started a few minutes after the virtual machine had. [This result file](qwen4-35b-virtual-machine.json) has all runs of the test and names the ones that were stopped.
 
+## The current version
+
+Since the comparison, Blood Runner has kept Qwen4's context in [four bits](../docs/how-it-works.md#long-contexts) instead of 32. The smaller context leaves more memory for the experts. On 30 December 2026, the current version (commit `d9f891d`) and the version from the comparison took turns with the same two tests, three rounds each. The virtual machine and an idle Blood Runner server ran beside them. llama.cpp did not take part.
+
+| | Current version | Version from the comparison |
+| --- | ---: | ---: |
+| Tokens per second, questions | 102 | 101 |
+| First text, new question | 0.13 s | 0.13 s |
+| First text, follow-up to a question | 0.09 s | 0.10 s |
+| Tokens per second, long texts | 87 | 74 |
+| First text, 1,011 tokens | 0.77 s | 0.92 s |
+| First text, 3,174 tokens | 2.46 s | 2.41 s |
+| First text, 9,055 tokens | 7.05 s | 7.16 s |
+| First text, 25,030 tokens | 20.0 s | 25.1 s |
+| First text, follow-up to a long text | 0.12 s | 0.18 s |
+
+All 12 runs finished. [This result file](qwen4-35b-current.json) has every reply with its times.
+
+The questions ran with a context of 8,192 tokens, which takes little memory in either version. With a longer context, newer code also writes replies to questions faster. The next table is from another test on the same day, with other prompts. A later version of 29 December and newer code took turns beside the virtual machine, two rounds each:
+
+| Version | `--ctx` | Tokens per second, questions | First text, 24,959 tokens |
+| --- | ---: | ---: | ---: |
+| 29 December (commit `ecf1b98`), 32 bits | 32768 | 85 | 25.1 s |
+| 30 December (commit `0d29f5c`), four bits | 32768 | 93 | 19.8 s |
+| 30 December (commit `0d29f5c`), four bits | 65536 | 91 | 19.9 s |
+
+With a context in four bits, Qwen4 is a little less accurate. In 12 texts of 30,000 tokens, which were books, code, documentation and chats, its average loss rose by 0.0025 (95% range 0.0014 to 0.0037). In other words, the chance that it gave to the right next token was 99.75% of the one with 32 bits.
+
 ## What these numbers do not tell
 
 - **They come from one Mac that is a little too small for the model.** llama.cpp estimates that it needs 19,667 MiB to run all of it on the GPU with a context of 32,768 tokens. On this Mac, Metal recommends 18,186 MiB at most. When it had to put everything there anyway (`--fit off -ngl all`), no run came to its end. Blood Runner was made for this case. With more memory, or with a higher limit, which an administrator can set (`iogpu.wired_limit_mb`), llama.cpp can keep the whole model on the GPU. The difference may then be smaller, or llama.cpp may be faster. Neither was measured.
@@ -291,7 +319,7 @@ In the three rounds, the same guard ended eight of llama.cpp's 30 runs and none 
 
 ## Run it yourself
 
-This runs all setups of the comparison in three rounds, and does not repeat a run that fails. It takes more than an hour. Quit other apps first, and get llama.cpp from its [releases](https://github.com/ggml-org/llama.cpp/releases/tag/b13792).
+This runs all setups of the comparison in three rounds, and does not repeat a run that fails. It takes more than an hour. For Blood Runner, expect numbers like those of [the current version](#the-current-version). Quit other apps first. Get llama.cpp from its [releases](https://github.com/ggml-org/llama.cpp/releases/tag/b13792) and unpack it in the folder of Blood Runner.
 
 ```sh
 python3 tools/compare.py run --model ~/Models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --out my-numbers.json \

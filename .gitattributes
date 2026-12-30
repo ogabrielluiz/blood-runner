@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# GitHub does not know Blood yet and would call this a Python project.
+*.py linguist-detectable=false
+*.sh linguist-detectable=false
